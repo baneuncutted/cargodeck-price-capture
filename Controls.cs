@@ -8,8 +8,8 @@ namespace CargoDeckScanner;
 class Toggle : Control
 {
     bool _checked, _hover;
-    public Color OnColor { get; set; } = Color.Teal;
-    public Color OffColor { get; set; } = Color.Gray;
+    public Color OnColor { get; set; } = Color.FromArgb(0xe2, 0xa8, 0x4b);
+    public Color OffColor { get; set; } = Color.FromArgb(0x20, 0x25, 0x2e);
     public event EventHandler CheckedChanged;
 
     public Toggle()
@@ -51,7 +51,7 @@ class Toggle : Control
             if (Focused) { using var p = new Pen(Color.FromArgb(120, OnColor), 1.5f * k); g.DrawPath(p, path); }
         }
         float d = h - 6 * k, x = _checked ? 1 + w - d - 3 * k : 1 + 3 * k;
-        using (var kb = new SolidBrush(_checked ? Color.FromArgb(0x0b, 0x0f, 0x14) : Color.FromArgb(0xee, 0xf3, 0xf9)))
+        using (var kb = new SolidBrush(_checked ? Color.FromArgb(0x09, 0x0a, 0x0c) : Color.FromArgb(0xf2, 0xf4, 0xf7)))
             g.FillEllipse(kb, x, y + 3 * k, d, d);
         TextRenderer.DrawText(g, Text, Font, new Rectangle((int)(w + 10 * k), 0, Width - (int)(w + 10 * k), Height), ForeColor, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
     }
@@ -63,14 +63,14 @@ class Toggle : Control
     }
 }
 
-// Karte mit runden Ecken, Rahmen und leuchtender Oberkante, wie die Karten auf der Website
+// Karte mit runden Ecken und ruhigem Rahmen im Flight Deck Stil
 class CardPanel : Panel
 {
-    public Color LineColor { get; set; } = Color.Gray;
-    public Color GlowColor { get; set; } = Color.Teal;
-    public Color Fill { get; set; } = Color.FromArgb(0x14, 0x1c, 0x28);
+    public Color LineColor { get; set; } = Color.FromArgb(0x23, 0x28, 0x33);
+    public Color GlowColor { get; set; } = Color.FromArgb(0xe2, 0xa8, 0x4b);
+    public Color Fill { get; set; } = Color.FromArgb(0x13, 0x16, 0x1b);
     public int Radius { get; set; } = 12;
-    public bool Glow { get; set; } = true;
+    public bool Glow { get; set; } = false;
     public CardPanel() { SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true); }
     float K => DeviceDpi / 96f;
     protected override void OnPaintBackground(PaintEventArgs e)
@@ -83,8 +83,8 @@ class CardPanel : Panel
         if (Glow)
         {
             using var br = new LinearGradientBrush(new Rectangle(0, 0, Width, 2), Color.Transparent, GlowColor, 0f)
-            { InterpolationColors = new ColorBlend { Colors = new[] { Color.Transparent, Color.FromArgb(210, GlowColor), Color.Transparent }, Positions = new[] { 0f, .5f, 1f } } };
-            g.FillRectangle(br, Radius * K, 0, Width - 2 * Radius * K, 1.2f);
+            { InterpolationColors = new ColorBlend { Colors = new[] { Color.Transparent, Color.FromArgb(145, GlowColor), Color.Transparent }, Positions = new[] { 0f, .5f, 1f } } };
+            g.FillRectangle(br, Radius * K, 0.5f, Width - 2 * Radius * K, 1f);
         }
     }
 }
@@ -100,14 +100,14 @@ static class Ui
     }
 }
 
-// Runder Knopf im Stil der Website. Primary ist türkis gefüllt, sonst dunkel mit Rahmen.
+// Runder Knopf im Flight Deck Stil. Primary ist warmes Gold, sonst dunkles Graphit mit Rahmen.
 class RButton : Control
 {
     bool _hover, _down;
     public bool Primary { get; set; }
-    public Color Accent { get; set; } = Color.FromArgb(0x35, 0xd6, 0xcc);
-    public Color Fill { get; set; } = Color.FromArgb(0x1a, 0x24, 0x33);
-    public Color Line { get; set; } = Color.FromArgb(0x30, 0x40, 0x56);
+    public Color Accent { get; set; } = Color.FromArgb(0xe2, 0xa8, 0x4b);
+    public Color Fill { get; set; } = Color.FromArgb(0x19, 0x1d, 0x24);
+    public Color Line { get; set; } = Color.FromArgb(0x32, 0x39, 0x47);
     public string Icon { get; set; }   // Zeichen aus Segoe MDL2 Assets, optional
     public int Radius { get; set; } = 10;
     public RButton()
@@ -129,9 +129,9 @@ class RButton : Control
         var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
         g.Clear(Parent is CardPanel cp ? cp.Fill : (Parent?.BackColor ?? BackColor));
         Color bg, fg, bd;
-        if (Primary) { bg = _down ? Color.FromArgb(0x1a, 0xa3, 0x9b) : _hover ? Color.FromArgb(0x5b, 0xe4, 0xdb) : Accent; fg = Color.FromArgb(0x0b, 0x0f, 0x14); bd = bg; }
-        else { bg = _down ? Line : _hover ? Color.FromArgb(0x21, 0x2d, 0x3e) : Fill; fg = _hover ? Accent : ForeColor; bd = _hover ? Color.FromArgb(140, Accent) : Line; }
-        if (!Enabled) { fg = Color.FromArgb(0x66, 0x74, 0x8a); }
+        if (Primary) { bg = _down ? Color.FromArgb(0xc5, 0x89, 0x2b) : _hover ? Color.FromArgb(0xed, 0xba, 0x65) : Accent; fg = Color.FromArgb(0x09, 0x0a, 0x0c); bd = bg; }
+        else { bg = _down ? Color.FromArgb(0x28, 0x2f, 0x3b) : _hover ? Color.FromArgb(0x20, 0x25, 0x2e) : Fill; fg = _hover ? Accent : ForeColor; bd = _hover ? Color.FromArgb(145, Accent) : Line; }
+        if (!Enabled) { fg = Color.FromArgb(0x66, 0x70, 0x85); }
         using var path = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Radius * K);
         using (var b = new SolidBrush(bg)) g.FillPath(b, path);
         using (var p = new Pen(Focused ? Accent : bd, Focused ? 1.6f : 1f)) g.DrawPath(p, path);
@@ -150,15 +150,16 @@ class RButton : Control
     }
 }
 
-// Umschalter mit mehreren Feldern, wie die Reiter auf der Website
+// Umschalter mit mehreren Feldern im Flight Deck Stil
 class Seg : Control
 {
     string[] _items = Array.Empty<string>();
     int _sel, _hover = -1;
-    public Color Accent { get; set; } = Color.FromArgb(0x35, 0xd6, 0xcc);
-    public Color Fill { get; set; } = Color.FromArgb(0x14, 0x1c, 0x28);
-    public Color Line { get; set; } = Color.FromArgb(0x24, 0x31, 0x42);
-    public Color Muted { get; set; } = Color.FromArgb(0x8f, 0x9d, 0xb1);
+    public bool SolidActive { get; set; }
+    public Color Accent { get; set; } = Color.FromArgb(0xe2, 0xa8, 0x4b);
+    public Color Fill { get; set; } = Color.FromArgb(0x13, 0x16, 0x1b);
+    public Color Line { get; set; } = Color.FromArgb(0x23, 0x28, 0x33);
+    public Color Muted { get; set; } = Color.FromArgb(0x98, 0xa0, 0xb0);
     public event EventHandler Changed;
     public Seg() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); Cursor = Cursors.Hand; }
     public string[] Items { get => _items; set { _items = value ?? Array.Empty<string>(); Invalidate(); } }
@@ -184,11 +185,18 @@ class Seg : Control
             var r = new RectangleF(3 * k + i * w, 3 * k, w, Height - 6 * k);
             if (i == _sel)
             {
-                using var path = Ui.Round(r, 8 * k);
-                using var b = new SolidBrush(Color.FromArgb(40, Accent)); g.FillPath(b, path);
-                using var p = new Pen(Color.FromArgb(120, Accent)); g.DrawPath(p, path);
+                using var path = Ui.Round(r, 7 * k);
+                if (SolidActive)
+                {
+                    using var b = new SolidBrush(Accent); g.FillPath(b, path);
+                }
+                else
+                {
+                    using var b = new SolidBrush(Color.FromArgb(0x19, 0x1d, 0x24)); g.FillPath(b, path);
+                    using var p = new Pen(Color.FromArgb(95, Accent)); g.DrawPath(p, path);
+                }
             }
-            var col = i == _sel ? Accent : i == _hover ? ForeColor : Muted;
+            var col = i == _sel ? (SolidActive ? Color.FromArgb(0x09, 0x0a, 0x0c) : Accent) : i == _hover ? ForeColor : Muted;
             using var f = new Font(Font, i == _sel ? FontStyle.Bold : FontStyle.Regular);
             TextRenderer.DrawText(g, _items[i], f, Rectangle.Round(r), col, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }

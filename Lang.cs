@@ -101,7 +101,7 @@ static class Lang
         ["no_term"] = ("Kein Terminal erkannt", "No terminal recognized"),
         ["http_err"] = ("Website antwortet mit Fehler {0}", "Website answers with error {0}"),
         ["err"] = ("Fehler {0}", "Error {0}"),
-        ["bad_url"] = ("Bitte die Adresse der Cargo Deck Website eintragen, zum Beispiel https://cargodeck.onrender.com", "Please enter the address of the Cargo Deck website, for example https://cargodeck.onrender.com"),
+        ["bad_url"] = ("Bitte die Adresse der Cargo Deck Website eintragen, zum Beispiel https://sccargodeck.com", "Please enter the address of the Cargo Deck website, for example https://sccargodeck.com"),
         ["bad_code"] = ("Der Kopplungscode hat 12 Zeichen. Du findest ihn auf der Website unter Einstellungen, Price Capture.", "The pairing code has 12 characters. You find it on the website under Settings, Price Capture."),
         ["tray_open"] = ("Öffnen", "Open"),
         ["tray_quit"] = ("Beenden", "Quit"),

@@ -1,6 +1,6 @@
 # Cargo Deck Price Capture für Linux
 
-Liest das Handelsterminal in Star Citizen und schickt Preise und Bestand an [Cargo Deck](https://cargodeck.onrender.com). Die Texterkennung läuft lokal mit PaddleOCR, der gleichen Technik wie auf der Website. Fehlt die, liest Tesseract. An die Seite gehen nur der erkannte Text und ein verkleinertes Bild.
+Liest das Handelsterminal in Star Citizen und schickt Preise und Bestand an [Cargo Deck](https://sccargodeck.com). Die Texterkennung läuft lokal mit PaddleOCR, der gleichen Technik wie auf der Website. Fehlt die, liest Tesseract. An die Seite gehen nur der erkannte Text und ein verkleinertes Bild.
 
 ## Installieren
 

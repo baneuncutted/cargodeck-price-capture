@@ -12,10 +12,10 @@ namespace CargoDeckScanner;
 // bedient wird es über Tastenkürzel oder mit der Maus, wenn der Mauszeiger im Spiel frei ist.
 class OverlayForm : Form
 {
-    static readonly Color cBg = Color.FromArgb(0x10, 0x16, 0x20), cCard = Color.FromArgb(0x14, 0x1c, 0x28), cLine = Color.FromArgb(0x24, 0x31, 0x42),
-        cLine2 = Color.FromArgb(0x30, 0x40, 0x56), cText = Color.FromArgb(0xee, 0xf3, 0xf9), cMuted = Color.FromArgb(0x8f, 0x9d, 0xb1),
-        cDim = Color.FromArgb(0x66, 0x74, 0x8a), cAccent = Color.FromArgb(0x35, 0xd6, 0xcc), cGood = Color.FromArgb(0x4a, 0xde, 0x80),
-        cBeta = Color.FromArgb(0xa7, 0x8b, 0xfa), cDark = Color.FromArgb(0x0b, 0x0f, 0x14);
+    static readonly Color cBg = Color.FromArgb(0x09, 0x0a, 0x0c), cCard = Color.FromArgb(0x13, 0x16, 0x1b), cLine = Color.FromArgb(0x23, 0x28, 0x33),
+        cLine2 = Color.FromArgb(0x32, 0x39, 0x47), cText = Color.FromArgb(0xf2, 0xf4, 0xf7), cMuted = Color.FromArgb(0x98, 0xa0, 0xb0),
+        cDim = Color.FromArgb(0x66, 0x70, 0x85), cAccent = Color.FromArgb(0xe2, 0xa8, 0x4b), cGood = Color.FromArgb(0x38, 0xc9, 0x7a),
+        cBeta = Color.FromArgb(0xa7, 0x8b, 0xfa), cDark = Color.FromArgb(0x09, 0x0a, 0x0c);
     // Stoppfarben wie auf der Website (LEGC)
     static readonly Color[] Leg = { C("#38bdf8"), C("#fb923c"), C("#f472b6"), C("#a3e635"), C("#facc15"), C("#2dd4bf"), C("#f87171"), C("#818cf8") };
     static Color C(string h) => ColorTranslator.FromHtml(h);

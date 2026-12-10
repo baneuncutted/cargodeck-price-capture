@@ -1,6 +1,6 @@
 # Cargo Deck Price Capture
 
-App für Windows und Linux für [Cargo Deck](https://cargodeck.onrender.com). Sie liest Preise und Bestand vom Handelsterminal in Star Citizen und schickt sie an deine Cargo Deck Seite.
+App für Windows und Linux für [Cargo Deck](https://sccargodeck.com). Sie liest Preise und Bestand vom Handelsterminal in Star Citizen und schickt sie an deine Cargo Deck Seite.
 
 ## Herunterladen
 

@@ -13,11 +13,12 @@ namespace CargoDeckScanner;
 
 class MainForm : Form
 {
-    // Farben wie auf der Website
-    static readonly Color cBg = Color.FromArgb(0x0c, 0x11, 0x19), cPanel = Color.FromArgb(0x14, 0x1c, 0x28), cPanel2 = Color.FromArgb(0x1a, 0x24, 0x33),
-        cLine = Color.FromArgb(0x24, 0x31, 0x42), cLine2 = Color.FromArgb(0x30, 0x40, 0x56), cText = Color.FromArgb(0xee, 0xf3, 0xf9), cMuted = Color.FromArgb(0x8f, 0x9d, 0xb1),
-        cDim = Color.FromArgb(0x66, 0x74, 0x8a), cAccent = Color.FromArgb(0x35, 0xd6, 0xcc), cGood = Color.FromArgb(0x4a, 0xde, 0x80), cBad = Color.FromArgb(0xf8, 0x71, 0x71),
-        cWarn = Color.FromArgb(0xfb, 0xbf, 0x24), cDark = Color.FromArgb(0x0b, 0x0f, 0x14);
+    // Flight Deck Farben wie auf sccargodeck.com (Obsidian & Gold)
+    static readonly Color cBg = Color.FromArgb(0x09, 0x0a, 0x0c), cPanel = Color.FromArgb(0x13, 0x16, 0x1b), cPanel2 = Color.FromArgb(0x19, 0x1d, 0x24),
+        cPanel3 = Color.FromArgb(0x20, 0x25, 0x2e), cLine = Color.FromArgb(0x23, 0x28, 0x33), cLine2 = Color.FromArgb(0x32, 0x39, 0x47),
+        cText = Color.FromArgb(0xf2, 0xf4, 0xf7), cMuted = Color.FromArgb(0x98, 0xa0, 0xb0), cDim = Color.FromArgb(0x66, 0x70, 0x85),
+        cAccent = Color.FromArgb(0xe2, 0xa8, 0x4b), cGood = Color.FromArgb(0x38, 0xc9, 0x7a), cBad = Color.FromArgb(0xe0, 0x5a, 0x5a),
+        cWarn = Color.FromArgb(0xe2, 0xa8, 0x4b), cDark = Color.FromArgb(0x09, 0x0a, 0x0c);
 
     static readonly Regex TerminalWords = new("COMMODIT|SHOP INVENTOR|LOCAL MARKET|IN DEMAND|YOUR INVENTOR|SHOP QUANTIT", RegexOptions.IgnoreCase);
     static readonly Regex CodeRe = new("^[A-Z2-9]{12}$");
@@ -109,7 +110,7 @@ class MainForm : Form
     {
         base.OnHandleCreated(e);
         int on = 1; try { DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }   // dunkle Titelleiste
-        try { int c = 0x00191110; DwmSetWindowAttribute(Handle, 35, ref c, 4); } catch { }   // Titelleiste in der Farbe der Seite (Windows 11)
+        try { int c = 0x000C0A09; DwmSetWindowAttribute(Handle, 35, ref c, 4); } catch { }   // Titelleiste in Obsidian (Windows 11)
         try { int r = 2; DwmSetWindowAttribute(Handle, 33, ref r, 4); } catch { }   // runde Ecken (Windows 11)
     }
 
@@ -153,15 +154,15 @@ class MainForm : Form
     KeyBox KB(Control parent, int x, int y)
     {
         var kb = new KeyBox { Left = S(x), Top = S(y), Width = S(96), Height = S(30), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Cursor = Cursors.Hand, UseVisualStyleBackColor = false, BackColor = cPanel2, ForeColor = cAccent, TabStop = true };
-        kb.FlatAppearance.BorderColor = cLine2; kb.FlatAppearance.MouseOverBackColor = Color.FromArgb(0x21, 0x2d, 0x3e);
+        kb.FlatAppearance.BorderColor = cLine2; kb.FlatAppearance.MouseOverBackColor = cPanel3;
         kb.Changed += (s, e) => { bSave.Primary = true; bSave.Invalidate(); Log(T("new_key", KeyNames.Name(kb.Vk))); };
         parent.Controls.Add(kb); return kb;
     }
-    CardPanel Card(Control parent, int y, int h, string title, int x = 0, int w = 368)
+    CardPanel Card(Control parent, int y, int h, string title, int x = 0, int w = 368, bool glow = false)
     {
-        var p = new CardPanel { Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = cPanel, LineColor = cLine, GlowColor = cAccent, BackColor = cPanel };
+        var p = new CardPanel { Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = cPanel, LineColor = cLine, GlowColor = cAccent, Glow = glow, BackColor = cPanel };
         parent.Controls.Add(p);
-        if (title != null) L(p, title.ToUpperInvariant(), 16, 12, cMuted, 8.25f, true);
+        if (title != null) L(p, title, 16, 11, cMuted, 9f, true);
         return p;
     }
     Panel Dot(Control parent, int x, int y, int size)
@@ -192,10 +193,10 @@ class MainForm : Form
         var logo = new PictureBox { Left = S(16), Top = S(16), Width = S(34), Height = S(34), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
         if (Icon != null) logo.Image = new Icon(Icon, 64, 64).ToBitmap();
         full.Controls.Add(logo);
-        var t1 = L(full, "CARGO", 58, 13, cText, 14.5f, true);
-        L(full, "DECK", 58 + (int)(t1.PreferredWidth / k), 13, cAccent, 14.5f, true);
-        L(full, T("subtitle"), 60, 38, cMuted, 8.75f);
-        langSeg = new Seg { Left = S(252), Top = S(18), Width = S(84), Height = S(30), Items = new[] { "DE", "EN" }, Font = new Font("Segoe UI", 9f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
+        var t1 = L(full, "Cargo", 58, 13, cText, 14f, true);
+        L(full, "Deck", 58 + (int)(t1.PreferredWidth / k), 13, cAccent, 14f, true);
+        L(full, T("subtitle"), 59, 37, cMuted, 8.75f);
+        langSeg = new Seg { Left = S(252), Top = S(18), Width = S(84), Height = S(30), SolidActive = true, Items = new[] { "DE", "EN" }, Font = new Font("Segoe UI", 9f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
         langSeg.Selected = Lang.En ? 1 : 0;
         langSeg.Changed += (s, e) => SwitchLang(langSeg.Selected == 1);
         full.Controls.Add(langSeg);
@@ -222,7 +223,7 @@ class MainForm : Form
     void BuildScan()
     {
         var p = pgScan;
-        var st = Card(p, 0, 94, null);
+        var st = Card(p, 0, 94, null, 0, 368, true);
         dot = Dot(st, 14, 16, 22);
         lState = L(st, stateTitle, 44, 13, cText, 13f, true, 310, 28);
         lStateSub = L(st, stateSub, 45, 44, cMuted, 9.25f, false, 310, 40);
@@ -762,7 +763,7 @@ class MainForm : Form
 
     void OpenSite()
     {
-        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(string.IsNullOrWhiteSpace(cfg.Url) ? "https://cargodeck.onrender.com" : cfg.Url) { UseShellExecute = true }); } catch { }
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(string.IsNullOrWhiteSpace(cfg.Url) ? "https://sccargodeck.com" : cfg.Url) { UseShellExecute = true }); } catch { }
     }
 
     // Website nicht offen: Scan merken, leiser Ton, Fenster zeigt sich ohne dem Spiel den Fokus zu nehmen

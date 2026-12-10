@@ -5,7 +5,7 @@
 import base64, io, json, math, os, queue, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.6.3"
+VERSION = "1.8.0"
 APP = "cargodeck-scanner"
 CODE_RE = re.compile(r"^[A-Z2-9]{12}$")
 TERMINAL_WORDS = re.compile(r"COMMODIT|SHOP INVENTOR|LOCAL MARKET|IN DEMAND|YOUR INVENTOR|SHOP QUANTIT", re.I)
@@ -126,7 +126,7 @@ def T(_key, **kw):
     return s.format(**kw) if kw else s
 
 # ---------------------------------------------------------------- Einstellungen
-DEFAULTS = {"url": "https://cargodeck.onrender.com", "code": "", "mode": "hotkey", "interval": 5,
+DEFAULTS = {"url": "https://sccargodeck.com", "code": "", "mode": "hotkey", "interval": 5,
             "scan_key": "<ctrl>+ö", "auto_key": "<ctrl>+ä", "sounds": True, "notify": True, "autostart": False,
             "shot": "auto", "screen": "auto", "lang": "", "topmost": False, "pinned": False, "pin_x": -1, "pin_y": -1}
 
@@ -135,6 +135,8 @@ def load_conf():
     try:
         with open(CONF_FILE, encoding="utf-8") as f: c.update(json.load(f))
     except Exception: pass
+    if not c.get("url") or str(c.get("url")).rstrip("/").lower() == "https://cargodeck.onrender.com":
+        c["url"] = "https://sccargodeck.com"
     c["interval"] = max(3, min(60, int(c.get("interval") or 5)))
     c["mode"] = "hotkey"   # Automatik gibt es unter Linux nicht mehr, sie hat Stationen verwechselt
     return c
@@ -1152,9 +1154,10 @@ class Scanner:
             # gemerkte Bilder der Reihe nach lesen
             if self.backlog: nxt = self.backlog.pop(0); threading.Thread(target=self.scan, args=(False, nxt), daemon=True).start()
 
-# ---------------------------------------------------------------- Oberfläche
-C = {"bg": "#0c1119", "panel": "#141c28", "panel2": "#1a2433", "line": "#243142", "line2": "#304056", "text": "#eef3f9", "muted": "#8f9db1", "dim": "#66748a",
-     "acc": "#35d6cc", "good": "#4ade80", "warn": "#fbbf24", "bad": "#f87171"}
+# ---------------------------------------------------------------- Oberfläche (Flight Deck Obsidian & Gold)
+C = {"bg": "#090a0c", "panel": "#13161b", "panel2": "#191d24", "panel3": "#20252e", "line": "#232833", "line2": "#323947",
+     "text": "#f2f4f7", "muted": "#98a0b0", "dim": "#667085",
+     "acc": "#e2a84b", "acc_hi": "#edba65", "good": "#38c97a", "warn": "#e2a84b", "bad": "#e05a5a"}
 
 class App:
     """Oberfläche im Stil der Website: hochkant, Reiter Scanner, Einstellungen und Anleitung,
@@ -1187,7 +1190,7 @@ class App:
         st.map("TCombobox", fieldbackground=[("readonly", C["panel2"])], foreground=[("readonly", C["text"])], selectbackground=[("readonly", C["panel2"])], selectforeground=[("readonly", C["text"])])
         st.configure("Vertical.TScrollbar", background=C["panel2"], troughcolor=C["bg"], bordercolor=C["bg"], arrowcolor=C["muted"], lightcolor=C["panel2"], darkcolor=C["panel2"])
         root.option_add("*TCombobox*Listbox.background", C["panel"]); root.option_add("*TCombobox*Listbox.foreground", C["text"])
-        root.option_add("*TCombobox*Listbox.selectBackground", C["acc"]); root.option_add("*TCombobox*Listbox.selectForeground", "#021715")
+        root.option_add("*TCombobox*Listbox.selectBackground", C["acc"]); root.option_add("*TCombobox*Listbox.selectForeground", "#090a0c")
         root.option_add("*TCombobox*Listbox.font", (self.ff, 10))
 
         self.logs = []; self.cur_state = (T("ready"), "muted"); self.last = None; self.page = 0; self.body = None
@@ -1210,12 +1213,12 @@ class App:
     # ------------------------------------------------ Bausteine
     def F(self, size=10, bold=False): return (self.ff, size, "bold") if bold else (self.ff, size)
 
-    def card(self, parent, title=None, pady=(0, 10)):
+    def card(self, parent, title=None, pady=(0, 10), accent_top=False):
         tk = self.tk
         outer = tk.Frame(parent, bg=C["line"], bd=0); outer.pack(fill="x", pady=pady)
-        tk.Frame(outer, bg=C["acc"], height=1).pack(fill="x", padx=40)   # leuchtende Oberkante wie auf der Website
-        inner = tk.Frame(outer, bg=C["panel"], bd=0, padx=16, pady=12); inner.pack(fill="both", expand=True, padx=1, pady=(0, 1))
-        if title: tk.Label(inner, text=title.upper(), bg=C["panel"], fg=C["muted"], font=self.F(8, True), anchor="w").pack(fill="x", pady=(0, 8))
+        if accent_top: tk.Frame(outer, bg=C["acc"], height=1).pack(fill="x", padx=56)
+        inner = tk.Frame(outer, bg=C["panel"], bd=0, padx=16, pady=12); inner.pack(fill="both", expand=True, padx=1, pady=(0 if accent_top else 1, 1))
+        if title: tk.Label(inner, text=title, bg=C["panel"], fg=C["muted"], font=self.F(9, True), anchor="w").pack(fill="x", pady=(0, 8))
         return inner
 
     def lbl(self, parent, text, fg=None, size=10, bold=False, wrap=0, **kw):
@@ -1234,8 +1237,8 @@ class App:
         cv.primary = primary; cv.hover = False; cv.text = text; cv.icon = icon
         def draw():
             cv.delete("all")
-            if cv.primary: fill = "#5be4db" if cv.hover else C["acc"]; fg = "#0b0f14"; bd = fill
-            else: fill = "#212d3e" if cv.hover else C["panel2"]; fg = C["acc"] if cv.hover else C["text"]; bd = C["acc"] if cv.hover else C["line2"]
+            if cv.primary: fill = C["acc_hi"] if cv.hover else C["acc"]; fg = "#090a0c"; bd = fill
+            else: fill = C["panel3"] if cv.hover else C["panel2"]; fg = C["acc"] if cv.hover else C["text"]; bd = C["acc"] if cv.hover else C["line2"]
             self.round_rect(cv, 1, 1, w - 2, h - 2, 10, fill=fill, outline=bd)
             label = (cv.icon + "  " if cv.icon else "") + cv.text
             cv.create_text(w / 2, h / 2, text=label, fill=fg, font=self.F(size, True))
@@ -1260,7 +1263,7 @@ class App:
             cv.delete("all"); on = var.get()
             self.round_rect(cv, 1, 1, 39, 21, 10, fill=C["acc"] if on else C["line2"], outline="")
             x = 21 if on else 4
-            cv.create_oval(x, 4, x + 15, 19, fill="#0b0f14" if on else C["text"], outline="")
+            cv.create_oval(x, 4, x + 15, 19, fill="#090a0c" if on else C["text"], outline="")
         def flip(e=None):
             var.set(not var.get()); draw()
             if cmd: cmd()
@@ -1268,7 +1271,7 @@ class App:
         var.trace_add("write", lambda *a: draw())
         draw(); return f
 
-    def seg(self, parent, items, sel, cmd, w=360, h=40, size=10):
+    def seg(self, parent, items, sel, cmd, w=360, h=40, size=10, solid=False):
         tk = self.tk
         cv = tk.Canvas(parent, width=w, height=h, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2")
         cv.sel = sel; cv.hov = -1
@@ -1278,8 +1281,10 @@ class App:
             self.round_rect(cv, 1, 1, w - 2, h - 2, 10, fill=C["panel"], outline=C["line"])
             for i, it in enumerate(items):
                 x0 = 3 + i * iw
-                if i == cv.sel: self.round_rect(cv, x0 + 1, 4, x0 + iw - 1, h - 4, 8, fill="#153a3d", outline="#2a8c88")
-                col = C["acc"] if i == cv.sel else C["text"] if i == cv.hov else C["muted"]
+                if i == cv.sel:
+                    if solid: self.round_rect(cv, x0 + 1, 4, x0 + iw - 1, h - 4, 7, fill=C["acc"], outline=C["acc"])
+                    else: self.round_rect(cv, x0 + 1, 4, x0 + iw - 1, h - 4, 7, fill=C["panel2"], outline="#5e4924")
+                col = ("#090a0c" if solid else C["acc"]) if i == cv.sel else C["text"] if i == cv.hov else C["muted"]
                 cv.create_text(x0 + iw / 2, h / 2, text=it, fill=col, font=self.F(size, i == cv.sel))
         def at(x): return max(0, min(n - 1, int((x - 3) // iw)))
         cv.bind("<Motion>", lambda e: (setattr(cv, "hov", at(e.x)), draw()))
@@ -1297,7 +1302,7 @@ class App:
         def draw():
             cv.delete("all")
             col = C["acc"] if cv.hover else C["text"]
-            self.round_rect(cv, 1, 1, 38, 28, 8, fill="#212d3e" if cv.hover else C["panel2"], outline=C["acc"] if cv.hover else C["line2"])
+            self.round_rect(cv, 1, 1, 38, 28, 8, fill=C["panel3"] if cv.hover else C["panel2"], outline=C["acc"] if cv.hover else C["line2"])
             if kind == "pin":
                 cv.create_polygon(16, 8, 24, 8, 23, 15, 26, 18, 14, 18, 17, 15, fill="", outline=col, width=1.6)
                 cv.create_line(20, 18, 20, 24, fill=col, width=1.6)
@@ -1320,8 +1325,8 @@ class App:
 
     def draw_dot(self, cv, kind):
         if not cv or not cv.winfo_exists(): return
-        cv.delete("all"); s = int(cv["width"]); col = C.get(kind, C["muted"]) if kind != "muted" else "#66748a"
-        glow = {"good": "#1d4b35", "warn": "#4d4020", "bad": "#4d2a2e"}.get(kind, "#262f3c")
+        cv.delete("all"); s = int(cv["width"]); col = C.get(kind, C["muted"]) if kind != "muted" else C["dim"]
+        glow = {"good": "#163b28", "warn": "#3d2f18", "bad": "#3d1e22"}.get(kind, "#20252e")
         cv.create_oval(1, 1, s - 1, s - 1, fill=glow, outline="")
         m = s * .25; cv.create_oval(m, m, s - m, s - m, fill=col, outline="")
 
@@ -1358,12 +1363,12 @@ class App:
         top = tk.Frame(full, bg=C["bg"]); top.pack(fill="x")
         # rechte Seite zuerst, sonst drückt der lange Untertitel die Sprachwahl zusammen
         self.icon_btn(top, "pin", lambda: self.set_pin(True)).pack(side="right")
-        self.seg(top, ["DE", "EN"], 1 if LANG == "en" else 0, lambda i: self.set_lang("en" if i else "de"), w=84, h=30, size=9).pack(side="right", padx=8)
+        self.seg(top, ["DE", "EN"], 1 if LANG == "en" else 0, lambda i: self.set_lang("en" if i else "de"), w=84, h=30, size=9, solid=True).pack(side="right", padx=8)
         if self.icon_img: tk.Label(top, image=self.icon_img, bg=C["bg"]).pack(side="left", padx=(0, 10))
         tt = tk.Frame(top, bg=C["bg"]); tt.pack(side="left")
         tr = tk.Frame(tt, bg=C["bg"]); tr.pack(anchor="w")
-        tk.Label(tr, text="CARGO", bg=C["bg"], fg=C["text"], font=self.F(15, True)).pack(side="left")
-        tk.Label(tr, text="DECK", bg=C["bg"], fg=C["acc"], font=self.F(15, True)).pack(side="left", padx=(6, 0))
+        tk.Label(tr, text="Cargo", bg=C["bg"], fg=C["text"], font=self.F(14, True)).pack(side="left")
+        tk.Label(tr, text="Deck", bg=C["bg"], fg=C["acc"], font=self.F(14, True)).pack(side="left", padx=(4, 0))
         tk.Label(tt, text=f"{T('subtitle')} · v{VERSION}", bg=C["bg"], fg=C["muted"], font=self.F(8)).pack(anchor="w")
 
         self.nav = self.seg(full, [T("nav_scan"), T("nav_set"), T("nav_help")], self.page, self.show_page, w=self.W - 32, h=40)
@@ -1377,7 +1382,7 @@ class App:
     def build_scan(self, full):
         tk = self.tk
         p = tk.Frame(full, bg=C["bg"])
-        c = self.card(p)
+        c = self.card(p, accent_top=True)
         row = tk.Frame(c, bg=C["panel"]); row.pack(fill="x")
         self.dot_big = self.dot(row, 22); self.dot_big.pack(side="left", anchor="n", pady=(3, 0))
         tx = tk.Frame(row, bg=C["panel"]); tx.pack(side="left", fill="x", padx=(10, 0))
@@ -1453,10 +1458,10 @@ class App:
         self.lbl(p, T("help_title"), size=13, bold=True).pack(anchor="w", pady=(0, 10))
         steps = [("h1_t", "h1"), ("h2_t", "h2"), ("h3_t", "h3"), ("h4_t", "h4"), ("h5_t", "h5")]
         for i, (t, d) in enumerate(steps):
-            c = self.card(p)
+            c = self.card(p, accent_top=True)
             r = tk.Frame(c, bg=C["panel"]); r.pack(fill="x")
             n = tk.Canvas(r, width=28, height=28, bg=C["panel"], highlightthickness=0); n.pack(side="left", anchor="n")
-            n.create_oval(1, 1, 27, 27, fill=C["acc"], outline=""); n.create_text(14, 14, text=str(i + 1), fill="#0b0f14", font=self.F(11, True))
+            n.create_oval(1, 1, 27, 27, fill=C["acc"], outline=""); n.create_text(14, 14, text=str(i + 1), fill="#090a0c", font=self.F(11, True))
             tx = tk.Frame(r, bg=C["panel"]); tx.pack(side="left", fill="x", padx=(12, 0))
             self.lbl(tx, T(t), size=10, bold=True).pack(anchor="w")
             self.lbl(tx, T(d, k=pretty_key(self.c["scan_key"])), fg=C["muted"], size=9, wrap=280).pack(anchor="w")
@@ -1466,7 +1471,7 @@ class App:
             tk.Label(r, text="•", bg=C["panel"], fg=C["acc"], font=self.F(11, True)).pack(side="left", anchor="n")
             self.lbl(r, T(tk_), fg=C["muted"], size=9, wrap=300).pack(side="left", padx=(6, 0))
         def site():
-            try: subprocess.Popen(["xdg-open", self.c.get("url") or "https://cargodeck.onrender.com"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try: subprocess.Popen(["xdg-open", self.c.get("url") or "https://sccargodeck.com"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception: pass
         self.button(p, T("open_site"), site, primary=True, w=self.W - 52, h=40, size=10).pack(pady=(4, 16))
         return outer

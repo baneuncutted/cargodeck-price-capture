@@ -1,0 +1,31 @@
+Cargo Deck Price Capture 1.8.0
+
+Tag
+V1.8.0
+
+Titel
+Cargo Deck Price Capture 1.8.0
+
+--- Deutsch ---
+
+Neues Flight Deck Design im Stil von sccargodeck.com und direkte Verteilung über GitHub.
+
+- **Neues Design.** Fenster, Karten, Knöpfe, Sprachwahl, Overlay und App Logo nutzen jetzt das ruhige Obsidian und Gold Design der Website.
+- **Neue Adresse.** Standardadresse ist ab sofort `https://sccargodeck.com`. Bestehende Einstellungen mit der alten Render Adresse stellen sich automatisch um.
+- **Windows und Linux.** Beide Versionen kommen direkt über GitHub Releases mit Prüfsumme. Linux bleibt beim manuellen Scan mit PaddleOCR.
+
+Dateien
+- `CargoDeckPriceCapture.exe` für Windows 10 und 11, ohne Installation direkt starten.
+- `CargoDeckPriceCapture-linux.tar.gz` für Linux, entpacken und `./install.sh` ausführen.
+
+--- English ---
+
+New Flight Deck design matching sccargodeck.com and direct distribution via GitHub Releases.
+
+- **New design.** Window, cards, buttons, language switch, overlay and app icon now use the calm Obsidian and Gold look of the website.
+- **New address.** Default address is now `https://sccargodeck.com`. Existing configs using the old Render address migrate automatically.
+- **Windows and Linux.** Both builds ship directly via GitHub Releases with checksums. Linux stays on manual scanning with PaddleOCR.
+
+Files
+- `CargoDeckPriceCapture.exe` for Windows 10 and 11, run directly without installer.
+- `CargoDeckPriceCapture-linux.tar.gz` for Linux, extract and run `./install.sh`.

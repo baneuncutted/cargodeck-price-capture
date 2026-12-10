@@ -5,7 +5,7 @@ namespace CargoDeckScanner;
 
 class Config
 {
-    public string Url { get; set; } = "https://cargodeck.onrender.com";
+    public string Url { get; set; } = "https://sccargodeck.com";
     public string Code { get; set; } = "";
     public string Mode { get; set; } = "hotkey";   // hotkey oder auto
     public int Interval { get; set; } = 5;
@@ -42,6 +42,8 @@ class Config
             if (File.Exists(FilePath))
             {
                 var c = JsonSerializer.Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config();
+                if (string.IsNullOrWhiteSpace(c.Url) || c.Url.TrimEnd('/').Equals("https://cargodeck.onrender.com", StringComparison.OrdinalIgnoreCase))
+                    c.Url = "https://sccargodeck.com";
                 c.Interval = Math.Clamp(c.Interval, 3, 60);
                 if (string.IsNullOrEmpty(c.ScanKey)) c.ScanKey = "ö";
                 if (string.IsNullOrEmpty(c.AutoKey)) c.AutoKey = "ä";
