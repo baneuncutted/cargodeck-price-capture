@@ -2,11 +2,29 @@
 # Cargo Deck Price Capture für Linux
 # Liest das Star Citizen Handelsterminal per Texterkennung (Tesseract) und schickt die Preise an Cargo Deck.
 # Alles läuft lokal, an die Seite gehen nur der erkannte Text und ein verkleinertes Bild.
-import base64, io, json, math, os, queue, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request, wave
+import base64, hashlib, io, json, math, os, queue, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
+GITHUB_REPO = "baneuncutted/cargodeck-price-capture"
 APP = "cargodeck-scanner"
+WHATS_NEW = {
+    "de": [
+        "1-Klick-Update direkt in der App ohne manuelles Herunterladen",
+        "Alte Versionen werden beim Installieren und Updaten automatisch entfernt",
+        "Übersichtliche ‚Was ist neu‘-Anzeige direkt nach jedem Update",
+    ],
+    "en": [
+        "One-click updates right inside the app without manual downloads",
+        "Old versions are removed automatically on install and update",
+        "Clear ‘What's new’ summary shown right after every update",
+    ],
+    "fr": [
+        "Mise à jour en un clic dans l'app sans téléchargement manuel",
+        "Les anciennes versions sont supprimées automatiquement",
+        "Résumé clair des nouveautés affiché après chaque mise à jour",
+    ],
+}
 CODE_RE = re.compile(r"^[A-Z2-9]{12}$")
 TERMINAL_WORDS = re.compile(r"COMMODIT|SHOP INVENTOR|LOCAL MARKET|IN DEMAND|YOUR INVENTOR|SHOP QUANTIT", re.I)
 TERM_WORD = re.compile(r"SCU|INVENT|QUANTIT|CARGO|DEMAND|COMMODIT|BALANCE|MARKET|SHOP", re.I)
@@ -142,6 +160,22 @@ TEXT = {
     "lang": ("Sprache", "Language", "Langue"),
     "already": ("Price Capture läuft schon.", "Price Capture is already running.", "Price Capture est déjà lancé."),
     "started": ("Gestartet", "Started", "Démarré"),
+    "upd_title": ("Version & Updates", "Version & Updates", "Version et mises à jour"),
+    "upd_avail": ("Update verfügbar · v{v}", "Update available · v{v}", "Mise à jour · v{v}"),
+    "upd_btn": ("Jetzt updaten", "Update now", "Mettre à jour"),
+    "upd_check": ("Nach Updates suchen", "Check for updates", "Vérifier les mises à jour"),
+    "upd_checking": ("Prüfe…", "Checking…", "Vérification…"),
+    "upd_current": ("Aktuell", "Up to date", "À jour"),
+    "upd_badge_new": ("v{v} neu", "v{v} new", "v{v} dispo"),
+    "upd_dl": ("Lade v{v}… {p}%", "Downloading v{v}… {p}%", "Téléchargement v{v}… {p}%"),
+    "upd_inst": ("Alte Version entfernen & installieren…", "Removing old version & installing…", "Nettoyage et installation…"),
+    "upd_done": ("Update auf v{v} installiert, starte neu…", "Updated to v{v}, restarting…", "Mis à jour vers v{v}, redémarrage…"),
+    "upd_fail": ("Update fehlgeschlagen: {e}", "Update failed: {e}", "Échec de la mise à jour : {e}"),
+    "upd_none": ("Du nutzt bereits die neueste Version (v{v}).", "You are already on the latest version (v{v}).", "Tu utilises déjà la dernière version (v{v})."),
+    "upd_err": ("Update-Prüfung fehlgeschlagen.", "Could not check for updates.", "Impossible de vérifier les mises à jour."),
+    "news_title": ("Neu in v{v}", "What's new in v{v}", "Nouveautés v{v}"),
+    "news_btn": ("Was ist neu", "What's new", "Nouveautés"),
+    "news_ok": ("Verstanden", "Got it", "Compris"),
 }
 LANG = "de"
 def T(_key, **kw):
@@ -153,7 +187,8 @@ def T(_key, **kw):
 # ---------------------------------------------------------------- Einstellungen
 DEFAULTS = {"url": "https://sccargodeck.com", "code": "", "mode": "hotkey", "interval": 5,
             "scan_key": "<ctrl>+ö", "auto_key": "<ctrl>+ä", "sounds": True, "notify": True, "autostart": False,
-            "shot": "auto", "screen": "auto", "lang": "", "topmost": False, "pinned": False, "pin_x": -1, "pin_y": -1}
+            "shot": "auto", "screen": "auto", "lang": "", "topmost": False, "pinned": False, "pin_x": -1, "pin_y": -1,
+            "last_seen_ver": "", "pending_notes": {}}
 
 def load_conf():
     c = dict(DEFAULTS)
@@ -181,6 +216,246 @@ def set_autostart(on):
                 fh.write(f"[Desktop Entry]\nType=Application\nName=Cargo Deck Price Capture\nExec={sys.executable} {os.path.abspath(__file__)} --minimized\nIcon={APP}\nX-GNOME-Autostart-enabled=true\n")
         elif os.path.exists(f): os.remove(f)
     except Exception: pass
+
+# ---------------------------------------------------------------- Auto-Updater & Alt-Bereinigung
+def ver_tuple(v):
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(v or ""))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else (0, 0, 0)
+
+def ver_gt(a, b):
+    return ver_tuple(a) > ver_tuple(b)
+
+def clean_ver(v):
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", str(v or ""))
+    return m.group(1) if m else ""
+
+def parse_release_notes(body, lang="de"):
+    """Extrahiert 1–5 kurze, übersichtliche Stichpunkte in der gewünschten Sprache."""
+    if not body:
+        return []
+    text = str(body).replace("\r\n", "\n")
+    # Sprachabschnitte erkennen (## Deutsch, ## English, ## Français)
+    sec_map = {
+        "de": re.compile(r"^#{1,3}\s*(?:deutsch|german|de)\b", re.I),
+        "en": re.compile(r"^#{1,3}\s*(?:english|englisch|en)\b", re.I),
+        "fr": re.compile(r"^#{1,3}\s*(?:fran[cç]ais|french|fr)\b", re.I),
+    }
+    any_hdr = re.compile(r"^#{1,3}\s+\S")
+    lines = text.splitlines()
+    picked = []
+    in_sec = False
+    has_lang_secs = any(any(p.match(l.strip()) for p in sec_map.values()) for l in lines)
+    for raw in lines:
+        s = raw.strip()
+        if has_lang_secs:
+            if sec_map.get(lang, sec_map["en"]).match(s):
+                in_sec = True; continue
+            if any_hdr.match(s):
+                in_sec = False; continue
+            if not in_sec:
+                continue
+        if not s or s.startswith("#") or s.startswith("```") or s.startswith("---"):
+            continue
+        if re.search(r"\b(sha256|checksum|download|\.exe|\.tar\.gz)\b", s, re.I):
+            continue
+        is_bullet = bool(re.match(r"^[-*•]\s+", s))
+        s = re.sub(r"^[-*•]\s+", "", s)
+        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+        s = re.sub(r"`(.+?)`", r"\1", s).strip()
+        if len(s) < 4:
+            continue
+        if is_bullet or has_lang_secs:
+            picked.append(s[:140])
+            if len(picked) >= 5:
+                break
+    return picked
+
+def fetch_latest_release(site_url="https://sccargodeck.com"):
+    """Fragt zuerst sccargodeck.com/api/scanner-latest ab, Fallback direkt GitHub Releases."""
+    urls = []
+    base = str(site_url or "https://sccargodeck.com").strip().rstrip("/")
+    if base.startswith("http"):
+        urls.append((base + "/api/scanner-latest", False))
+    urls.append((f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest", True))
+    last_err = None
+    for u, is_gh in urls:
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": f"CargoDeckPriceCapture/{VERSION}", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+            tag = d.get("tag_name") if is_gh else d.get("tag")
+            ver = clean_ver(tag)
+            if not ver:
+                continue
+            raw_assets = d.get("assets") or []
+            assets = []
+            for a in raw_assets:
+                nm = a.get("name") or ""
+                dl = a.get("browser_download_url") if is_gh else a.get("url")
+                if nm and dl:
+                    assets.append({"name": nm, "url": dl, "size": int(a.get("size") or 0)})
+            if not assets and not is_gh:
+                continue
+            return {
+                "ver": ver,
+                "tag": tag or f"V{ver}",
+                "body": str(d.get("body") or ""),
+                "assets": assets,
+            }
+        except Exception as e:
+            last_err = e
+    if last_err:
+        raise last_err
+    return None
+
+def cleanup_old_linux_remnants():
+    """Entfernt alte/veraltete Installationsreste, ohne die aktive Installation oder Einstellungen anzutasten."""
+    home = os.path.expanduser("~")
+    cur_dir = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    old_dirs = [
+        os.path.join(home, ".local/share/cargodeck-price-capture"),
+        os.path.join(home, ".local/share/CargoDeckPriceCapture"),
+        os.path.join(home, ".local/share/CargoDeckScanner"),
+    ]
+    for d in old_dirs:
+        try:
+            if os.path.isdir(d) and os.path.realpath(d) != cur_dir:
+                shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+    old_files = [
+        os.path.join(home, ".local/bin/cargodeck-price-capture"),
+        os.path.join(home, ".local/share/applications/cargodeck-scanner.desktop"),
+        os.path.join(home, ".local/share/applications/cargodeck-price-capture.desktop"),
+        os.path.join(home, ".local/share/icons/hicolor/256x256/apps/cargodeck-price-capture.png"),
+    ]
+    for f in old_files:
+        try:
+            if os.path.lexists(f):
+                os.remove(f)
+        except Exception:
+            pass
+
+def install_linux_update(rel, conf, on_progress=None):
+    """Lädt das neueste Linux-Paket von GitHub, prüft SHA256, entfernt alte Versionen und installiert sauber neu."""
+    assets = rel.get("assets") or []
+    tgz = next((a for a in assets if a["name"].endswith(".tar.gz")), None)
+    sha_asset = next((a for a in assets if "sha256" in a["name"].lower() and "linux" in a["name"].lower()), None)
+    if not tgz:
+        raise RuntimeError("Linux package not found in release")
+
+    tmp = tempfile.mkdtemp(prefix="cargodeck-upd-")
+    try:
+        arc = os.path.join(tmp, "update.tar.gz")
+        req = urllib.request.Request(tgz["url"], headers={"User-Agent": f"CargoDeckPriceCapture/{VERSION}"})
+        h = hashlib.sha256()
+        total = tgz.get("size") or 0
+        got = 0
+        last_pct = -1
+        with urllib.request.urlopen(req, timeout=90) as r, open(arc, "wb") as out:
+            if not total:
+                try: total = int(r.headers.get("Content-Length") or 0)
+                except Exception: total = 0
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk); h.update(chunk); got += len(chunk)
+                if total > 0:
+                    pct = min(99, int(got * 100 / total))
+                    if pct != last_pct:
+                        last_pct = pct
+                        if on_progress: on_progress("dl", pct)
+        if on_progress: on_progress("inst", 100)
+
+        # Optional SHA-256 gegen Release-Prüfsumme verifizieren
+        if sha_asset:
+            try:
+                sreq = urllib.request.Request(sha_asset["url"], headers={"User-Agent": f"CargoDeckPriceCapture/{VERSION}"})
+                with urllib.request.urlopen(sreq, timeout=15) as sr:
+                    stxt = sr.read().decode("utf-8", "ignore").strip()
+                m = re.search(r"\b([0-9a-fA-F]{64})\b", stxt)
+                if m and m.group(1).lower() != h.hexdigest().lower():
+                    raise RuntimeError("SHA-256 mismatch")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+        ext = os.path.join(tmp, "ext")
+        os.makedirs(ext, exist_ok=True)
+        with tarfile.open(arc, "r:gz") as tf:
+            base_real = os.path.realpath(ext)
+            for mem in tf.getmembers():
+                target = os.path.realpath(os.path.join(ext, mem.name))
+                if not (target == base_real or target.startswith(base_real + os.sep)):
+                    raise RuntimeError("Unsafe archive path")
+            tf.extractall(ext)
+
+        # Quelle finden
+        src_dir = None
+        for root, _dirs, files in os.walk(ext):
+            if "cargodeck-scanner.py" in files:
+                src_dir = root; break
+        if not src_dir:
+            raise RuntimeError("cargodeck-scanner.py missing in archive")
+
+        home = os.path.expanduser("~")
+        dest = os.path.join(home, ".local/share", APP)
+        bin_dir = os.path.join(home, ".local/bin")
+        apps_dir = os.path.join(home, ".local/share/applications")
+        icons_dir = os.path.join(home, ".local/share/icons/hicolor/256x256/apps")
+
+        # Alte Versionen komplett entfernen (Einstellungen bleiben in ~/.config/cargodeck)
+        cleanup_old_linux_remnants()
+        if os.path.isdir(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest, exist_ok=True)
+        os.makedirs(bin_dir, exist_ok=True)
+        os.makedirs(apps_dir, exist_ok=True)
+        os.makedirs(icons_dir, exist_ok=True)
+
+        for fn in ("cargodeck-scanner.py", "cargodeck-scanner.png", "cargodeck-scanner-36.png", "install.sh", "uninstall.sh"):
+            sp = os.path.join(src_dir, fn)
+            if os.path.isfile(sp):
+                shutil.copy2(sp, os.path.join(dest, fn))
+        os.chmod(os.path.join(dest, "cargodeck-scanner.py"), 0o755)
+
+        src_ocr = os.path.join(src_dir, "ocr")
+        if os.path.isdir(src_ocr):
+            dst_ocr = os.path.join(dest, "ocr")
+            os.makedirs(dst_ocr, exist_ok=True)
+            for fn in os.listdir(src_ocr):
+                sp = os.path.join(src_ocr, fn)
+                if os.path.isfile(sp):
+                    shutil.copy2(sp, os.path.join(dst_ocr, fn))
+
+        icon_src = os.path.join(dest, "cargodeck-scanner.png")
+        if os.path.isfile(icon_src):
+            shutil.copy2(icon_src, os.path.join(icons_dir, f"{APP}.png"))
+
+        starter = os.path.join(bin_dir, APP)
+        with open(starter, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\nexec python3 \"{os.path.join(dest, 'cargodeck-scanner.py')}\" \"$@\"\n")
+        os.chmod(starter, 0o755)
+
+        appid = "io.github.baneuncutted.CargoDeckScanner"
+        with open(os.path.join(apps_dir, f"{appid}.desktop"), "w", encoding="utf-8") as fh:
+            fh.write(f"[Desktop Entry]\nType=Application\nName=Cargo Deck Price Capture\nComment=Star Citizen Handelsterminal lesen und an Cargo Deck senden\nExec={starter}\nIcon={APP}\nTerminal=false\nCategories=Game;Utility;\nStartupWMClass=Cargodeck-scanner\n")
+        try:
+            subprocess.run(["update-desktop-database", apps_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+
+        # Release-Notes für die "Was ist neu"-Anzeige nach dem Neustart sichern
+        body = rel.get("body") or ""
+        notes_map = {lg: parse_release_notes(body, lg) for lg in ("de", "en", "fr")}
+        conf["pending_notes"] = {k: v for k, v in notes_map.items() if v}
+        conf["last_seen_ver"] = VERSION
+        save_conf(conf)
+        return os.path.join(dest, "cargodeck-scanner.py")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 # ---------------------------------------------------------------- Töne
 def make_wav(notes, vol=0.07, rate=44100):
@@ -1543,13 +1818,26 @@ class App:
     """Moderne Qt-6-Oberfläche im Cargo Deck Flight-Deck-Stil (DE / EN / FR)."""
     W, H, MW, MH = 468, 760, 324, 174
 
-    def __init__(self, conf, minimized=False):
+    def __init__(self, conf, minimized=False, conf_existed=False):
         self.qt = _build_qt_widgets()
         qt = self.qt
         self.c = conf
         self.q = queue.Queue()
         self.demo_mode = bool(os.environ.get("CD_SCREENSHOT"))
         self.recording = None
+        self.upd_info = None
+        self.upd_busy = False
+        self.upd_checking = False
+        self.upd_msg = ""
+        self.show_news = bool(
+            "--updated" in sys.argv
+            or (conf_existed and conf.get("last_seen_ver") != VERSION)
+            or os.environ.get("CD_DEMO_NEWS") == "1"
+        )
+        if not self.demo_mode and not conf_existed and not conf.get("last_seen_ver"):
+            conf["last_seen_ver"] = VERSION
+            try: save_conf(conf)
+            except Exception: pass
 
         self.qapp = qt["QApplication"].instance() or qt["QApplication"](sys.argv)
         self.qapp.setApplicationName(APP)
@@ -1584,11 +1872,16 @@ class App:
             if not tesseract_ok() and not paddle():
                 self.state(T("no_tess"), "bad")
             threading.Thread(target=lambda: (paddle(), self.q.put(("engine", None))), daemon=True).start()
+            threading.Thread(target=cleanup_old_linux_remnants, daemon=True).start()
+            qt["QTimer"].singleShot(1800, lambda: self.check_updates(False))
             if not CODE_RE.match(conf.get("code", "")):
                 self.show_page(2)
         if os.environ.get("CD_PAGE"):
             self.show_page(int(os.environ["CD_PAGE"]))
         if self.demo_mode:
+            if os.environ.get("CD_DEMO_UPDATE") == "1":
+                self.upd_info = {"ver": "1.11.0", "tag": "V1.11.0", "body": "- Schnelleres Scannen am Terminal\n- Neue Stationen automatisch erkannt", "assets": []}
+                self.render_update_ui()
             if os.environ.get("CD_DEMO_STATE") == "running":
                 self.sc.running = True
                 self.cur_state = (T("running_hot"), "good")
@@ -1714,7 +2007,46 @@ class App:
             nl.addWidget(b, 1)
             self.nav_btns.append(b)
         fl.addWidget(nav_wrap)
-        fl.addSpacing(14)
+        fl.addSpacing(12)
+
+        # Kompaktes 1-Klick-Update-Banner (nur sichtbar wenn neue Version da ist)
+        self.upd_banner = qt["AccentCard"](C["acc"], radius=11)
+        ubl = qt["QHBoxLayout"](self.upd_banner); ubl.setContentsMargins(14, 10, 12, 10); ubl.setSpacing(10)
+        utx = qt["QVBoxLayout"](); utx.setContentsMargins(0, 0, 0, 0); utx.setSpacing(2)
+        self.upd_b_title = qt["QLabel"](""); self.upd_b_title.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #f2f4f7;")
+        self.upd_b_sub = qt["QLabel"](""); self.upd_b_sub.setStyleSheet("font-size: 11px; color: #98a0b0;"); self.upd_b_sub.setWordWrap(True)
+        utx.addWidget(self.upd_b_title); utx.addWidget(self.upd_b_sub)
+        ubl.addLayout(utx, 1)
+        self.upd_b_btn = qt["QPushButton"](T("upd_btn")); self.upd_b_btn.setObjectName("primaryBtn")
+        self.upd_b_btn.setFixedHeight(32); self.upd_b_btn.setStyleSheet("font-size: 11.5px; padding: 0 12px; border-radius: 8px;")
+        self.upd_b_btn.setCursor(Qt.PointingHandCursor)
+        self.upd_b_btn.clicked.connect(self.start_update)
+        ubl.addWidget(self.upd_b_btn, 0, Qt.AlignVCenter)
+        self.upd_banner.hide()
+        fl.addWidget(self.upd_banner)
+        self.upd_gap = qt["QWidget"](); self.upd_gap.setFixedHeight(10); self.upd_gap.hide()
+        fl.addWidget(self.upd_gap)
+
+        # Übersichtliche "Was ist neu"-Karte (direkt nach einem Update)
+        self.news_card = qt["AccentCard"](C["good"], radius=11)
+        ncl = qt["QVBoxLayout"](self.news_card); ncl.setContentsMargins(14, 11, 12, 11); ncl.setSpacing(6)
+        nhdr = qt["QHBoxLayout"](); nhdr.setContentsMargins(0, 0, 0, 2); nhdr.setSpacing(8)
+        ntitle = qt["QLabel"](T("news_title", v=VERSION)); ntitle.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #38c97a;")
+        nok = qt["QPushButton"](T("news_ok")); nok.setObjectName("smallBtn")
+        nok.setFixedHeight(26); nok.setCursor(Qt.PointingHandCursor)
+        nok.clicked.connect(self.dismiss_news)
+        nhdr.addWidget(ntitle, 1); nhdr.addWidget(nok)
+        ncl.addLayout(nhdr)
+        for line in self._current_notes():
+            nr = qt["QHBoxLayout"](); nr.setContentsMargins(0, 0, 0, 0); nr.setSpacing(7)
+            nd = qt["QLabel"]("•"); nd.setStyleSheet("color: #e2a84b; font-size: 13px; font-weight: 700;")
+            nt = qt["QLabel"](line); nt.setStyleSheet("font-size: 11.5px; color: #d7dce5;"); nt.setWordWrap(True)
+            nr.addWidget(nd, 0, Qt.AlignTop); nr.addWidget(nt, 1)
+            ncl.addLayout(nr)
+        self.news_card.setVisible(self.show_news)
+        fl.addWidget(self.news_card)
+        self.news_gap = qt["QWidget"](); self.news_gap.setFixedHeight(10); self.news_gap.setVisible(self.show_news)
+        fl.addWidget(self.news_gap)
 
         # Inhaltsseiten
         self.page_stack = qt["QStackedWidget"]()
@@ -1731,6 +2063,7 @@ class App:
         self.apply_pin()
         self.render_state()
         self.render_last()
+        self.render_update_ui()
         self._sync_logbox()
         self.show_engine()
 
@@ -1741,6 +2074,7 @@ class App:
 
         # Status-Hero-Karte mit 3px linker Statuskante
         self.hero_card = qt["AccentCard"](C["dim"])
+        self.hero_card.setSizePolicy(qt["QSizePolicy"].Expanding, qt["QSizePolicy"].Maximum)
         hl = qt["QVBoxLayout"](self.hero_card); hl.setContentsMargins(18, 16, 16, 16); hl.setSpacing(10)
 
         top = qt["QHBoxLayout"](); top.setContentsMargins(0, 0, 0, 0); top.setSpacing(10)
@@ -1793,7 +2127,7 @@ class App:
         log_card, lg = self._card(T("log"), self.eng_pill)
         self.logbox = qt["QPlainTextEdit"](); self.logbox.setObjectName("logView")
         self.logbox.setReadOnly(True)
-        self.logbox.setMinimumHeight(140)
+        self.logbox.setMinimumHeight(92)
         lg.addWidget(self.logbox, 1)
         lay.addWidget(log_card, 1)
         return p
@@ -1912,6 +2246,25 @@ class App:
         er.addWidget(self.eng_dot, 0, Qt.AlignTop); er.addWidget(self.engine_l, 1)
         el.addLayout(er)
         lay.addWidget(c_eng)
+
+        # Version & 1-Klick-Updates
+        self.upd_pill = qt["QLabel"](T("upd_current"))
+        self.upd_pill.setStyleSheet(self._badge_style("good"))
+        c_upd, ul = self._card(T("upd_title"), self.upd_pill)
+        self.upd_ver_l = qt["QLabel"](f"Cargo Deck Price Capture · v{VERSION}")
+        self.upd_ver_l.setStyleSheet("font-size: 12.5px; color: #d7dce5;")
+        self.upd_ver_l.setWordWrap(True)
+        ul.addWidget(self.upd_ver_l)
+        ub_row = qt["QHBoxLayout"](); ub_row.setSpacing(8)
+        self.upd_set_btn = qt["QPushButton"](T("upd_check")); self.upd_set_btn.setObjectName("smallBtn")
+        self.upd_set_btn.setFixedHeight(34); self.upd_set_btn.setCursor(Qt.PointingHandCursor)
+        self.upd_set_btn.clicked.connect(self._on_upd_set_click)
+        news_btn = qt["QPushButton"](T("news_btn")); news_btn.setObjectName("smallBtn")
+        news_btn.setFixedHeight(34); news_btn.setCursor(Qt.PointingHandCursor)
+        news_btn.clicked.connect(self.reopen_news)
+        ub_row.addWidget(self.upd_set_btn, 1); ub_row.addWidget(news_btn)
+        ul.addLayout(ub_row)
+        lay.addWidget(c_upd)
         lay.addStretch(1)
         return sa
 
@@ -2128,8 +2481,149 @@ class App:
                 elif kind == "cmd":
                     if v == "scan": self.sc.trigger(v)
                     elif v == "show": self.win.showNormal(); self.win.raise_(); self.win.activateWindow()
+                elif kind == "upd_found":
+                    self.upd_checking = False; self.upd_info = v; self.upd_msg = ""
+                    self.render_update_ui()
+                elif kind == "upd_none":
+                    self.upd_checking = False; self.upd_msg = ""
+                    if v: self.log(T("upd_none", v=VERSION))
+                    self.render_update_ui()
+                elif kind == "upd_err":
+                    self.upd_checking = False; self.upd_busy = False; self.upd_msg = ""
+                    if v: self.log(v)
+                    self.render_update_ui()
+                elif kind == "upd_prog":
+                    self.upd_msg = v
+                    self.render_update_ui()
+                elif kind == "upd_restart":
+                    self._finish_update_restart(v)
         except queue.Empty:
             pass
+
+    # ------------------------------------------------ Updates & Was ist neu
+    def _current_notes(self):
+        pn = self.c.get("pending_notes")
+        if isinstance(pn, dict):
+            lst = pn.get(LANG) or pn.get("en") or pn.get("de")
+            if isinstance(lst, list) and lst:
+                return lst[:5]
+        return WHATS_NEW.get(LANG) or WHATS_NEW["en"]
+
+    def dismiss_news(self):
+        self.show_news = False
+        self.c["last_seen_ver"] = VERSION
+        self.c["pending_notes"] = {}
+        self.save()
+        if getattr(self, "news_card", None): self.news_card.hide()
+        if getattr(self, "news_gap", None): self.news_gap.hide()
+
+    def reopen_news(self):
+        self.show_news = True
+        if getattr(self, "news_card", None): self.news_card.show()
+        if getattr(self, "news_gap", None): self.news_gap.show()
+
+    def render_update_ui(self):
+        has = bool(self.upd_info and ver_gt(self.upd_info.get("ver"), VERSION))
+        if getattr(self, "upd_banner", None):
+            self.upd_banner.setVisible(has)
+            self.upd_gap.setVisible(has)
+            if getattr(self, "news_card", None):
+                show_n = self.show_news and not has
+                self.news_card.setVisible(show_n)
+                self.news_gap.setVisible(show_n)
+            if has:
+                v = self.upd_info["ver"]
+                self.upd_b_title.setText(T("upd_avail", v=v))
+                if self.upd_msg:
+                    self.upd_b_sub.setText(self.upd_msg)
+                else:
+                    pts = parse_release_notes(self.upd_info.get("body") or "", LANG)
+                    self.upd_b_sub.setText(pts[0] if pts else f"GitHub Release {self.upd_info.get('tag') or 'v' + v}")
+                self.upd_b_btn.setEnabled(not self.upd_busy)
+                self.upd_b_btn.setText(T("upd_checking") if self.upd_busy else T("upd_btn"))
+        if getattr(self, "upd_pill", None):
+            if has:
+                self.upd_pill.setText(T("upd_badge_new", v=self.upd_info["ver"]))
+                self.upd_pill.setStyleSheet(self._badge_style("warn"))
+                self.upd_set_btn.setText(T("upd_btn"))
+                self.upd_set_btn.setObjectName("primaryBtn")
+                self.upd_set_btn.setStyleSheet("font-size: 12px; border-radius: 8px; padding: 0 12px;")
+            else:
+                self.upd_pill.setText(T("upd_checking") if self.upd_checking else T("upd_current"))
+                self.upd_pill.setStyleSheet(self._badge_style("muted" if self.upd_checking else "good"))
+                self.upd_set_btn.setText(T("upd_checking") if self.upd_checking else T("upd_check"))
+                self.upd_set_btn.setObjectName("smallBtn")
+                self.upd_set_btn.setStyleSheet("")
+            self.upd_set_btn.setEnabled(not self.upd_busy and not self.upd_checking)
+            self.upd_set_btn.style().unpolish(self.upd_set_btn); self.upd_set_btn.style().polish(self.upd_set_btn)
+            if self.upd_msg:
+                self.upd_ver_l.setText(self.upd_msg)
+            else:
+                self.upd_ver_l.setText(f"Cargo Deck Price Capture · v{VERSION}")
+
+    def _on_upd_set_click(self):
+        if self.upd_info and ver_gt(self.upd_info.get("ver"), VERSION):
+            self.start_update()
+        else:
+            self.check_updates(True)
+
+    def check_updates(self, manual=False):
+        if self.upd_busy or self.upd_checking or self.demo_mode:
+            return
+        self.upd_checking = True
+        if manual:
+            self.render_update_ui()
+        def go():
+            try:
+                rel = fetch_latest_release(self.c.get("url") or "https://sccargodeck.com")
+                if rel and ver_gt(rel.get("ver"), VERSION):
+                    self.q.put(("upd_found", rel))
+                else:
+                    self.q.put(("upd_none", manual))
+            except Exception:
+                self.q.put(("upd_err", T("upd_err") if manual else ""))
+        threading.Thread(target=go, daemon=True).start()
+
+    def start_update(self):
+        if self.upd_busy or not self.upd_info or self.demo_mode:
+            return
+        rel = dict(self.upd_info)
+        v = rel["ver"]
+        self.upd_busy = True
+        self.upd_msg = T("upd_dl", v=v, p=0)
+        self.render_update_ui()
+        self.log(self.upd_msg)
+        def go():
+            try:
+                def prog(stage, pct):
+                    msg = T("upd_dl", v=v, p=pct) if stage == "dl" else T("upd_inst")
+                    self.q.put(("upd_prog", msg))
+                new_script = install_linux_update(rel, self.c, on_progress=prog)
+                self.q.put(("upd_restart", (new_script, v)))
+            except Exception as e:
+                self.q.put(("upd_err", T("upd_fail", e=str(e))))
+        threading.Thread(target=go, daemon=True).start()
+
+    def _finish_update_restart(self, info):
+        new_script, v = info
+        was_run = self.sc.running
+        self.log(T("upd_done", v=v))
+        try: self.read(); self.save()
+        except Exception: pass
+        self.sc.hot.stop(); self.sc.portal.stop()
+        try: os.remove(SOCK)
+        except Exception: pass
+        cmd = [sys.executable, new_script, "--restart", "--updated"]
+        if was_run:
+            cmd.append("--was-running")
+        try:
+            subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            self.upd_busy = False
+            self.log(T("upd_fail", e=str(e)))
+            self.render_update_ui()
+            return
+        os._exit(0)
 
     # ------------------------------------------------ Einstellungen
     def read(self):
@@ -2290,6 +2784,7 @@ def main():
         print(f"{sum(len(p['lines']) for p in r['passes'])} Zeilen in {r['seconds']} s"); return
     if "--shot-test" in args:
         im, how = screenshot(); print(how, im.size); return
+    conf_existed = os.path.exists(CONF_FILE)
     conf = load_conf()
     env_lang = os.environ.get("CD_LANG") or conf.get("lang")
     if env_lang in ("de", "en", "fr"):
@@ -2298,6 +2793,11 @@ def main():
         sys_l = os.environ.get("LANG", "").lower()
         LANG = "de" if sys_l.startswith("de") else "fr" if sys_l.startswith("fr") else "en"
     if not os.environ.get("CD_SCREENSHOT"):
+        if "--restart" in args:
+            for _ in range(25):
+                if not send_command("show"):
+                    break
+                time.sleep(0.2)
         # nur eine Instanz, eine zweite holt das Fenster nach vorne
         if send_command("show"): print(T("already")); return
     try:
@@ -2308,7 +2808,7 @@ def main():
         import PySide6  # noqa: F401
     except ImportError:
         print("PySide6 fehlt / is missing: install.sh ausführen oder pip install --user PySide6"); sys.exit(1)
-    App(conf, minimized="--minimized" in args).run()
+    App(conf, minimized="--minimized" in args, conf_existed=conf_existed).run()
 
 if __name__ == "__main__":
     main()

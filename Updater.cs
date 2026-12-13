@@ -1,0 +1,379 @@
+using System.Diagnostics;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+namespace CargoDeckScanner;
+
+class ReleaseAsset
+{
+    public string Name { get; set; } = "";
+    public string Url { get; set; } = "";
+    public long Size { get; set; }
+}
+
+class ReleaseInfo
+{
+    public string Ver { get; set; } = "";
+    public string Tag { get; set; } = "";
+    public string Body { get; set; } = "";
+    public List<ReleaseAsset> Assets { get; set; } = new();
+}
+
+static class Updater
+{
+    public const string GithubRepo = "baneuncutted/cargodeck-price-capture";
+    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    static readonly Regex ExeNameRe = new(@"^CargoDeck(PriceCapture|Scanner).*\.exe$", RegexOptions.IgnoreCase);
+
+    static Updater()
+    {
+        try { Http.DefaultRequestHeaders.UserAgent.ParseAdd("CargoDeckPriceCapture/1.10.0"); } catch { }
+    }
+
+    public static List<string> DefaultWhatsNew(string lang) => lang switch
+    {
+        "fr" => new()
+        {
+            "Mise à jour en un clic dans l'app sans téléchargement manuel",
+            "Les anciennes versions sont supprimées automatiquement",
+            "Résumé clair des nouveautés affiché après chaque mise à jour",
+        },
+        "en" => new()
+        {
+            "One-click updates right inside the app without manual downloads",
+            "Old versions are removed automatically on install and update",
+            "Clear 'What's new' summary shown right after every update",
+        },
+        _ => new()
+        {
+            "1-Klick-Update direkt in der App ohne manuelles Herunterladen",
+            "Alte Versionen werden beim Installieren und Updaten automatisch entfernt",
+            "Übersichtliche ‚Was ist neu‘-Anzeige direkt nach jedem Update",
+        },
+    };
+
+    public static string CleanVer(string raw)
+    {
+        var m = Regex.Match(raw ?? "", @"(\d+\.\d+(?:\.\d+)?)");
+        return m.Success ? m.Groups[1].Value : "";
+    }
+
+    public static (int, int, int) VerTuple(string raw)
+    {
+        var m = Regex.Match(raw ?? "", @"(\d+)\.(\d+)(?:\.(\d+))?");
+        if (!m.Success) return (0, 0, 0);
+        return (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0);
+    }
+
+    public static bool VerGt(string a, string b)
+    {
+        var x = VerTuple(a);
+        var y = VerTuple(b);
+        if (x.Item1 != y.Item1) return x.Item1 > y.Item1;
+        if (x.Item2 != y.Item2) return x.Item2 > y.Item2;
+        return x.Item3 > y.Item3;
+    }
+
+    public static List<string> ParseReleaseNotes(string body, string lang = "de")
+    {
+        var picked = new List<string>();
+        if (string.IsNullOrWhiteSpace(body)) return picked;
+        var lines = body.Replace("\r\n", "\n").Split('\n');
+        var secDe = new Regex(@"^#{1,3}\s*(?:deutsch|german|de)\b", RegexOptions.IgnoreCase);
+        var secEn = new Regex(@"^#{1,3}\s*(?:english|englisch|en)\b", RegexOptions.IgnoreCase);
+        var secFr = new Regex(@"^#{1,3}\s*(?:fran[cç]ais|french|fr)\b", RegexOptions.IgnoreCase);
+        var anyHdr = new Regex(@"^#{1,3}\s+\S");
+        var skipTech = new Regex(@"\b(sha256|checksum|download|\.exe|\.tar\.gz)\b", RegexOptions.IgnoreCase);
+        var bullet = new Regex(@"^[-*•]\s+");
+
+        var want = lang == "de" ? secDe : lang == "fr" ? secFr : secEn;
+        bool hasLangSecs = lines.Any(l => { var s = l.Trim(); return secDe.IsMatch(s) || secEn.IsMatch(s) || secFr.IsMatch(s); });
+        bool inSec = false;
+
+        foreach (var raw in lines)
+        {
+            var s = raw.Trim();
+            if (hasLangSecs)
+            {
+                if (want.IsMatch(s)) { inSec = true; continue; }
+                if (anyHdr.IsMatch(s)) { inSec = false; continue; }
+                if (!inSec) continue;
+            }
+            if (string.IsNullOrEmpty(s) || s.StartsWith("#") || s.StartsWith("```") || s.StartsWith("---")) continue;
+            if (skipTech.IsMatch(s)) continue;
+            bool isBullet = bullet.IsMatch(s);
+            s = bullet.Replace(s, "");
+            s = Regex.Replace(s, @"\*\*(.+?)\*\*", "$1");
+            s = Regex.Replace(s, @"`(.+?)`", "$1").Trim();
+            if (s.Length < 4) continue;
+            if (isBullet || hasLangSecs)
+            {
+                picked.Add(s.Length > 140 ? s[..140] : s);
+                if (picked.Count >= 5) break;
+            }
+        }
+        return picked;
+    }
+
+    public static async Task<ReleaseInfo> FetchLatestAsync(string siteUrl)
+    {
+        var urls = new List<(string url, bool isGh)>();
+        var baseUrl = (siteUrl ?? "https://sccargodeck.com").Trim().TrimEnd('/');
+        if (baseUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            urls.Add((baseUrl + "/api/scanner-latest", false));
+        urls.Add(($"https://api.github.com/repos/{GithubRepo}/releases/latest", true));
+
+        Exception lastErr = null;
+        foreach (var (u, isGh) in urls)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, u);
+                req.Headers.Accept.ParseAdd("application/json");
+                using var res = await Http.SendAsync(req);
+                if (!res.IsSuccessStatusCode) continue;
+                var txt = await res.Content.ReadAsStringAsync();
+                var d = JsonNode.Parse(txt);
+                if (d == null) continue;
+                var tag = (string)(isGh ? d["tag_name"] : d["tag"]) ?? "";
+                var ver = CleanVer(tag);
+                if (string.IsNullOrEmpty(ver)) continue;
+                var assets = new List<ReleaseAsset>();
+                if (d["assets"] is JsonArray arr)
+                {
+                    foreach (var a in arr)
+                    {
+                        var nm = (string)a?["name"] ?? "";
+                        var dl = (string)(isGh ? a?["browser_download_url"] : a?["url"]) ?? "";
+                        long sz = 0; try { sz = a?["size"]?.GetValue<long>() ?? 0; } catch { }
+                        if (!string.IsNullOrEmpty(nm) && !string.IsNullOrEmpty(dl))
+                            assets.Add(new ReleaseAsset { Name = nm, Url = dl, Size = sz });
+                    }
+                }
+                if (assets.Count == 0 && !isGh) continue;
+                return new ReleaseInfo
+                {
+                    Ver = ver,
+                    Tag = string.IsNullOrEmpty(tag) ? "V" + ver : tag,
+                    Body = (string)d["body"] ?? "",
+                    Assets = assets,
+                };
+            }
+            catch (Exception ex) { lastErr = ex; }
+        }
+        if (lastErr != null) throw lastErr;
+        return null;
+    }
+
+    // Beendet laufende ältere Versionen, damit eine neu heruntergeladene .exe sofort starten kann
+    public static bool StopOlderRunningInstances(string currentVer)
+    {
+        bool stopped = false;
+        int myPid = Environment.ProcessId;
+        foreach (var pname in new[] { "CargoDeckPriceCapture", "CargoDeckScanner" })
+        {
+            Process[] procs;
+            try { procs = Process.GetProcessesByName(pname); } catch { continue; }
+            foreach (var p in procs)
+            {
+                try
+                {
+                    if (p.Id == myPid) continue;
+                    string path = null;
+                    try { path = p.MainModule?.FileName; } catch { }
+                    string pver = "";
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                    {
+                        try { pver = CleanVer(FileVersionInfo.GetVersionInfo(path).FileVersion); } catch { }
+                    }
+                    if (!string.IsNullOrEmpty(pver) && VerGt(currentVer, pver))
+                    {
+                        try { p.CloseMainWindow(); } catch { }
+                        if (!p.WaitForExit(2500)) { try { p.Kill(); p.WaitForExit(2000); } catch { } }
+                        stopped = true;
+                    }
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+        }
+        return stopped;
+    }
+
+    // Entfernt alte .exe-Versionen (im selben Ordner, Downloads und LocalAppData) sowie ggf. alte Store-Pakete
+    public static int CleanupOldVersions(string currentVer)
+    {
+        int removed = 0;
+        string self = "";
+        try { self = Path.GetFullPath(Environment.ProcessPath ?? ""); } catch { }
+        if (string.IsNullOrEmpty(self)) return 0;
+
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try { var d = Path.GetDirectoryName(self); if (!string.IsNullOrEmpty(d)) dirs.Add(d); } catch { }
+        try
+        {
+            var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CargoDeckPriceCapture");
+            if (Directory.Exists(local)) dirs.Add(local);
+        }
+        catch { }
+        try
+        {
+            var dl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            if (Directory.Exists(dl)) dirs.Add(dl);
+        }
+        catch { }
+
+        foreach (var dir in dirs)
+        {
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(dir, "*.exe", SearchOption.TopDirectoryOnly); } catch { continue; }
+            foreach (var f in files)
+            {
+                try
+                {
+                    var full = Path.GetFullPath(f);
+                    if (string.Equals(full, self, StringComparison.OrdinalIgnoreCase)) continue;
+                    var name = Path.GetFileName(full);
+                    if (!ExeNameRe.IsMatch(name)) continue;
+                    string fv = "";
+                    try { fv = CleanVer(FileVersionInfo.GetVersionInfo(full).FileVersion); } catch { }
+                    // Niemals eine neuere Version löschen! Nur ältere oder gleichalte Duplikate wie "(1).exe" entfernen.
+                    if (!string.IsNullOrEmpty(fv) && VerGt(fv, currentVer)) continue;
+                    File.Delete(full);
+                    removed++;
+                }
+                catch { }
+            }
+        }
+
+        // Falls noch eine alte Microsoft-Store-App installiert war, diese im Hintergrund sauber entfernen
+        if (!Packaged.IsPackaged)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("powershell.exe",
+                    "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"Get-AppxPackage -Name '*CargoDeck*' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                };
+                Process.Start(psi);
+            }
+            catch { }
+        }
+        return removed;
+    }
+
+    public static async Task DownloadAndLaunchUpdateAsync(ReleaseInfo rel, string currentVer, Config cfg, bool wasRunning, Action<string, int> onProgress)
+    {
+        if (Packaged.IsPackaged)
+            throw new InvalidOperationException("Store version cannot self-update");
+
+        var exeAsset = rel.Assets.FirstOrDefault(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+        var shaAsset = rel.Assets.FirstOrDefault(a => a.Name.Contains("sha256", StringComparison.OrdinalIgnoreCase) && !a.Name.Contains("linux", StringComparison.OrdinalIgnoreCase));
+        if (exeAsset == null) throw new InvalidOperationException("Windows executable not found in release");
+
+        var self = Path.GetFullPath(Environment.ProcessPath ?? throw new InvalidOperationException("Process path unknown"));
+        var dir = Path.GetDirectoryName(self)!;
+        var tmpExe = Path.Combine(dir, "CargoDeckPriceCapture.new.exe");
+        if (File.Exists(tmpExe)) try { File.Delete(tmpExe); } catch { }
+
+        string actualHash;
+        using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+        {
+            dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"CargoDeckPriceCapture/{currentVer}");
+            using var res = await dlClient.GetAsync(exeAsset.Url, HttpCompletionOption.ResponseHeadersRead);
+            res.EnsureSuccessStatusCode();
+            long total = res.Content.Headers.ContentLength ?? exeAsset.Size;
+            long got = 0;
+            int lastPct = -1;
+            using var sha = SHA256.Create();
+            using var src = await res.Content.ReadAsStreamAsync();
+            using (var dst = new FileStream(tmpExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+            {
+                var buf = new byte[65536];
+                int n;
+                while ((n = await src.ReadAsync(buf, 0, buf.Length)) > 0)
+                {
+                    await dst.WriteAsync(buf, 0, n);
+                    sha.TransformBlock(buf, 0, n, null, 0);
+                    got += n;
+                    if (total > 0)
+                    {
+                        int pct = (int)Math.Min(99, got * 100 / total);
+                        if (pct != lastPct) { lastPct = pct; onProgress?.Invoke("dl", pct); }
+                    }
+                }
+                sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            }
+            actualHash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+        }
+
+        onProgress?.Invoke("inst", 100);
+
+        // SHA-256 gegen Release-Prüfsumme verifizieren
+        if (shaAsset != null)
+        {
+            try
+            {
+                var stxt = await Http.GetStringAsync(shaAsset.Url);
+                var m = Regex.Match(stxt ?? "", @"\b([0-9a-fA-F]{64})\b");
+                if (m.Success && !string.Equals(m.Groups[1].Value, actualHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(tmpExe); } catch { }
+                    throw new InvalidOperationException("SHA-256 mismatch");
+                }
+            }
+            catch (InvalidOperationException) { throw; }
+            catch { }
+        }
+
+        // Release-Notes für "Was ist neu" nach dem Neustart sichern
+        var notes = new Dictionary<string, List<string>>();
+        foreach (var lg in new[] { "de", "en", "fr" })
+        {
+            var pts = ParseReleaseNotes(rel.Body, lg);
+            if (pts.Count > 0) notes[lg] = pts;
+        }
+        cfg.PendingNotes = notes;
+        cfg.LastSeenVersion = currentVer;
+        cfg.Save();
+
+        // Zielname immer sauber "CargoDeckPriceCapture.exe" im selben Ordner
+        var targetExe = Path.Combine(dir, "CargoDeckPriceCapture.exe");
+        var psPath = Path.Combine(Path.GetTempPath(), $"cargodeck-upd-{Environment.ProcessId}.ps1");
+        static string PsEsc(string s) => "'" + (s ?? "").Replace("'", "''") + "'";
+        var argsList = wasRunning ? "'--restart','--updated','--run'" : "'--restart','--updated'";
+        var ps = new StringBuilder();
+        ps.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
+        ps.AppendLine($"$pid0 = {Environment.ProcessId}");
+        ps.AppendLine($"$self = {PsEsc(self)}");
+        ps.AppendLine($"$newExe = {PsEsc(tmpExe)}");
+        ps.AppendLine($"$target = {PsEsc(targetExe)}");
+        ps.AppendLine("for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $pid0)) { break }; Start-Sleep -Milliseconds 250 }");
+        ps.AppendLine("Get-AppxPackage -Name '*CargoDeck*' | Remove-AppxPackage");
+        ps.AppendLine("for ($i = 0; $i -lt 20; $i++) {");
+        ps.AppendLine("  try {");
+        ps.AppendLine("    if (($self -ne $target) -and (Test-Path $self)) { Remove-Item -LiteralPath $self -Force }");
+        ps.AppendLine("    Move-Item -LiteralPath $newExe -Destination $target -Force");
+        ps.AppendLine("    if (Test-Path $target) { break }");
+        ps.AppendLine("  } catch { Start-Sleep -Milliseconds 300 }");
+        ps.AppendLine("}");
+        ps.AppendLine($"Start-Process -FilePath $target -ArgumentList @({argsList})");
+        ps.AppendLine("Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force");
+        File.WriteAllText(psPath, ps.ToString(), new UTF8Encoding(false));
+
+        var psi = new ProcessStartInfo("powershell.exe",
+            $"-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{psPath}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        };
+        Process.Start(psi);
+    }
+}

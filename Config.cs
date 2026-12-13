@@ -27,6 +27,9 @@ class Config
     public int OvlY { get; set; } = -1;
     public bool GameLog { get; set; } = false;      // Käufe aus der Game.log übernehmen (Beta, aus bis man es einschaltet)
     public string GameLogPath { get; set; } = "";   // leer heißt automatisch suchen
+    public string LastSeenVersion { get; set; } = "";
+    public Dictionary<string, List<string>> PendingNotes { get; set; } = new();
+    public static bool ConfigExisted { get; private set; }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern ushort GetUserDefaultUILanguage();
     public static string SystemLang()
@@ -49,6 +52,7 @@ class Config
         {
             if (File.Exists(FilePath))
             {
+                ConfigExisted = true;
                 var c = JsonSerializer.Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config();
                 if (string.IsNullOrWhiteSpace(c.Url) || c.Url.TrimEnd('/').Equals("https://cargodeck.onrender.com", StringComparison.OrdinalIgnoreCase))
                     c.Url = "https://sccargodeck.com";

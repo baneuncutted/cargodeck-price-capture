@@ -27,7 +27,7 @@ class MainForm : Form
 
     // Größe in logischen Pixeln (identisch zur Linux-Qt6-Version): großes Fenster hochkant, kleines Mini-Fenster immer im Vordergrund
     const int FW = 468, FH = 760, CW = 428, MW = 324, MH = 174;
-    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.9.0";
+    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.10.0";
 
     readonly Config cfg = Config.Load();
     readonly bool startInTray;
@@ -53,8 +53,13 @@ class MainForm : Form
     Toggle cAutoMode, cSound, cNotify, cAutostart, cTop;
     Label lState, lStateSub, lLast, lLastSub, lEngine, lMiniState, lMiniSub, lMiniLast, lQueue;
     RButton bQueueOpen;
-    CardPanel heroCard, miniCard;
-    PillBadge stBadge, kbdBadge, engBadge;
+    CardPanel heroCard, miniCard, updBanner, newsCard, logCard, logWrap;
+    PillBadge stBadge, kbdBadge, engBadge, updBadge;
+    Label lUpdTitle, lUpdSub, lUpdVer;
+    RButton bUpdBanner, bUpdSet;
+    ReleaseInfo updInfo;
+    bool updBusy, updChecking, showNews;
+    string updMsg = "";
     Panel dot, miniDot;
     ListBox log;
     NotifyIcon tray;
@@ -80,10 +85,16 @@ class MainForm : Form
     int S(float v) => (int)Math.Round(v * k);
 
     readonly bool startRun;
-    public MainForm(bool tray, bool run = false)
+    public MainForm(bool tray, bool run = false, bool updated = false)
     {
         startInTray = tray; startRun = run;
         Lang.Code = cfg.Lang;
+        showNews = updated || (Config.ConfigExisted && !string.Equals(cfg.LastSeenVersion, Ver, StringComparison.OrdinalIgnoreCase));
+        if (!Config.ConfigExisted && string.IsNullOrEmpty(cfg.LastSeenVersion))
+        {
+            cfg.LastSeenVersion = Ver;
+            cfg.Save();
+        }
         AutoScaleMode = AutoScaleMode.None;
         k = DeviceDpi / 96f;
         Text = "Cargo Deck Price Capture";
@@ -216,17 +227,91 @@ class MainForm : Form
         // Reiter (3 Segmente mit großzügigem Abstand)
         nav = new Seg { Left = S(20), Top = S(66), Width = S(CW), Height = S(42), Items = new[] { T("nav_scan"), T("nav_set"), T("nav_help") }, Font = new Font("Segoe UI", 9.75f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
         full.Controls.Add(nav);
+
+        // Kompaktes 1-Klick-Update-Banner (nur sichtbar wenn neue Version da ist)
+        updBanner = Card(full, 118, 60, null, 20, CW, false, cAccent);
+        lUpdTitle = L(updBanner, "", 16, 10, cText, 9.75f, true, 266, 20);
+        lUpdSub = L(updBanner, "", 16, 31, cMuted, 8.25f, false, 266, 20);
+        bUpdBanner = Btn(updBanner, T("upd_btn"), CW - 134, 14, 120, 32, true, null, 9f);
+        bUpdBanner.Click += (s, e) => _ = StartUpdateAsync();
+        updBanner.Visible = false;
+
+        // Übersichtliche "Was ist neu"-Karte (direkt nach einem Update)
+        newsCard = BuildNewsCard();
+        full.Controls.Add(newsCard);
+
         pgScan = new Panel { Left = S(20), Top = S(122), Width = S(CW), Height = S(FH - 122 - 16), BackColor = cBg };
         pgSet = new Panel { Left = S(20), Top = S(122), Width = S(CW + 14), Height = S(FH - 122 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
         pgHelp = new Panel { Left = S(20), Top = S(122), Width = S(CW + 14), Height = S(FH - 122 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
         full.Controls.Add(pgScan); full.Controls.Add(pgSet); full.Controls.Add(pgHelp);
-        Dark(pgSet); Dark(pgHelp);
+        Dark(pgSet); Dark(pgHelp); Dark(pgScan);
         nav.Changed += (s, e) => ShowPage(nav.Selected);
 
         BuildScan(); BuildSettings(); BuildHelp(); BuildMini();
+        RenderUpdateUi();
         ShowPage(page);
         ShowQueue();
         ResumeLayout();
+    }
+
+    List<string> CurrentNotes()
+    {
+        if (cfg.PendingNotes != null && cfg.PendingNotes.Count > 0)
+        {
+            if (cfg.PendingNotes.TryGetValue(Lang.Code, out var l1) && l1 != null && l1.Count > 0) return l1.Take(5).ToList();
+            if (cfg.PendingNotes.TryGetValue("en", out var l2) && l2 != null && l2.Count > 0) return l2.Take(5).ToList();
+            if (cfg.PendingNotes.TryGetValue("de", out var l3) && l3 != null && l3.Count > 0) return l3.Take(5).ToList();
+        }
+        return Updater.DefaultWhatsNew(Lang.Code);
+    }
+
+    CardPanel BuildNewsCard()
+    {
+        var nc = new CardPanel { Left = S(20), Top = S(118), Width = S(CW), Height = S(100), Fill = cPanel, LineColor = cLine, GlowColor = cGood, LeftAccent = cGood, BackColor = cPanel, Visible = false };
+        L(nc, T("news_title", Ver), 16, 11, cGood, 9.75f, true, 286, 22);
+        var bOk = Btn(nc, T("news_ok"), CW - 108, 8, 94, 26, false, null, 8.5f);
+        bOk.Click += (s, e) => DismissNews();
+        int ny = 38;
+        foreach (var pt in CurrentNotes())
+        {
+            L(nc, "•", 16, ny - 1, cAccent, 10.5f, true);
+            ny = Wrap(nc, pt, 30, ny, CW - 46, cText, 8.75f) + 4;
+        }
+        nc.Height = S(ny + 8);
+        return nc;
+    }
+
+    void LayoutTopBanner()
+    {
+        if (pgScan == null || pgScan.IsDisposed) return;
+        int topPx = S(122);
+        if (updBanner != null && updBanner.Visible) topPx = updBanner.Bottom + S(10);
+        else if (newsCard != null && newsCard.Visible) topPx = newsCard.Bottom + S(10);
+        int hPx = Math.Max(S(260), S(FH - 16) - topPx);
+        pgScan.Top = topPx; pgScan.Height = hPx;
+        pgSet.Top = topPx; pgSet.Height = hPx;
+        pgHelp.Top = topPx; pgHelp.Height = hPx;
+        if (logCard != null && !logCard.IsDisposed)
+        {
+            int rem = hPx - S(402);
+            if (rem < S(112))
+            {
+                pgScan.AutoScroll = true;
+                pgScan.Width = S(CW + 14);
+                logCard.Height = S(132);
+            }
+            else
+            {
+                pgScan.AutoScroll = false;
+                pgScan.Width = S(CW);
+                logCard.Height = rem;
+            }
+            if (logWrap != null && !logWrap.IsDisposed)
+            {
+                logWrap.Height = Math.Max(S(48), logCard.Height - S(48));
+                if (log != null && !log.IsDisposed) log.Height = Math.Max(S(32), logWrap.Height - S(12));
+            }
+        }
     }
 
     void ApplyStatusBadge(Color col)
@@ -268,14 +353,14 @@ class MainForm : Form
         bQueueOpen.Click += (s, e) => OpenSite();
 
         int lgTop = 402;
-        var lg = Card(p, lgTop, FH - 122 - 16 - lgTop, T("log_title"), 0, CW);
-        engBadge = Badge(lg, T("engine_load"), CW - 118, 8, 102, 22, Color.FromArgb(0x18, 0x1c, 0x23), Color.FromArgb(0x2a, 0x30, 0x3d), cMuted);
-        var logWrap = new CardPanel { Left = S(14), Top = S(36), Width = S(CW - 28), Height = lg.Height - S(48), Fill = cBgIn, LineColor = Color.FromArgb(0x1e, 0x23, 0x2d), Radius = 8, BackColor = cBgIn };
+        logCard = Card(p, lgTop, FH - 122 - 16 - lgTop, T("log_title"), 0, CW);
+        engBadge = Badge(logCard, T("engine_load"), CW - 118, 8, 102, 22, Color.FromArgb(0x18, 0x1c, 0x23), Color.FromArgb(0x2a, 0x30, 0x3d), cMuted);
+        logWrap = new CardPanel { Left = S(14), Top = S(36), Width = S(CW - 28), Height = logCard.Height - S(48), Fill = cBgIn, LineColor = Color.FromArgb(0x1e, 0x23, 0x2d), Radius = 8, BackColor = cBgIn };
         log = new ListBox { Left = S(8), Top = S(6), Width = logWrap.Width - S(16), Height = logWrap.Height - S(12), BackColor = cBgIn, ForeColor = cMuted, BorderStyle = BorderStyle.None, IntegralHeight = false, Font = new Font("Consolas", 8.5f), SelectionMode = SelectionMode.None };
         foreach (var l in logLines) log.Items.Add(l);
         Dark(log);
         logWrap.Controls.Add(log);
-        lg.Controls.Add(logWrap);
+        logCard.Controls.Add(logWrap);
         ShowEngine();
 
         bStart.Click += (s, e) => { if (running) StopScanner(); else StartScanner(); };
@@ -324,12 +409,20 @@ class MainForm : Form
         lEngine = L(pe, T("engine_load"), 16, 36, cMuted, 9f, false, sw - 32, 34);
         ShowEngine();
 
-        pOvl = Card(p, 692, 10, T("ov_title"), 0, sw);
+        var pu = Card(p, 692, 110, T("upd_title"), 0, sw);
+        updBadge = Badge(pu, T("upd_current"), sw - 112, 9, 96, 22, Color.FromArgb(0x11, 0x28, 0x1d), Color.FromArgb(0x22, 0x5a, 0x3c), cGood);
+        lUpdVer = L(pu, $"Cargo Deck Price Capture · v{Ver}", 16, 36, cText, 9.25f, false, sw - 32, 22);
+        bUpdSet = Btn(pu, T("upd_check"), 16, 64, sw - 146, 34, false, null, 9f);
+        bUpdSet.Click += (s, e) => { if (updInfo != null && Updater.VerGt(updInfo.Ver, Ver)) _ = StartUpdateAsync(); else _ = CheckUpdatesAsync(true); };
+        var bNews = Btn(pu, T("news_btn"), sw - 122, 64, 106, 34, false, null, 9f);
+        bNews.Click += (s, e) => { showNews = true; RenderUpdateUi(); };
+
+        pOvl = Card(p, 814, 10, T("ov_title"), 0, sw);
         cOvl = Tg(pOvl, T("ov_show"), 16, 38);
         int oy = Wrap(pOvl, T("ov_hint"), 16, 72, sw - 32, cMuted, 8.5f);
         pOvl.Height = S(oy + 14);
         pOvl.Visible = ovlAllowed;
-        int gy0 = 692 + oy + 26;
+        int gy0 = 814 + oy + 26;
         pGlog = Card(p, gy0, 10, T("gl_title"), 0, sw);
         cGlog = Tg(pGlog, T("gl_on"), 16, 38);
         lGlog = L(pGlog, "", 16, 72, cMuted, 8.5f, false, sw - 152, 20);
@@ -549,6 +642,139 @@ class MainForm : Form
             if (startInTray && !cfg.Pinned) { WindowState = FormWindowState.Minimized; }
         }
         else if (!CodeRe.IsMatch(cfg.Code)) ShowPage(2);   // noch nicht eingerichtet, dann gleich die Anleitung
+        _ = InitMaintenanceAsync();
+    }
+
+    async Task InitMaintenanceAsync()
+    {
+        try
+        {
+            int removed = await Task.Run(() => Updater.CleanupOldVersions(Ver));
+            if (removed > 0 && !IsDisposed) Log(T("upd_cleaned", removed));
+        }
+        catch { }
+        await Task.Delay(1500);
+        if (!IsDisposed) await CheckUpdatesAsync(false);
+    }
+
+    void DismissNews()
+    {
+        showNews = false;
+        cfg.LastSeenVersion = Ver;
+        cfg.PendingNotes = new();
+        cfg.Save();
+        RenderUpdateUi();
+    }
+
+    void RenderUpdateUi()
+    {
+        bool has = updInfo != null && Updater.VerGt(updInfo.Ver, Ver);
+        if (updBanner != null && !updBanner.IsDisposed)
+        {
+            updBanner.Visible = has;
+            if (has)
+            {
+                lUpdTitle.Text = T("upd_avail", updInfo.Ver);
+                if (!string.IsNullOrEmpty(updMsg)) lUpdSub.Text = updMsg;
+                else
+                {
+                    var pts = Updater.ParseReleaseNotes(updInfo.Body, Lang.Code);
+                    lUpdSub.Text = pts.Count > 0 ? pts[0] : $"GitHub Release {updInfo.Tag}";
+                }
+                bUpdBanner.Enabled = !updBusy;
+                bUpdBanner.Text = updBusy ? T("upd_checking") : T("upd_btn");
+                bUpdBanner.Invalidate();
+            }
+        }
+        if (newsCard != null && !newsCard.IsDisposed)
+            newsCard.Visible = showNews && !has;
+
+        if (updBadge != null && !updBadge.IsDisposed)
+        {
+            if (has)
+            {
+                updBadge.Text = T("upd_badge_new", updInfo.Ver);
+                updBadge.Fill = Color.FromArgb(0x2b, 0x21, 0x12); updBadge.Border = Color.FromArgb(0x5e, 0x49, 0x24); updBadge.ForeColor = cWarn;
+                bUpdSet.Text = updBusy ? T("upd_checking") : T("upd_btn"); bUpdSet.Primary = true;
+            }
+            else
+            {
+                updBadge.Text = updChecking ? T("upd_checking") : T("upd_current");
+                updBadge.Fill = updChecking ? Color.FromArgb(0x18, 0x1c, 0x23) : Color.FromArgb(0x11, 0x28, 0x1d);
+                updBadge.Border = updChecking ? Color.FromArgb(0x2a, 0x30, 0x3d) : Color.FromArgb(0x22, 0x5a, 0x3c);
+                updBadge.ForeColor = updChecking ? cMuted : cGood;
+                bUpdSet.Text = updChecking ? T("upd_checking") : T("upd_check"); bUpdSet.Primary = false;
+            }
+            bUpdSet.Enabled = !updBusy && !updChecking;
+            updBadge.Invalidate(); bUpdSet.Invalidate();
+            if (lUpdVer != null && !lUpdVer.IsDisposed)
+                lUpdVer.Text = !string.IsNullOrEmpty(updMsg) ? updMsg : $"Cargo Deck Price Capture · v{Ver}";
+        }
+        LayoutTopBanner();
+    }
+
+    async Task CheckUpdatesAsync(bool manual)
+    {
+        if (updBusy || updChecking) return;
+        updChecking = true;
+        if (manual) RenderUpdateUi();
+        try
+        {
+            var rel = await Updater.FetchLatestAsync(cfg.Url);
+            if (rel != null && Updater.VerGt(rel.Ver, Ver))
+            {
+                updInfo = rel; updMsg = "";
+            }
+            else if (manual)
+            {
+                Log(T("upd_none", Ver));
+            }
+        }
+        catch
+        {
+            if (manual) Log(T("upd_err"));
+        }
+        finally
+        {
+            updChecking = false;
+            if (!IsDisposed) RenderUpdateUi();
+        }
+    }
+
+    async Task StartUpdateAsync()
+    {
+        if (updBusy || updInfo == null) return;
+        var rel = updInfo;
+        updBusy = true;
+        updMsg = T("upd_dl", rel.Ver, 0);
+        RenderUpdateUi();
+        Log(updMsg);
+        try
+        {
+            ReadForm();
+            await Updater.DownloadAndLaunchUpdateAsync(rel, Ver, cfg, running, (stage, pct) =>
+            {
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        updMsg = stage == "dl" ? T("upd_dl", rel.Ver, pct) : T("upd_inst");
+                        RenderUpdateUi();
+                    }));
+                }
+                catch { }
+            });
+            Log(T("upd_done", rel.Ver));
+            tray.Visible = false;
+            Application.Exit();
+        }
+        catch (Exception ex)
+        {
+            updBusy = false; updMsg = "";
+            Log(T("upd_fail", ex.Message));
+            if (!IsDisposed) RenderUpdateUi();
+        }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)

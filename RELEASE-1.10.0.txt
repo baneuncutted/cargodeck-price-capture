@@ -1,0 +1,17 @@
+## Deutsch
+- 1-Klick-Update direkt in der App ohne manuelles Herunterladen (mit SHA-256-Prüfung)
+- Alte Versionen und frühere Varianten werden beim Installieren und Updaten automatisch entfernt
+- Übersichtliche „Neu in v1.10.0“-Anzeige direkt nach jedem Update
+- Neuer Bereich „Version & Updates“ in den Einstellungen für manuelle Prüfung und Changelog
+
+## English
+- One-click in-app updates without manual downloads (with SHA-256 verification)
+- Old versions and earlier variants are automatically removed on install and update
+- Clear “What's new” summary shown right after every update
+- New “Version & Updates” card in Settings for manual update checks and changelog
+
+## Français
+- Mise à jour en un clic directement dans l'application (avec vérification SHA-256)
+- Les anciennes versions et variantes sont supprimées automatiquement à l'installation et lors des mises à jour
+- Résumé clair des nouveautés affiché automatiquement après chaque mise à jour
+- Nouvelle carte « Version et mises à jour » dans les Paramètres

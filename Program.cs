@@ -33,11 +33,15 @@ static class Program
         TaskScheduler.UnobservedTaskException += (s, e) => { Crash(e.Exception, false); e.SetObserved(); };
 
         Lang.Code = Config.Load().Lang;
+        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.10.0";
         using var mutex = new Mutex(true, "CargoDeckScanner_single", out bool first);
-        if (!first && args.Contains("--restart"))
+        if (!first && !args.Contains("--ui-shot"))
         {
-            // Beim Neustart warten, bis die alte App zu ist
-            try { first = mutex.WaitOne(10000); } catch (AbandonedMutexException) { first = true; }
+            // Beim Neustart oder wenn eine neuere heruntergeladene Version startet: alte Instanz beenden und warten
+            if (args.Contains("--restart") || Updater.StopOlderRunningInstances(curVer))
+            {
+                try { first = mutex.WaitOne(10000); } catch (AbandonedMutexException) { first = true; }
+            }
         }
         if (!first && !args.Contains("--ui-shot"))
         {
@@ -45,7 +49,7 @@ static class Program
             return 0;
         }
         ApplicationConfiguration.Initialize();
-        var form = new MainForm(args.Contains("--tray") || Packaged.StartedByWindows(), args.Contains("--run"));
+        var form = new MainForm(args.Contains("--tray") || Packaged.StartedByWindows(), args.Contains("--run"), args.Contains("--updated"));
         // Prüfmodus für Bilder der Oberfläche: bestimmten Reiter zeigen
         int pg = Array.IndexOf(args, "--page");
         if (pg >= 0 && pg + 1 < args.Length && int.TryParse(args[pg + 1], out var pgi)) form.Shown += (s, e) => form.DebugPage(pgi);

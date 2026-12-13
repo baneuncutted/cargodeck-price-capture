@@ -82,6 +82,26 @@ if [ -n "$WAYLAND_DISPLAY" ]; then
   fi
 fi
 
+# ---- Alte Varianten sauber entfernen (Einstellungen in ~/.config/cargodeck bleiben erhalten)
+say "Entferne alte Versionen von Cargo Deck Price Capture…"
+pkill -f "cargodeck-scanner\.py" 2>/dev/null || true
+pkill -f "cargodeck-price-capture" 2>/dev/null || true
+sleep 0.4
+rm -rf "$DEST" \
+       "$HOME/.local/share/cargodeck-price-capture" \
+       "$HOME/.local/share/CargoDeckPriceCapture" \
+       "$HOME/.local/share/CargoDeckScanner"
+rm -f "$BIN/$APP" \
+      "$BIN/cargodeck-price-capture" \
+      "$HOME/.local/share/applications/$APP.desktop" \
+      "$HOME/.local/share/applications/cargodeck-price-capture.desktop" \
+      "$HOME/.local/share/applications/$APPID.desktop" \
+      "$HOME/.local/share/icons/hicolor/256x256/apps/$APP.png" \
+      "$HOME/.local/share/icons/hicolor/256x256/apps/cargodeck-price-capture.png"
+if [ -e "/usr/local/bin/$APP" ] && [ -n "$SUDO" ]; then
+  $SUDO rm -f "/usr/local/bin/$APP" 2>/dev/null || true
+fi
+
 # ---- Dateien
 mkdir -p "$DEST" "$BIN" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
 cp cargodeck-scanner.py cargodeck-scanner.png "$DEST/"
