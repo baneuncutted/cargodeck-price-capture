@@ -27,7 +27,7 @@ class MainForm : Form
 
     // Größe in logischen Pixeln (identisch zur Linux-Qt6-Version): großes Fenster hochkant, kleines Mini-Fenster immer im Vordergrund
     const int FW = 468, FH = 760, CW = 428, MW = 324, MH = 174;
-    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.10.0";
+    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.11.0";
 
     readonly Config cfg = Config.Load();
     readonly bool startInTray;
@@ -116,8 +116,6 @@ class MainForm : Form
         timer = new System.Windows.Forms.Timer { Interval = 50 };
         timer.Tick += Tick;
         timer.Start();
-        // Texterkennung schon mal im Hintergrund laden, der erste Scan ist dann schneller
-        Task.Run(() => { PaddleOcr.Get(); try { BeginInvoke(new Action(ShowEngine)); } catch { } });
     }
 
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
@@ -203,15 +201,15 @@ class MainForm : Form
     void Build()
     {
         SuspendLayout();
-        Controls.Clear();
+        while (Controls.Count > 0) { var c0 = Controls[0]; Controls.RemoveAt(0); c0.Dispose(); }
         tips?.Dispose(); tips = new ToolTip();
         full = new Panel { Left = 0, Top = 0, Width = S(FW), Height = S(FH), BackColor = cBg };
         mini = new Panel { Left = 0, Top = 0, Width = S(MW), Height = S(MH), BackColor = cBg, Visible = false };
         Controls.Add(full); Controls.Add(mini);
 
-        // Kopf (identisch zur Linux-App: Logo + Cargo Deck + Price Capture · v1.9.0 | DE EN FR + Pin)
+        // Kopf (identisch zur Linux-App: Logo + Cargo Deck + Price Capture · v1.11.0 | DE EN FR + Pin)
         var logo = new PictureBox { Left = S(20), Top = S(16), Width = S(36), Height = S(36), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
-        if (Icon != null) logo.Image = new Icon(Icon, 64, 64).ToBitmap();
+        if (Icon != null) { using var tmpIco = new Icon(Icon, 64, 64); logo.Image = tmpIco.ToBitmap(); }
         full.Controls.Add(logo);
         var t1 = L(full, "Cargo", 66, 13, cText, 13.5f, true);
         L(full, "Deck", 66 + (int)(t1.PreferredWidth / k), 13, cAccent, 13.5f, true);
@@ -519,15 +517,15 @@ class MainForm : Form
 
     void ShowEngine()
     {
-        var p = PaddleOcr.Get();
+        bool ok = PaddleOcr.IsAvailable;
         if (lEngine != null && !lEngine.IsDisposed)
         {
-            lEngine.Text = p != null ? T("engine_paddle") : PaddleOcr.LoadError != null ? T("engine_win", PaddleOcr.LoadError) : T("engine_load");
-            lEngine.ForeColor = p != null ? cGood : cMuted;
+            lEngine.Text = ok ? T("engine_paddle") : PaddleOcr.LoadError != null ? T("engine_win", PaddleOcr.LoadError) : T("engine_load");
+            lEngine.ForeColor = ok ? cGood : cMuted;
         }
         if (engBadge != null && !engBadge.IsDisposed)
         {
-            if (p != null) { engBadge.Text = "● PaddleOCR"; engBadge.Fill = Color.FromArgb(0x11, 0x28, 0x1d); engBadge.Border = Color.FromArgb(0x22, 0x5a, 0x3c); engBadge.ForeColor = cGood; }
+            if (ok) { engBadge.Text = "● PaddleOCR"; engBadge.Fill = Color.FromArgb(0x11, 0x28, 0x1d); engBadge.Border = Color.FromArgb(0x22, 0x5a, 0x3c); engBadge.ForeColor = cGood; }
             else if (PaddleOcr.LoadError != null) { engBadge.Text = "● WinOCR"; engBadge.Fill = Color.FromArgb(0x2b, 0x21, 0x12); engBadge.Border = Color.FromArgb(0x5e, 0x49, 0x24); engBadge.ForeColor = cWarn; }
             else { engBadge.Text = T("engine_load"); engBadge.Fill = Color.FromArgb(0x18, 0x1c, 0x23); engBadge.Border = Color.FromArgb(0x2a, 0x30, 0x3d); engBadge.ForeColor = cMuted; }
             engBadge.Invalidate();
@@ -635,6 +633,8 @@ class MainForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        // Texterkennung erst nach Handle-Erstellung im Hintergrund vorladen
+        Task.Run(() => { PaddleOcr.Get(); try { if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(ShowEngine)); } catch { } });
         Log(T("ready"));
         if ((startInTray || startRun || cfg.Autostart) && CodeRe.IsMatch(cfg.Code) && cfg.Url.StartsWith("http"))
         {
@@ -744,6 +744,11 @@ class MainForm : Form
     async Task StartUpdateAsync()
     {
         if (updBusy || updInfo == null) return;
+        if (Packaged.IsPackaged)
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-windows-store://pdp/?productid=9NBLSBNSKGFL") { UseShellExecute = true }); } catch { }
+            return;
+        }
         var rel = updInfo;
         updBusy = true;
         updMsg = T("upd_dl", rel.Ver, 0);
@@ -780,6 +785,7 @@ class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         ReadForm();
+        while (backlog.Count > 0) { try { backlog.Dequeue().Dispose(); } catch { } }
         tray.Visible = false; tray.Dispose();
         base.OnFormClosing(e);
     }
@@ -863,8 +869,12 @@ class MainForm : Form
     static bool Down(int vk) => vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
 
 
-    async void Tick(object sender, EventArgs e)
+    void Tick(object sender, EventArgs e)
     {
+        // Im Leerlauf (gestoppt & kein Overlay) Timer auf 500ms drosseln -> spart ~90% Idle-Wakeups neben Star Citizen
+        int wantMs = (running || ovlAllowed) ? 50 : 500;
+        if (timer != null && timer.Interval != wantMs) timer.Interval = wantMs;
+        if (!busy && PaddleOcr.NeedsUnload) _ = Task.Run(PaddleOcr.MaybeUnload);
         try { OverlayTick(); } catch (Exception ex) { Log(T("err", ex.Message)); }
         if (!running) return;
         try
@@ -880,8 +890,8 @@ class MainForm : Form
             }
             if (DateTime.Now - lastPing > TimeSpan.FromSeconds(30)) { lastPing = DateTime.Now; _ = Ping(); }
             if (queue.Count > 0 && !flushing && DateTime.Now - lastWebCheck > TimeSpan.FromSeconds(4)) _ = Flush();
-            if (scanEdge) await Scan(false);
-            else if (cAutoMode.Checked && !busy && DateTime.Now >= nextAuto) { nextAuto = DateTime.Now.AddSeconds(cfg.Interval); await Scan(true); }
+            if (scanEdge) _ = Scan(false);
+            else if (cAutoMode.Checked && !busy && DateTime.Now >= nextAuto) { nextAuto = DateTime.Now.AddSeconds(cfg.Interval); _ = Scan(true); }
         }
         catch (Exception ex) { Log(T("err", ex.Message)); busy = false; }
     }
@@ -894,10 +904,10 @@ class MainForm : Form
     }
     void OverlayTick()
     {
-        bool combo = Down(0x11) && Down(0x12);   // Strg und Alt
-        bool kO = Edge(0x4F, combo), kR = Edge(0x52, combo), kL = Edge(0x25, combo), kRt = Edge(0x27, combo), kU = Edge(0x26, combo), kD = Edge(0x28, combo), kE = Edge(0x0D, combo), kN = Edge(0x4E, combo);
         if (ovlAllowed)
         {
+            bool combo = Down(0x11) && Down(0x12);   // Strg und Alt
+            bool kO = Edge(0x4F, combo), kR = Edge(0x52, combo), kL = Edge(0x25, combo), kRt = Edge(0x27, combo), kU = Edge(0x26, combo), kD = Edge(0x28, combo), kE = Edge(0x0D, combo), kN = Edge(0x4E, combo);
             if (kO) { cfg.Overlay = !cfg.Overlay; cfg.Save(); ApplyOvl(); Log(T(cfg.Overlay ? "ov_on" : "ov_off")); }
             if (ovl.Visible)
             {
@@ -911,7 +921,7 @@ class MainForm : Form
         {
             nextGlog = DateTime.Now.AddSeconds(1);
             if (glog == null) { var f = GameLogWatcher.Find(cfg.GameLogPath); if (f != null) glog = new GameLogWatcher(f); else nextGlog = DateTime.Now.AddSeconds(30); ShowGlog(); }
-            if (glog != null) { glog.Poll(); var list = glog.Take(); if (list != null && !glogBusy) _ = SendTrades(list); }
+            if (glog != null) { glog.Poll(); if (!glogBusy) { var list = glog.Take(); if (list != null) _ = SendTrades(list); } }
         }
         if (DateTime.Now >= nextOvl && !ovlBusy)
         {
@@ -926,7 +936,7 @@ class MainForm : Form
         ovlBusy = true;
         try
         {
-            var r = await Http.GetAsync(OvlUrl);
+            using var r = await Http.GetAsync(OvlUrl);
             if ((int)r.StatusCode == 404 || (int)r.StatusCode == 403) SetOvlAllowed(false);
             else if (r.IsSuccessStatusCode)
             {
@@ -946,7 +956,7 @@ class MainForm : Form
         try
         {
             using var c = new StringContent(JsonSerializer.Serialize(new { cmd, id }), Encoding.UTF8, "application/json");
-            var r = await Http.PostAsync(OvlUrl, c);
+            using var r = await Http.PostAsync(OvlUrl, c);
             var txt = await r.Content.ReadAsStringAsync();
             if (r.IsSuccessStatusCode)
             {
@@ -954,7 +964,12 @@ class MainForm : Form
                 if (cmd == "replan") { bool web = (bool?)ovlData?["web"] ?? false; ovlNote = web ? T("ov_replan_wait") : T("ov_replan_web"); ovlNoteRev = ovlData?["rev"]?.GetValue<long>() ?? 0; ovlNoteUntil = DateTime.Now.AddSeconds(web ? 20 : 8); }
                 ovl.SetData(ovlData, cmd == "replan" ? ovlNote : null);
             }
-            else Log(T("ov_cmd_fail", (string)JsonNode.Parse(txt)?["error"] ?? ((int)r.StatusCode).ToString()));
+            else
+            {
+                string errMsg = null;
+                try { errMsg = (string)JsonNode.Parse(txt)?["error"]; } catch { }
+                Log(T("ov_cmd_fail", errMsg ?? ((int)r.StatusCode).ToString()));
+            }
         }
         catch (Exception ex) { Log(T("ov_cmd_fail", ex.Message)); }
         nextOvl = DateTime.Now.AddSeconds(3);
@@ -976,8 +991,9 @@ class MainForm : Form
             var arr = new JsonArray(); foreach (var t in list) arr.Add(t.DeepClone());
             var body = new JsonObject { ["pair"] = cfg.Code, ["trades"] = arr };
             using var c = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-            var r = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/trade", c);
-            var j = JsonNode.Parse(await r.Content.ReadAsStringAsync());
+            using var r = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/trade", c);
+            var txt = await r.Content.ReadAsStringAsync();
+            JsonNode j = null; try { j = JsonNode.Parse(txt); } catch { }
             if (!r.IsSuccessStatusCode) { Log(T("gl_fail", (string)j?["error"] ?? ((int)r.StatusCode).ToString())); return; }
             foreach (var x in j?["results"] as JsonArray ?? new JsonArray())
             {
@@ -1022,7 +1038,7 @@ class MainForm : Form
         try
         {
             using var c = new StringContent(JsonSerializer.Serialize(new { pair = cfg.Code, ver = Ver }), Encoding.UTF8, "application/json");
-            var r = await Http.PostAsync(cfg.Url + "/api/pair/ping", c);
+            using var r = await Http.PostAsync(cfg.Url + "/api/pair/ping", c);
             var j = JsonNode.Parse(await r.Content.ReadAsStringAsync());
             return r.IsSuccessStatusCode && ((bool?)j?["web"] ?? false);
         }
@@ -1087,14 +1103,18 @@ class MainForm : Form
             while (queue.Count > 0)
             {
                 var body = queue[0];
+                bool ok = false;
                 try
                 {
                     using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-                    var resp = await Http.PostAsync(cfg.Url + "/api/pair/scan", content);
-                    if ((int)resp.StatusCode == 429) break;
+                    using var resp = await Http.PostAsync(cfg.Url + "/api/pair/scan", content);
+                    int code = (int)resp.StatusCode;
+                    if (code == 429 || code >= 500) break;
+                    ok = resp.IsSuccessStatusCode;
                 }
                 catch { break; }
-                queue.RemoveAt(0); sent++;
+                queue.Remove(body);
+                if (ok) sent++;
             }
             if (sent > 0)
             {
@@ -1114,17 +1134,54 @@ class MainForm : Form
     // ---------------- Scannen ----------------
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
-    static Bitmap TakeShot()
+    // Schneller 0-CPU-Check fuer Auto-Modus: prueft Fensterklasse "CryENGINE" (kein Fehltreffer bei Browser-Tabs/Desktop!)
+    static bool IsStarCitizenForeground()
     {
-        GetWindowRect(GetForegroundWindow(), out var r);
-        int w = r.Right - r.Left, h = r.Bottom - r.Top;
+        try
+        {
+            var h = GetForegroundWindow();
+            if (h == IntPtr.Zero) return false;
+            var cls = new StringBuilder(64);
+            if (GetClassName(h, cls, cls.Capacity) > 0 && cls.ToString().Equals("CryENGINE", StringComparison.OrdinalIgnoreCase))
+                return true;
+            var sb = new StringBuilder(128);
+            int len = GetWindowText(h, sb, sb.Capacity);
+            if (len <= 0) return false;
+            return sb.ToString().StartsWith("Star Citizen", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    Bitmap TakeShot()
+    {
+        var fg = GetForegroundWindow();
+        // Klick auf "Scannen" im Mini-Fenster darf bei >=150% DPI nie das eigene Fenster fotografieren!
+        if (fg == Handle || fg == IntPtr.Zero)
+        {
+            var sc = FindWindow("CryENGINE", null);
+            fg = sc != IntPtr.Zero ? sc : IntPtr.Zero;
+        }
+        RECT r = default;
+        int w = 0, h = 0;
+        if (fg != IntPtr.Zero && GetWindowRect(fg, out r)) { w = r.Right - r.Left; h = r.Bottom - r.Top; }
         if (w < 400 || h < 300) { var b = Screen.PrimaryScreen.Bounds; r.Left = b.X; r.Top = b.Y; w = b.Width; h = b.Height; }
         var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
-        using var g = Graphics.FromImage(bmp);
-        g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, h));
-        return bmp;
+        try
+        {
+            using var g = Graphics.FromImage(bmp);
+            g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, h));
+            return bmp;
+        }
+        catch
+        {
+            bmp.Dispose();
+            throw;
+        }
     }
 
     // Kleiner Fingerabdruck, damit ein unverändertes Bild im Automatik Modus nicht erneut gelesen wird
@@ -1157,9 +1214,10 @@ class MainForm : Form
 
     async Task Scan(bool auto, Bitmap pre = null)
     {
+        if (auto && pre == null && !IsStarCitizenForeground()) return;
         if (busy && pre == null)
         {
-            if (auto) return;
+            if (auto || backlog.Count >= 6) return;
             // Noch am Lesen: das neue Bild trotzdem sofort machen, Ton, und danach lesen.
             // So kann man im Terminal runterscrollen und direkt nochmal drücken, ohne zu warten
             try { backlog.Enqueue(TakeShot()); } catch (Exception ex) { Log(ex.Message); return; }
@@ -1191,7 +1249,7 @@ class MainForm : Form
             }
             var img = Jpeg64(bmp);
             JsonObject ocr;
-            try { ocr = await Task.Run(() => Ocr.Run(shots)); }
+            try { ocr = await Task.Run(() => { var oldP = System.Threading.Thread.CurrentThread.Priority; try { System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.BelowNormal; return Ocr.Run(shots); } finally { System.Threading.Thread.CurrentThread.Priority = oldP; } }); }
             catch (Exception ex) { Log(T("ocr_err", ex.Message)); if (!auto) SetState(T("ocr_fail"), ex.Message, cBad); return; }
             finally { foreach (var s in shots.Skip(1)) s.Dispose(); }
 
@@ -1208,12 +1266,15 @@ class MainForm : Form
                 Enqueue(body);
                 return;
             }
-            HttpResponseMessage resp;
+            bool respOk = false;
+            int respCode = 0;
             string raw;
             try
             {
                 using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-                resp = await Http.PostAsync(cfg.Url + "/api/pair/scan", content);
+                using var resp = await Http.PostAsync(cfg.Url + "/api/pair/scan", content);
+                respOk = resp.IsSuccessStatusCode;
+                respCode = (int)resp.StatusCode;
                 raw = await resp.Content.ReadAsStringAsync();
             }
             catch (Exception ex)
@@ -1237,9 +1298,13 @@ class MainForm : Form
             {
                 string n = T("no_term");
                 try { n = (string)r?["error"] ?? (string)r?["note"] ?? n; } catch { }
-                if (!resp.IsSuccessStatusCode && r?["error"] == null) n = T("http_err", (int)resp.StatusCode);
+                if (!respOk && r?["error"] == null) n = T("http_err", respCode);
                 Log(n); SetState(n, RunningText().Item2, cWarn); Beep(Sound.Error);
             }
+        }
+        catch (Exception ex)
+        {
+            Log(T("err", ex.Message));
         }
         finally
         {

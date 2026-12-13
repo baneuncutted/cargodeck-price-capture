@@ -30,28 +30,31 @@ static class Updater
 
     static Updater()
     {
-        try { Http.DefaultRequestHeaders.UserAgent.ParseAdd("CargoDeckPriceCapture/1.10.0"); } catch { }
+        try { Http.DefaultRequestHeaders.UserAgent.ParseAdd("CargoDeckPriceCapture/1.11.0"); } catch { }
     }
 
     public static List<string> DefaultWhatsNew(string lang) => lang switch
     {
         "fr" => new()
         {
-            "Mise à jour en un clic dans l'app sans téléchargement manuel",
-            "Les anciennes versions sont supprimées automatiquement",
-            "Résumé clair des nouveautés affiché après chaque mise à jour",
+            "Nouvelle interface Flight Deck unifiée (Windows & Linux Qt 6) avec français complet",
+            "Mise à jour en un clic dans l'app avec nettoyage automatique des anciennes versions",
+            "OCR 2 à 3× plus rapide et 62 % moins de RAM, même sur terminaux 3D, courbés ou sombres (Pyro)",
+            "Corrections de stabilité pour la file de scans, le DPI Windows et les raccourcis Wayland",
         },
         "en" => new()
         {
-            "One-click updates right inside the app without manual downloads",
-            "Old versions are removed automatically on install and update",
-            "Clear 'What's new' summary shown right after every update",
+            "Unified Flight Deck UI for Windows and Linux (Qt 6) plus full French support",
+            "One-click in-app updates with automatic cleanup of older versions",
+            "2 to 3× faster OCR with 62% less RAM, even on angled 3D, curved and dark Pyro terminals",
+            "Stability fixes for scan queue retries, Windows high-DPI capture and Wayland shortcuts",
         },
         _ => new()
         {
-            "1-Klick-Update direkt in der App ohne manuelles Herunterladen",
-            "Alte Versionen werden beim Installieren und Updaten automatisch entfernt",
-            "Übersichtliche ‚Was ist neu‘-Anzeige direkt nach jedem Update",
+            "Neue einheitliche Flight-Deck-Oberfläche für Windows und Linux (Qt 6) inkl. Französisch",
+            "1-Klick-Update direkt in der App mit automatischem Entfernen alter Versionen",
+            "2 bis 3× schnellere Texterkennung bei 62 % weniger RAM, auch bei schrägen 3D- und Pyro-Terminals",
+            "Stabilitätsfixes für Scan-Warteschlange, Windows-Skalierung und Linux-Hotkeys",
         },
     };
 
@@ -240,8 +243,8 @@ static class Updater
                     if (!ExeNameRe.IsMatch(name)) continue;
                     string fv = "";
                     try { fv = CleanVer(FileVersionInfo.GetVersionInfo(full).FileVersion); } catch { }
-                    // Niemals eine neuere Version löschen! Nur ältere oder gleichalte Duplikate wie "(1).exe" entfernen.
-                    if (!string.IsNullOrEmpty(fv) && VerGt(fv, currentVer)) continue;
+                    // Niemals neuere oder unlesbare Dateien löschen! Nur ältere/gleichalte Cargo-Deck-Duplikate entfernen.
+                    if (string.IsNullOrEmpty(fv) || VerGt(fv, currentVer)) continue;
                     File.Delete(full);
                     removed++;
                 }
@@ -249,19 +252,23 @@ static class Updater
             }
         }
 
-        // Falls noch eine alte Microsoft-Store-App installiert war, diese im Hintergrund sauber entfernen
+        // PowerShell nur starten, wenn tatsächlich ein altes Store-Paket existiert (kein AV-Trigger / Start-Delay im Normalbetrieb!)
         if (!Packaged.IsPackaged)
         {
             try
             {
-                var psi = new ProcessStartInfo("powershell.exe",
-                    "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"Get-AppxPackage -Name '*CargoDeck*' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue\"")
+                var pkgRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages");
+                if (Directory.Exists(pkgRoot) && Directory.EnumerateDirectories(pkgRoot, "*CargoDeck*").Any())
                 {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                };
-                Process.Start(psi);
+                    var psi = new ProcessStartInfo("powershell.exe",
+                        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"Get-AppxPackage -Name '*CargoDeck*' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue\"")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                    };
+                    using var p = Process.Start(psi);
+                }
             }
             catch { }
         }
@@ -283,53 +290,62 @@ static class Updater
         if (File.Exists(tmpExe)) try { File.Delete(tmpExe); } catch { }
 
         string actualHash;
-        using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+        try
         {
-            dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"CargoDeckPriceCapture/{currentVer}");
-            using var res = await dlClient.GetAsync(exeAsset.Url, HttpCompletionOption.ResponseHeadersRead);
-            res.EnsureSuccessStatusCode();
-            long total = res.Content.Headers.ContentLength ?? exeAsset.Size;
-            long got = 0;
-            int lastPct = -1;
-            using var sha = SHA256.Create();
-            using var src = await res.Content.ReadAsStreamAsync();
-            using (var dst = new FileStream(tmpExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+            using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
             {
-                var buf = new byte[65536];
-                int n;
-                while ((n = await src.ReadAsync(buf, 0, buf.Length)) > 0)
+                dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"CargoDeckPriceCapture/{currentVer}");
+                using var res = await dlClient.GetAsync(exeAsset.Url, HttpCompletionOption.ResponseHeadersRead);
+                res.EnsureSuccessStatusCode();
+                long total = res.Content.Headers.ContentLength ?? exeAsset.Size;
+                long got = 0;
+                int lastPct = -1;
+                using var sha = SHA256.Create();
+                using var src = await res.Content.ReadAsStreamAsync();
+                using (var dst = new FileStream(tmpExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
                 {
-                    await dst.WriteAsync(buf, 0, n);
-                    sha.TransformBlock(buf, 0, n, null, 0);
-                    got += n;
-                    if (total > 0)
+                    var buf = new byte[65536];
+                    int n;
+                    while ((n = await src.ReadAsync(buf, 0, buf.Length)) > 0)
                     {
-                        int pct = (int)Math.Min(99, got * 100 / total);
-                        if (pct != lastPct) { lastPct = pct; onProgress?.Invoke("dl", pct); }
+                        await dst.WriteAsync(buf, 0, n);
+                        sha.TransformBlock(buf, 0, n, null, 0);
+                        got += n;
+                        if (total > 0)
+                        {
+                            int pct = (int)Math.Min(99, got * 100 / total);
+                            if (pct != lastPct) { lastPct = pct; onProgress?.Invoke("dl", pct); }
+                        }
                     }
+                    sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
                 }
-                sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                actualHash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
             }
-            actualHash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+        }
+        catch
+        {
+            try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+            throw;
         }
 
         onProgress?.Invoke("inst", 100);
 
-        // SHA-256 gegen Release-Prüfsumme verifizieren
+        // SHA-256 verbindlich gegen Release-Prüfsumme verifizieren (kein stiller Bypass!)
         if (shaAsset != null)
         {
             try
             {
                 var stxt = await Http.GetStringAsync(shaAsset.Url);
                 var m = Regex.Match(stxt ?? "", @"\b([0-9a-fA-F]{64})\b");
-                if (m.Success && !string.Equals(m.Groups[1].Value, actualHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(tmpExe); } catch { }
+                if (!m.Success) throw new InvalidOperationException("SHA-256 checksum invalid");
+                if (!string.Equals(m.Groups[1].Value, actualHash, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("SHA-256 mismatch");
-                }
             }
-            catch (InvalidOperationException) { throw; }
-            catch { }
+            catch
+            {
+                try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                throw;
+            }
         }
 
         // Release-Notes für "Was ist neu" nach dem Neustart sichern
@@ -356,14 +372,18 @@ static class Updater
         ps.AppendLine($"$target = {PsEsc(targetExe)}");
         ps.AppendLine("for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $pid0)) { break }; Start-Sleep -Milliseconds 250 }");
         ps.AppendLine("Get-AppxPackage -Name '*CargoDeck*' | Remove-AppxPackage");
-        ps.AppendLine("for ($i = 0; $i -lt 20; $i++) {");
+        ps.AppendLine("$moved = $false");
+        ps.AppendLine("for ($i = 0; $i -lt 30; $i++) {");
         ps.AppendLine("  try {");
-        ps.AppendLine("    if (($self -ne $target) -and (Test-Path $self)) { Remove-Item -LiteralPath $self -Force }");
-        ps.AppendLine("    Move-Item -LiteralPath $newExe -Destination $target -Force");
-        ps.AppendLine("    if (Test-Path $target) { break }");
+        ps.AppendLine("    Move-Item -LiteralPath $newExe -Destination $target -Force -ErrorAction Stop");
+        ps.AppendLine("    if (-not (Test-Path -LiteralPath $newExe)) {");
+        ps.AppendLine("      $moved = $true");
+        ps.AppendLine("      if (($self -ne $target) -and (Test-Path -LiteralPath $self)) { Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue }");
+        ps.AppendLine("      break");
+        ps.AppendLine("    }");
         ps.AppendLine("  } catch { Start-Sleep -Milliseconds 300 }");
         ps.AppendLine("}");
-        ps.AppendLine($"Start-Process -FilePath $target -ArgumentList @({argsList})");
+        ps.AppendLine($"if ($moved) {{ Start-Process -FilePath $target -ArgumentList @({argsList}) }} elseif (Test-Path -LiteralPath $newExe) {{ Start-Process -FilePath $newExe -ArgumentList @({argsList}) }}");
         ps.AppendLine("Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force");
         File.WriteAllText(psPath, ps.ToString(), new UTF8Encoding(false));
 

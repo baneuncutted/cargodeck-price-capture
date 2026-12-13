@@ -5,24 +5,27 @@
 import base64, hashlib, io, json, math, os, queue, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 GITHUB_REPO = "baneuncutted/cargodeck-price-capture"
 APP = "cargodeck-scanner"
 WHATS_NEW = {
     "de": [
-        "1-Klick-Update direkt in der App ohne manuelles Herunterladen",
-        "Alte Versionen werden beim Installieren und Updaten automatisch entfernt",
-        "Übersichtliche ‚Was ist neu‘-Anzeige direkt nach jedem Update",
+        "Neue einheitliche Flight-Deck-Oberfläche für Windows und Linux (Qt 6) inkl. Französisch",
+        "1-Klick-Update direkt in der App mit automatischem Entfernen alter Versionen",
+        "2 bis 3× schnellere Texterkennung bei 62 % weniger RAM, auch bei schrägen 3D- und Pyro-Terminals",
+        "Stabilitätsfixes für Scan-Warteschlange, Windows-Skalierung und Linux-Hotkeys",
     ],
     "en": [
-        "One-click updates right inside the app without manual downloads",
-        "Old versions are removed automatically on install and update",
-        "Clear ‘What's new’ summary shown right after every update",
+        "Unified Flight Deck UI for Windows and Linux (Qt 6) plus full French support",
+        "One-click in-app updates with automatic cleanup of older versions",
+        "2 to 3× faster OCR with 62% less RAM, even on angled 3D, curved and dark Pyro terminals",
+        "Stability fixes for scan queue retries, Windows high-DPI capture and Wayland shortcuts",
     ],
     "fr": [
-        "Mise à jour en un clic dans l'app sans téléchargement manuel",
-        "Les anciennes versions sont supprimées automatiquement",
-        "Résumé clair des nouveautés affiché après chaque mise à jour",
+        "Nouvelle interface Flight Deck unifiée (Windows & Linux Qt 6) avec français complet",
+        "Mise à jour en un clic dans l'app avec nettoyage automatique des anciennes versions",
+        "OCR 2 à 3× plus rapide et 62 % moins de RAM, même sur terminaux 3D, courbés ou sombres (Pyro)",
+        "Corrections de stabilité pour la file de scans, le DPI Windows et les raccourcis Wayland",
     ],
 }
 CODE_RE = re.compile(r"^[A-Z2-9]{12}$")
@@ -212,8 +215,10 @@ def set_autostart(on):
     try:
         if on:
             os.makedirs(d, exist_ok=True)
+            starter = os.path.expanduser(f"~/.local/bin/{APP}")
+            exec_cmd = f"\"{starter}\" --minimized" if os.path.isfile(starter) else f"\"{sys.executable}\" \"{os.path.abspath(__file__)}\" --minimized"
             with open(f, "w") as fh:
-                fh.write(f"[Desktop Entry]\nType=Application\nName=Cargo Deck Price Capture\nExec={sys.executable} {os.path.abspath(__file__)} --minimized\nIcon={APP}\nX-GNOME-Autostart-enabled=true\n")
+                fh.write(f"[Desktop Entry]\nType=Application\nName=Cargo Deck Price Capture\nComment=Star Citizen Handelsterminal lesen und an Cargo Deck senden\nExec={exec_cmd}\nIcon={APP}\nX-GNOME-Autostart-enabled=true\n")
         elif os.path.exists(f): os.remove(f)
     except Exception: pass
 
@@ -368,29 +373,29 @@ def install_linux_update(rel, conf, on_progress=None):
                         if on_progress: on_progress("dl", pct)
         if on_progress: on_progress("inst", 100)
 
-        # Optional SHA-256 gegen Release-Prüfsumme verifizieren
+        # SHA-256 verbindlich prüfen, wenn eine .sha256-Datei im Release liegt
         if sha_asset:
-            try:
-                sreq = urllib.request.Request(sha_asset["url"], headers={"User-Agent": f"CargoDeckPriceCapture/{VERSION}"})
-                with urllib.request.urlopen(sreq, timeout=15) as sr:
-                    stxt = sr.read().decode("utf-8", "ignore").strip()
-                m = re.search(r"\b([0-9a-fA-F]{64})\b", stxt)
-                if m and m.group(1).lower() != h.hexdigest().lower():
-                    raise RuntimeError("SHA-256 mismatch")
-            except RuntimeError:
-                raise
-            except Exception:
-                pass
+            sreq = urllib.request.Request(sha_asset["url"], headers={"User-Agent": f"CargoDeckPriceCapture/{VERSION}"})
+            with urllib.request.urlopen(sreq, timeout=15) as sr:
+                stxt = sr.read().decode("utf-8", "ignore").strip()
+            m = re.search(r"\b([0-9a-fA-F]{64})\b", stxt)
+            if not m:
+                raise RuntimeError("SHA-256 invalid")
+            if m.group(1).lower() != h.hexdigest().lower():
+                raise RuntimeError("SHA-256 mismatch")
 
         ext = os.path.join(tmp, "ext")
         os.makedirs(ext, exist_ok=True)
         with tarfile.open(arc, "r:gz") as tf:
             base_real = os.path.realpath(ext)
             for mem in tf.getmembers():
+                if mem.issym() or mem.islnk() or mem.isdev():
+                    raise RuntimeError("Unsafe archive link")
                 target = os.path.realpath(os.path.join(ext, mem.name))
                 if not (target == base_real or target.startswith(base_real + os.sep)):
                     raise RuntimeError("Unsafe archive path")
-            tf.extractall(ext)
+            try: tf.extractall(ext, filter="data")
+            except TypeError: tf.extractall(ext)
 
         # Quelle finden
         src_dir = None
@@ -402,15 +407,17 @@ def install_linux_update(rel, conf, on_progress=None):
 
         home = os.path.expanduser("~")
         dest = os.path.join(home, ".local/share", APP)
+        dest_new = dest + ".new"
+        dest_old = dest + ".old"
         bin_dir = os.path.join(home, ".local/bin")
         apps_dir = os.path.join(home, ".local/share/applications")
         icons_dir = os.path.join(home, ".local/share/icons/hicolor/256x256/apps")
 
-        # Alte Versionen komplett entfernen (Einstellungen bleiben in ~/.config/cargodeck)
+        # Atomares Staging in dest.new -> sicherer Tausch, bei Fehler bleibt die laufende Version heil!
         cleanup_old_linux_remnants()
-        if os.path.isdir(dest):
-            shutil.rmtree(dest, ignore_errors=True)
-        os.makedirs(dest, exist_ok=True)
+        for d_tmp in (dest_new, dest_old):
+            if os.path.isdir(d_tmp): shutil.rmtree(d_tmp, ignore_errors=True)
+        os.makedirs(dest_new, exist_ok=True)
         os.makedirs(bin_dir, exist_ok=True)
         os.makedirs(apps_dir, exist_ok=True)
         os.makedirs(icons_dir, exist_ok=True)
@@ -418,25 +425,46 @@ def install_linux_update(rel, conf, on_progress=None):
         for fn in ("cargodeck-scanner.py", "cargodeck-scanner.png", "cargodeck-scanner-36.png", "install.sh", "uninstall.sh"):
             sp = os.path.join(src_dir, fn)
             if os.path.isfile(sp):
-                shutil.copy2(sp, os.path.join(dest, fn))
-        os.chmod(os.path.join(dest, "cargodeck-scanner.py"), 0o755)
+                shutil.copy2(sp, os.path.join(dest_new, fn))
+        os.chmod(os.path.join(dest_new, "cargodeck-scanner.py"), 0o755)
 
+        dst_ocr = os.path.join(dest_new, "ocr")
         src_ocr = os.path.join(src_dir, "ocr")
+        copied_ocr = False
         if os.path.isdir(src_ocr):
-            dst_ocr = os.path.join(dest, "ocr")
             os.makedirs(dst_ocr, exist_ok=True)
             for fn in os.listdir(src_ocr):
                 sp = os.path.join(src_ocr, fn)
                 if os.path.isfile(sp):
-                    shutil.copy2(sp, os.path.join(dst_ocr, fn))
+                    shutil.copy2(sp, os.path.join(dst_ocr, fn)); copied_ocr = True
+        if not copied_ocr:
+            for fn in ("det.onnx", "rec.onnx", "dict.txt", "LICENSES.txt"):
+                sp = os.path.join(src_dir, fn)
+                if os.path.isfile(sp):
+                    os.makedirs(dst_ocr, exist_ok=True)
+                    shutil.copy2(sp, os.path.join(dst_ocr, fn)); copied_ocr = True
+        if not copied_ocr and os.path.isdir(os.path.join(dest, "ocr")):
+            shutil.copytree(os.path.join(dest, "ocr"), dst_ocr, dirs_exist_ok=True)
+
+        try:
+            if os.path.isdir(dest): os.replace(dest, dest_old)
+            os.replace(dest_new, dest)
+            if os.path.isdir(dest_old): shutil.rmtree(dest_old, ignore_errors=True)
+        except Exception:
+            if not os.path.isdir(dest) and os.path.isdir(dest_old):
+                try: os.replace(dest_old, dest)
+                except Exception: pass
+            shutil.rmtree(dest_new, ignore_errors=True)
+            raise
 
         icon_src = os.path.join(dest, "cargodeck-scanner.png")
         if os.path.isfile(icon_src):
             shutil.copy2(icon_src, os.path.join(icons_dir, f"{APP}.png"))
 
         starter = os.path.join(bin_dir, APP)
+        py_bin = sys.executable or "python3"
         with open(starter, "w", encoding="utf-8") as fh:
-            fh.write(f"#!/bin/sh\nexec python3 \"{os.path.join(dest, 'cargodeck-scanner.py')}\" \"$@\"\n")
+            fh.write(f"#!/bin/sh\nexec \"{py_bin}\" \"{os.path.join(dest, 'cargodeck-scanner.py')}\" \"$@\"\n")
         os.chmod(starter, 0o755)
 
         appid = "io.github.baneuncutted.CargoDeckScanner"
@@ -477,21 +505,28 @@ SOUNDS = {"on": [(660, 0, .09), (880, .07, .14)], "off": [(740, 0, .09), (554, .
           "ok": [(784, 0, .08), (988, .06, .08), (1319, .12, .18)], "err": [(330, 0, .16)], "queued": [(698, 0, .12)],
           "shot": [(1175, 0, .05), (1568, .04, .06)]}
 _sound_files = {}
+def _spawn_reap(args):
+    p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    threading.Thread(target=p.wait, daemon=True).start()
+
 def play(kind):
     player = next((p for p in ("pw-play", "paplay", "aplay") if shutil.which(p)), None)
     if not player: return
     try:
         if kind not in _sound_files:
-            fd, path = tempfile.mkstemp(prefix="cds-", suffix=".wav"); os.close(fd)
-            with open(path, "wb") as f: f.write(make_wav(SOUNDS[kind]))
+            sdir = os.path.join(RUN_DIR, "cargodeck-sounds")
+            os.makedirs(sdir, exist_ok=True)
+            path = os.path.join(sdir, f"{kind}.wav")
+            if not os.path.isfile(path):
+                with open(path, "wb") as f: f.write(make_wav(SOUNDS[kind]))
             _sound_files[kind] = path
         args = [player, _sound_files[kind]] if player != "aplay" else [player, "-q", _sound_files[kind]]
-        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _spawn_reap(args)
     except Exception: pass
 
 def notify(text):
     if shutil.which("notify-send"):
-        try: subprocess.Popen(["notify-send", "-a", "Cargo Deck Price Capture", "-t", "3500", "Cargo Deck", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try: _spawn_reap(["notify-send", "-a", "Cargo Deck Price Capture", "-t", "3500", "Cargo Deck", text])
         except Exception: pass
 
 # ---------------------------------------------------------------- Screenshot
@@ -648,17 +683,20 @@ def screenshot(pref="auto", screen="auto"):
         if name == "x11" and not os.environ.get("DISPLAY"): continue
         if name == "portal" and not portal_ok(): continue
         try:
-            full = fn().convert("RGB")
-            if full.width < 200 or full.height < 200: continue
-            if max(full.resize((32, 18)).convert("L").tobytes()) < 8: continue
+            raw_im = fn()
+            full = raw_im.convert("RGB") if raw_im.mode != "RGB" else raw_im
+            if full is not raw_im: raw_im.close()
+            if full.width < 200 or full.height < 200: full.close(); continue
+            if max(full.resize((32, 18)).convert("L").tobytes()) < 8: full.close(); continue
             im = full
             mon, mons = pick_monitor(full, screen)
             if mon:
-                im = crop_to(full, mon, mons); name = f"{name}, {mon[0]}"
-                # schwarzer Bildschirm gewählt, dann lieber alles nehmen
-                if max(im.resize((32, 18)).convert("L").tobytes()) < 8: im, name = full, name.split(",")[0]
-            # komplett schwarz heisst meist: Wayland verweigert die Aufnahme
-            if max(im.resize((32, 18)).convert("L").tobytes()) < 8: continue
+                im2 = crop_to(full, mon, mons); name = f"{name}, {mon[0]}"
+                if max(im2.resize((32, 18)).convert("L").tobytes()) < 8:
+                    im2.close(); name = name.split(",")[0]
+                else:
+                    full.close(); im = im2
+            if max(im.resize((32, 18)).convert("L").tobytes()) < 8: im.close(); continue
             _shot_ok = name.split(",")[0]
             return im, name
         except Exception as e: last = e
@@ -807,49 +845,88 @@ def run_ocr(shots, quick=False):
     return {"ok": True, "passes": [{"name": n, "w": W, "h": H, "lines": ls} for n, ls in passes], "shots": len(shots)}
 
 # ---------------------------------------------------------------- PaddleOCR (gleiche Technik wie die Website)
-# PP-OCRv4 findet die Textzeilen, PP-OCRv5 Englisch liest sie. Liest die Terminal Schrift viel besser als Tesseract,
-# auch rote Pyro Terminals, schräge Aufnahmen und kleine Auflösungen. Braucht numpy und onnxruntime, sonst Tesseract.
+# PP-OCRv6 Tiny findet die Textzeilen, PP-OCRv6 Small liest sie (mit ASCII/Latein-Maske). Liest die Terminal Schrift
+# viel besser als Tesseract, auch rote Pyro Terminals, schräge Aufnahmen und kleine Auflösungen. Braucht numpy und onnxruntime.
 OCR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr")
-PADDLE_TERM = re.compile(r"SHOP|INVENT|QUANTIT|CARGO|DEMAND|COMMODIT|BALANCE|MARKET|STOCK", re.I)
-PADDLE_PRICE = re.compile(r"^[^0-9]{0,2}?([0-9][0-9.,' ]*)(\s*/\s*[S5$][CcGgOo0][UuVv0l1]?.*)$")
+PADDLE_TERM = re.compile(r"SHOP|INVENT|QUANTIT|CARGO|DEMAND|COMMODIT|BALANCE|MARKET|STOCK|SCU|UNIT", re.I)
+PADDLE_PRICE = re.compile(r"^([^0-9]{0,2}?)([0-9][0-9.,' ]*[kKmM]?)(\s*/\s*(?:[S5$][CcGgOo0][UuVv0l1]?|[Uu][NnMmRr][Ii1l][Tt]).*)$", re.I)
+PADDLE_SCU_QTY = re.compile(r"^[0-9Oo][\d.,' ]*\s*[S5$][CcGgOo0][UuVv]$", re.I)
+PADDLE_CLEAN_PRICE = re.compile(r"^[¤$€£]?(?:\d{1,3}(?:[.,']\d{3})*(?:[.,]\d{1,2})?|\d{1,7}(?:[.,]\d{1,9})?)[kKmM]?\s*/\s*(?:SCU|UNIT)$", re.I)
+PADDLE_PRICE_OR_QTY = re.compile(r"/\s*(?:[S5$]|UNIT)|[S5$]C[UO0V]", re.I)
 
 class Paddle:
-    DET_MAX, DET_MIN, DET_TH, BOX_TH, UNCLIP, REC_H = 2000, 736, 0.3, 0.5, 1.6, 48
+    DET_MAX, DET_MIN, DET_TH, BOX_TH, UNCLIP, REC_H, MAX_DIM = 2000, 736, 0.22, 0.38, 1.6, 48, 2400
 
     def __init__(self, base=OCR_DIR):
+        self._last_roi = None  # (X, Y, cw, ch, W, H, ts) fuer schnellen Scroll-Serien-Scan
         import numpy as np, onnxruntime as ort
         self.np = np
         so = ort.SessionOptions()
         so.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) - 1))
+        so.inter_op_num_threads = 1
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        so.add_session_config_entry("session.inter_op.allow_spinning", "0")
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         so.log_severity_level = 3
         prov = ["CPUExecutionProvider"]
         self.det = ort.InferenceSession(os.path.join(base, "det.onnx"), so, providers=prov)
         self.rec = ort.InferenceSession(os.path.join(base, "rec.onnx"), so, providers=prov)
-        with open(os.path.join(base, "dict.txt"), encoding="utf-8") as f: lines = f.read().split("\n")
+        dict_path = os.path.join(base, "dict.txt")
+        if os.path.isfile(dict_path):
+            with open(dict_path, encoding="utf-8") as f: lines = f.read().replace("\r", "").split("\n")
+        else:
+            meta = self.rec.get_modelmeta().custom_metadata_map
+            lines = meta.get("character", "").replace("\r", "").split("\n")
         if lines and lines[-1] == "": lines.pop()
         self.chars = [""] + lines + [" "]
+        out_cls = self.rec.get_outputs()[0].shape[-1]
+        if isinstance(out_cls, int) and out_cls > 0 and len(self.chars) > out_cls:
+            self.chars = self.chars[:out_cls]
+        self.allow_idx = None
+        if len(self.chars) > 300:
+            allowed = {0} | {i for i, ch in enumerate(self.chars) if i > 0 and len(ch) == 1 and (32 <= ord(ch) <= 126 or ch in "¤€£°äöüÄÖÜßéèêàç")}
+            self.allow_idx = np.array(sorted(allowed), dtype=np.int64)
 
-    # ---- Textzeilen finden
-    def detect(self, im):
+    # ---- Textzeilen finden (optional direkt auf einem ROI, 1x Float32-Puffer statt 2x Kopien!)
+    def detect(self, im, roi=None, det_max=None):
         np = self.np
         from PIL import Image
-        w0, h0 = im.size
+        if roi is not None:
+            rx, ry, rw, rh = roi
+            rx0 = max(0, min(im.width, round(rx)))
+            ry0 = max(0, min(im.height, round(ry)))
+            rx1 = max(rx0, min(im.width, round(rx + rw)))
+            ry1 = max(ry0, min(im.height, round(ry + rh)))
+            if rx1 - rx0 < 8 or ry1 - ry0 < 8: return []
+            src = im.crop((rx0, ry0, rx1, ry1))
+            w0, h0 = src.size
+        else:
+            rx0 = ry0 = 0; src = im; w0, h0 = im.size
+            if w0 < 8 or h0 < 8: return []
+        dmax = det_max or self.DET_MAX
         r = 1.0
-        if max(w0, h0) > self.DET_MAX: r = self.DET_MAX / max(w0, h0)
+        if max(w0, h0) > dmax: r = dmax / max(w0, h0)
         if min(w0, h0) * r < self.DET_MIN: r = self.DET_MIN / min(w0, h0)
+        r = min(r, 2400.0 / max(w0, h0))
         W, H = max(32, round(w0 * r / 32) * 32), max(32, round(h0 * r / 32) * 32)
-        a = np.asarray(im.resize((W, H), Image.BILINEAR), dtype=np.float32)[:, :, ::-1] / 127.5 - 1.0
-        t = np.ascontiguousarray(a.transpose(2, 0, 1)[None])
+        rsz = src.resize((W, H), Image.BILINEAR)
+        if roi is not None: src.close()
+        u8 = np.asarray(rsz)
+        t = np.empty((1, 3, H, W), dtype=np.float32)
+        t[0, 0] = u8[:, :, 2]; t[0, 1] = u8[:, :, 1]; t[0, 2] = u8[:, :, 0]
+        rsz.close(); del u8
+        t *= (1.0 / 127.5); t -= 1.0
         pred = self.det.run(None, {self.det.get_inputs()[0].name: t})[0][0, 0]
         b = pred > self.DET_TH
         bm = b.copy(); bm[:, 1:] |= b[:, :-1]; bm[1:, :] |= b[:-1, :]; bm[1:, 1:] |= b[:-1, :-1]
-        cs = np.concatenate([np.zeros((H, 1), np.float64), np.cumsum(pred, axis=1, dtype=np.float64)], axis=1)
-        # Läufe je Zeile, dann zusammenhängende Flächen (8er Nachbarschaft) über Union Find
         pad = np.zeros((H, W + 2), np.int8); pad[:, 1:-1] = bm
         d = np.diff(pad, axis=1)
-        ys, xs = np.nonzero(d == 1); ye, xe = np.nonzero(d == -1)
-        runs = list(zip(ys.tolist(), xs.tolist(), (xe - 1).tolist()))   # (y, x0, x1), sortiert nach y, x
+        idx = np.flatnonzero(d)
+        W1 = W + 1
+        runs = list(zip((idx[0::2] // W1).tolist(), (idx[0::2] % W1).tolist(), (idx[1::2] % W1 - 1).tolist()))
         parent = list(range(len(runs)))
         def find(i):
             while parent[i] != i: parent[i] = parent[parent[i]]; i = parent[i]
@@ -870,14 +947,20 @@ class Paddle:
                         kk += 1
             prev_start, prev_end = i, j; i = j
         comps = {}
-        for idx, (y, x0, x1) in enumerate(runs):
-            comps.setdefault(find(idx), []).append((y, x0, x1))
+        for idx_r, (y, x0, x1) in enumerate(runs):
+            comps.setdefault(find(idx_r), []).append((y, x0, x1))
         sx, sy = w0 / W, h0 / H
         boxes = []
         for rs in comps.values():
             cnt = sum(x1 - x0 + 1 for _, x0, x1 in rs)
             if cnt < 6: continue
-            score = sum(cs[y, x1 + 1] - cs[y, x0] for y, x0, x1 in rs) / cnt
+            csum = 0.0; ccnt = 0
+            for y, x0, x1 in rs:
+                sl_b = b[y, x0:x1 + 1]
+                k_n = int(sl_b.sum())
+                if k_n:
+                    csum += float(pred[y, x0:x1 + 1][sl_b].sum()); ccnt += k_n
+            score = (csum / ccnt) if ccnt else 0.0
             if score < self.BOX_TH: continue
             s_x = s_y = s_xx = s_yy = s_xy = 0.0
             for y, x0, x1 in rs:
@@ -909,52 +992,82 @@ class Paddle:
             dd = bw * bh * self.UNCLIP / (2 * (bw + bh))
             cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
             bw += 2 * dd; bh += 2 * dd
-            if min(bw, bh) < 5: continue
+            if min(bw, bh) < 5 or bh > bw * 2.2 or bh > H * 0.22: continue
             cx, cy = mx + cu * ca - cv * sa, my + cu * sa + cv * ca
-            boxes.append({"cx": cx * sx, "cy": cy * sy, "w": bw * math.hypot(ca * sx, sa * sy), "h": bh * math.hypot(sa * sx, ca * sy),
+            boxes.append({"cx": rx0 + cx * sx, "cy": ry0 + cy * sy, "w": bw * math.hypot(ca * sx, sa * sy), "h": bh * math.hypot(sa * sx, ca * sy),
                           "a": math.atan2(sa * sy, ca * sx), "score": score})
         boxes.sort(key=lambda b: (b["cy"] - b["h"] / 2, b["cx"]))
         return boxes
 
-    # ---- Zeilen lesen
-    def recognize(self, im, boxes, batch=8):
+    # ---- Zeilen lesen mit Width-Bounded Batching (verhindert Outlier-Padding-Spikes)
+    def recognize(self, im, boxes):
         np = self.np
         from PIL import Image
         H = self.REC_H; out = [None] * len(boxes)
+        if not boxes: return out
         order = sorted(range(len(boxes)), key=lambda i: boxes[i]["w"] / boxes[i]["h"])
-        for k in range(0, len(order), batch):
-            ids = order[k:k + batch]
-            ratio = max([320 / H] + [boxes[i]["w"] / boxes[i]["h"] for i in ids])
-            IW = min(3200, math.ceil(H * ratio))
+        MAX_BATCH, MAX_COLS, MIN_W = 14, 2560, 192
+        widths = [min(3200, max(MIN_W, math.ceil(H * boxes[i]["w"] / boxes[i]["h"] / 8) * 8)) for i in order]
+        k = 0; n_ord = len(order)
+        while k < n_ord:
+            w0 = widths[k]; ids = [order[k]]; IW = w0; k += 1
+            while k < n_ord and len(ids) < MAX_BATCH:
+                wn = widths[k]
+                if wn > w0 * 1.35 or (len(ids) + 1) * wn > MAX_COLS: break
+                IW = wn; ids.append(order[k]); k += 1
             t = np.zeros((len(ids), 3, H, IW), np.float32)
             for n, i in enumerate(ids):
                 b = boxes[i]; ww = max(1, min(IW, math.ceil(H * b["w"] / b["h"])))
                 ca, sa = math.cos(b["a"]), math.sin(b["a"]); su, sv = b["w"] / ww, b["h"] / H
                 coef = (su * ca, -sv * sa, b["cx"] - ww / 2 * su * ca + H / 2 * sv * sa,
                         su * sa, sv * ca, b["cy"] - ww / 2 * su * sa - H / 2 * sv * ca)
-                c = im.transform((ww, H), Image.AFFINE, coef, resample=Image.BILINEAR)
-                a = np.asarray(c, dtype=np.float32)[:, :, ::-1] / 127.5 - 1.0
-                t[n, :, :, :ww] = a.transpose(2, 0, 1)
+                c = im.transform((ww, H), Image.AFFINE, coef, resample=Image.BICUBIC)
+                a = np.array(c, dtype=np.float32)
+                c.close()
+                a *= (1.0 / 127.5); a -= 1.0
+                t[n, :, :, :ww] = a[:, :, ::-1].transpose(2, 0, 1)
             p = self.rec.run(None, {self.rec.get_inputs()[0].name: t})[0]
-            best = p.argmax(axis=2); prob = p.max(axis=2)
+            if self.allow_idx is not None:
+                sub = p[:, :, self.allow_idx]
+                best = self.allow_idx[sub.argmax(axis=2)]; prob = sub.max(axis=2)
+            else:
+                best = p.argmax(axis=2); prob = p.max(axis=2)
             for n, i in enumerate(ids):
                 txt = []; conf = []; last = 0
-                for s, c in enumerate(best[n].tolist()):
-                    if c and c != last: txt.append(self.chars[c] if c < len(self.chars) else ""); conf.append(float(prob[n, s]))
-                    last = c
+                for s, c_idx in enumerate(best[n].tolist()):
+                    if c_idx and c_idx != last: txt.append(self.chars[c_idx] if c_idx < len(self.chars) else ""); conf.append(float(prob[n, s]))
+                    last = c_idx
                 out[i] = ("".join(txt), sum(conf) / len(conf) if conf else 0.0)
         return out
 
     @staticmethod
     def tidy(t):
-        t = re.sub(r"[　-鿿＀-￯]", "", t).strip()
+        t = re.sub(r"[\u3000-\u9fff\uff00-\uffef]", "", t).strip()
         m = PADDLE_PRICE.match(t)
         if m:
-            n = re.sub(r"[^0-9]", "", m.group(1)).lstrip("0")
-            if n: t = n + re.sub(r"^(\s*/\s*)[S5$][CcGgOo0][A-Za-z0-9]{0,2}", r"\1SCU", m.group(2))
+            had_cur = bool(re.search(r"[¤$€£]", m.group(1)))
+            raw_n = m.group(2).strip()
+            if re.search(r"[kKmM]$", raw_n):
+                n = re.sub(r"^0+(?=\d)", "", re.sub(r"[^0-9.kKmM]", "", raw_n.replace(",", ".")))
+            elif re.match(r"^0[.,]\d{1,4}$", raw_n):
+                n = raw_n.replace(",", ".")
+            elif re.match(r"^\d{1,3}(?:[.,' ]\d{3})+[.,]\d{1,2}$", raw_n):
+                sep = max(raw_n.rfind("."), raw_n.rfind(","))
+                int_p = re.sub(r"^0+(?=\d)", "", re.sub(r"[.,' ]", "", raw_n[:sep])) or "0"
+                n = int_p + "." + raw_n[sep + 1:]
+            elif re.match(r"^\d{1,3}(?:[.,' ]\d{3})+$", raw_n):
+                n = re.sub(r"[.,' ]", "", raw_n).lstrip("0")
+            elif re.match(r"^\d+[.,]\d{1,2}$", raw_n):
+                n = re.sub(r"^0+(?=[1-9]|0\.)", "", raw_n.replace(",", "."))
+            else:
+                n = re.sub(r"[^0-9]", "", raw_n).lstrip("0")
+            if n:
+                suf = re.sub(r"^(\s*/\s*)[S5$][CcGgOo0][A-Za-z0-9]{0,2}", r"\1SCU", m.group(3), flags=re.I)
+                suf = re.sub(r"^(\s*/\s*)[Uu][NnMmRr][Ii1l][Tt]", r"\1UNIT", suf, flags=re.I)
+                t = ("¤" if had_cur else "") + n + suf
         return t
 
-    def lines(self, boxes, texts, ox=0, oy=0, z=1.0):
+    def lines(self, boxes, texts):
         out = []
         for i, b in enumerate(boxes):
             r = texts[i]
@@ -962,50 +1075,188 @@ class Paddle:
             t = self.tidy(r[0])
             if not t: continue
             w, h = b["w"], b["h"]
-            out.append({"t": t, "x": round((b["cx"] - w / 2) / z + ox), "y": round((b["cy"] - h / 2) / z + oy), "w": round(w / z), "h": round(h / z), "c": round(r[1], 2), "i": i})
+            out.append({"t": t, "x": round(b["cx"] - w / 2), "y": round(b["cy"] - h / 2), "w": round(w), "h": round(h), "c": round(r[1], 2), "a": round(b["a"], 4), "i": i})
         return out
 
+    @staticmethod
+    def _near_angle(b1, b, fallback):
+        if b["w"] >= b["h"] * 3.5: return b["a"]
+        best_d = 1e9; best_a = fallback
+        for o in b1:
+            if o["w"] < o["h"] * 3.0: continue
+            d = abs(o["cy"] - b["cy"]) + abs(o["cx"] - b["cx"]) * 0.25
+            if d < best_d: best_d = d; best_a = o["a"]
+        return best_a
+
     def read(self, im):
-        """Ganzes Bild, dann das Terminal vergrössert, dann Preise und Mengen einzeln. Gleiches Format wie die Website."""
+        """2400px-Limit (spart ~340 MB RAM bei 4K), Scroll-ROI-Cache fuer Folgescans, Diff-Rec in paddle-t."""
         from PIL import Image
-        im = im.convert("RGB"); W, H = im.size
+        owned = False
+        if im.mode != "RGB":
+            im = im.convert("RGB"); owned = True
+        W, H = im.size
+        if max(W, H) > self.MAX_DIM:
+            k = self.MAX_DIM / max(W, H)
+            im2 = im.resize((max(1, round(W * k)), max(1, round(H * k))), Image.LANCZOS)
+            if owned: im.close()
+            im = im2; owned = True
+            W, H = im.size
+        try:
+            return self._read_core(im, W, H)
+        finally:
+            if owned: im.close()
+
+    def _find_missing_geo(self, bs, ls, ang):
+        scu_lines = [l for l in ls if PADDLE_SCU_QTY.match(l["t"].strip())]
+        out = []
+        for l in scu_lines:
+            b = bs[l["i"]]; a = self._near_angle(bs, b, ang); ca, sa = math.cos(a), math.sin(a)
+            dy = b["h"] * 0.88; pw = max(b["w"] * 1.45, b["h"] * 5.2); su = (b["w"] - pw) / 2.0
+            gx, gy = b["cx"] + su * ca - dy * sa, b["cy"] + su * sa + dy * ca
+            if not any(o is not l and o["c"] >= 0.90 and PADDLE_CLEAN_PRICE.match(o["t"].strip())
+                       and abs((o["x"] + o["w"] / 2) - gx) < pw * 0.75 and abs((o["y"] + o["h"] / 2) - gy) < b["h"] * 1.0 for o in ls):
+                out.append(l)
+        return out
+
+    def _read_core(self, im, W, H):
         passes = []
-        b1 = self.detect(im); l1 = self.lines(b1, self.recognize(im, b1))
-        passes.append({"name": "paddle", "w": W, "h": H, "lines": l1})
+        used_cached_roi = False
+        b1 = l1 = None
+        # Scroll-ROI-Cache (25s, gleiche Aufloesung): Rand-Check auf rohen b_try-Boxen VOR recognize!
+        lr = self._last_roi
+        if lr is not None and lr[4] == W and lr[5] == H and (time.time() - lr[6]) < 25.0:
+            rx, ry, rw, rh = lr[0], lr[1], lr[2], lr[3]
+            b_try = self.detect(im, roi=(rx, ry, rw, rh), det_max=1600)
+            clipped = any(
+                (rx > 8 and b["cx"] - b["w"] * 0.5 < rx + 6) or (ry > 8 and b["cy"] - b["h"] * 0.5 < ry + 6)
+                or (rx + rw < W - 8 and b["cx"] + b["w"] * 0.5 > rx + rw - 6)
+                or (ry + rh < H - 8 and b["cy"] + b["h"] * 0.5 > ry + rh - 6)
+                for b in b_try
+            )
+            if not clipped and len(b_try) >= 6:
+                l_try = self.lines(b_try, self.recognize(im, b_try))
+                if sum(1 for l in l_try if PADDLE_TERM.search(l["t"])) >= 3 and sum(1 for l in l_try if PADDLE_CLEAN_PRICE.match(l["t"].strip())) >= 2:
+                    b1, l1 = b_try, l_try
+                    used_cached_roi = True
+                    self._last_roi = (rx, ry, rw, rh, W, H, time.time())
+                else:
+                    self._last_roi = None
+            else:
+                self._last_roi = None
+
+        if b1 is None:
+            b1 = self.detect(im); l1 = self.lines(b1, self.recognize(im, b1))
+
+        angs = sorted(b["a"] for b in b1 if b["w"] > b["h"] * 2.5)
+        ang = round(angs[len(angs) // 2], 4) if len(angs) >= 5 else 0.0
+        ang_spread = (angs[-1] - angs[0]) if len(angs) >= 2 else 0.0
+        passes.append({"name": "paddle", "w": W, "h": H, "angle": ang, "lines": [dict(l) for l in l1]})
+
+        base_b, base_l = b1, l1
+        clean_prices1 = [l for l in l1 if PADDLE_CLEAN_PRICE.match(l["t"].strip()) and l["c"] >= 0.88]
+        bad_prices1 = [l for l in l1 if re.search(r"/\s*(?:SCU|UNIT)", l["t"], re.I) and not PADDLE_CLEAN_PRICE.match(l["t"].strip())]
+        status_lines1 = sum(1 for l in l1 if re.match(r"^(?:LOW|MED|HIGH|MAX|OUT|NO|CRIT|IN\s+DEMAND)", l["t"].strip(), re.I) and re.search(r"(?:INVENT|STOCK|DEMAND)", l["t"], re.I))
+        missing_geo1 = self._find_missing_geo(b1, l1, ang)
+        pi1 = [l for l in l1 if PADDLE_PRICE_OR_QTY.search(l["t"]) and not re.search(r"[A-Za-z]{5,}", l["t"]) and (l["c"] < 0.95 or not PADDLE_CLEAN_PRICE.match(l["t"].strip()))]
+
         hits = [l for l in l1 if PADDLE_TERM.search(l["t"])]
-        if len(hits) >= 3:
+        if not used_cached_roi and len(hits) >= 3:
             x1 = min(l["x"] for l in hits); y1 = min(l["y"] for l in hits)
             x2 = max(l["x"] + l["w"] for l in hits); y2 = max(l["y"] + l["h"] for l in hits)
-            X, Y = max(0, x1 - W * .08), max(0, y1 - H * .08)
-            X2, Y2 = min(W, x2 + W * .08), min(H, y2 + H * .08)
+            span_w, span_h = x2 - x1, y2 - y1
+            px_l = max(W * .08, span_w * .16); px_r = max(W * .08, span_w * .12); py = max(H * .08, span_h * .10)
+            X, Y = max(0, x1 - px_l), max(0, y1 - py)
+            X2, Y2 = min(W, x2 + px_r), min(H, y2 + py)
             cw, ch = X2 - X, Y2 - Y
-            if cw > 100 and ch > 100 and cw * ch < W * H * .8:
-                z = max(1.0, min(2.5, 1600 / max(cw, ch)))
-                c = im.crop((round(X), round(Y), round(X2), round(Y2)))
-                if z > 1.001: c = c.resize((round(c.width * z), round(c.height * z)), Image.BILINEAR)
-                b2 = self.detect(c)
-                passes.append({"name": "paddle-t", "w": W, "h": H, "lines": self.lines(b2, self.recognize(c, b2), round(X), round(Y), z)})
-        pi = [l for l in l1 if re.search(r"/\s*S|SC[UO0]", l["t"], re.I) and not re.search(r"[A-Za-z]{5,}", l["t"])]
-        if pi:
-            pb = [dict(b1[l["i"]], w=b1[l["i"]]["w"] + b1[l["i"]]["h"] * .6, h=b1[l["i"]]["h"] * .9) for l in pi]
-            l3 = self.lines(pb, self.recognize(im, pb))
-            repl = {id(pi[n["i"]]): n for n in l3}
-            passes.append({"name": "paddle-p", "w": W, "h": H, "lines": [repl.get(id(l), l) for l in l1]})
+            if cw > 100 and ch > 100 and cw * ch < W * H * .85:
+                if span_w >= W * 0.35 and cw * ch < W * H * .78:
+                    self._last_roi = (X, Y, cw, ch, W, H, time.time())
+                r1 = min(1.0, self.DET_MAX / max(W, H))
+                term_det_px = max(cw, ch) * r1
+                skip_roi = term_det_px >= 1350 and abs(ang) < 0.04 and ang_spread < 0.08 and len(clean_prices1) >= max(4, status_lines1) and not missing_geo1 and not bad_prices1 and not pi1
+                if not skip_roi:
+                    b2 = self.detect(im, roi=(X, Y, cw, ch), det_max=1600)
+                    # Diff-Rec: nur reine Textzeilen (>=3 Zeichen, keine Ziffern, kein SCU/UNIT) uebernehmen; Preise/Zahlen immer neu lesen!
+                    used_l1 = [False] * len(l1)
+                    reused = [None] * len(b2)
+                    todo_b = []
+                    for bi, b in enumerate(b2):
+                        best_j = -1; best_d = 1e9
+                        for j, l in enumerate(l1):
+                            if used_l1[j]: continue
+                            lt = l["t"].strip()
+                            if len(lt) < 3 or l["c"] < 0.95 or any(ch2.isdigit() for ch2 in lt) or PADDLE_PRICE_OR_QTY.search(lt): continue
+                            mh = max(b["h"], l["h"])
+                            dx = abs((l["x"] + l["w"] * 0.5) - b["cx"]); dy = abs((l["y"] + l["h"] * 0.5) - b["cy"])
+                            if dx < mh * 0.55 and dy < mh * 0.42 and b["w"] * 0.85 <= l["w"] <= b["w"] * 1.18 and b["h"] * 0.80 <= l["h"] <= b["h"] * 1.25:
+                                d = dx + dy
+                                if d < best_d: best_d = d; best_j = j
+                        if best_j >= 0:
+                            used_l1[best_j] = True
+                            nl = dict(l1[best_j]); nl["i"] = bi
+                            reused[bi] = nl
+                        else:
+                            todo_b.append(b)
+                    todo_texts = self.recognize(im, todo_b) if todo_b else []
+                    l2 = []; tk = 0
+                    for bi, b in enumerate(b2):
+                        if reused[bi] is not None:
+                            l2.append(reused[bi]); continue
+                        r = todo_texts[tk]; tk += 1
+                        if not r or not r[0] or r[1] < 0.35: continue
+                        t = self.tidy(r[0])
+                        if not t: continue
+                        bw2, bh2 = b["w"], b["h"]
+                        l2.append({"t": t, "x": round(b["cx"] - bw2 / 2), "y": round(b["cy"] - bh2 / 2), "w": round(bw2), "h": round(bh2), "c": round(r[1], 2), "a": round(b["a"], 4), "i": bi})
+                    if len(l2) >= 4:
+                        passes.append({"name": "paddle-t", "w": W, "h": H, "angle": ang, "lines": [dict(l) for l in l2]})
+                        base_b, base_l = b2, l2
+
+        # Selektive Nachlese auf dem BESTEN Pass (paddle-t falls gelaufen, sonst paddle)
+        pi = [l for l in base_l if PADDLE_PRICE_OR_QTY.search(l["t"]) and not re.search(r"[A-Za-z]{5,}", l["t"]) and (l["c"] < 0.95 or not PADDLE_CLEAN_PRICE.match(l["t"].strip()))]
+        pb = [dict(base_b[l["i"]], w=base_b[l["i"]]["w"] + base_b[l["i"]]["h"] * .6, h=base_b[l["i"]]["h"] * .9) for l in pi]
+        missing_geo = self._find_missing_geo(base_b, base_l, ang)
+        geo = []
+        for l in missing_geo:
+            b = base_b[l["i"]]; a = self._near_angle(base_b, b, ang); ca, sa = math.cos(a), math.sin(a)
+            dy = b["h"] * 0.88; pw = max(b["w"] * 1.45, b["h"] * 5.2); su = (b["w"] - pw) / 2.0
+            geo.append({"cx": b["cx"] + su * ca - dy * sa, "cy": b["cy"] + su * sa + dy * ca, "w": pw, "h": b["h"] * 0.85, "a": a, "score": 0.9})
+        if pb or geo:
+            all_texts = self.recognize(im, pb + geo)
+            if pb:
+                l3 = self.lines(pb, all_texts[:len(pb)])
+                repl = {id(pi[n["i"]]): n for n in l3}
+                passes.append({"name": "paddle-p", "w": W, "h": H, "angle": ang, "lines": [dict(repl.get(id(l), l)) for l in base_l]})
+            if geo:
+                l4 = self.lines(geo, all_texts[len(pb):])
+                if l4:
+                    kept = [dict(o) for o in base_l if not any(abs((o["y"] + o["h"] / 2) - (g["y"] + g["h"] / 2)) < max(o["h"], g["h"]) * 0.65 and abs((o["x"] + o["w"] / 2) - (g["x"] + g["w"] / 2)) < max(o["w"], g["w"]) * 0.75 for g in l4)]
+                    passes.append({"name": "paddle-geo", "w": W, "h": H, "angle": ang, "lines": kept + [dict(g) for g in l4]})
         for p in passes:
             for l in p["lines"]: l.pop("i", None)
         return {"ok": True, "engine": "paddle", "passes": passes}
 
 _paddle = None
 _paddle_err = None
+_paddle_last = 0.0
 _paddle_lock = threading.Lock()
+def paddle_available():
+    return os.path.isfile(os.path.join(OCR_DIR, "det.onnx")) and os.path.isfile(os.path.join(OCR_DIR, "rec.onnx"))
 def paddle():
-    """PaddleOCR einmal laden. None, wenn onnxruntime oder die Modelle fehlen, dann liest Tesseract."""
-    global _paddle, _paddle_err
+    """PaddleOCR einmal laden (mit Idle-Unload nach 180s). None, wenn onnxruntime oder die Modelle fehlen."""
+    global _paddle, _paddle_err, _paddle_last
     with _paddle_lock:
         if _paddle is None and _paddle_err is None:
             try: _paddle = Paddle()
             except Exception as e: _paddle_err = str(e)
+        if _paddle is not None: _paddle_last = time.time()
     return _paddle
+def paddle_maybe_unload():
+    global _paddle
+    with _paddle_lock:
+        if _paddle is not None and time.time() - _paddle_last > 180:
+            _paddle = None
+            import gc; gc.collect()
 
 def jpeg64(im):
     from PIL import Image
@@ -1065,16 +1316,23 @@ class Hotkeys:
             from pynput import keyboard
             if not os.environ.get("DISPLAY"): return False
             self.combos = [(self.parse(scan_key), self.on_scan)]
+            self._held_ts = {}
             def press(key):
                 n = self._name(key)
                 if n is None: return
-                if n in self.MODS: self.held.add(self.MODS[n]); return
+                now = time.time()
+                # XWayland-Fokuswechsel kann release verschlucken -> haengende Modifier nach 6s automatisch loesen
+                for mk in [m for m, ts in list(self._held_ts.items()) if now - ts > 6.0]:
+                    self.held.discard(mk); self._held_ts.pop(mk, None)
+                if n in self.MODS:
+                    mod = self.MODS[n]; self.held.add(mod); self._held_ts[mod] = now; return
                 for (mods, k), fn in self.combos:
                     if n == k and mods <= self.held and (self.held - mods) <= {"shift"}:
                         threading.Thread(target=fn, daemon=True).start()
             def release(key):
                 n = self._name(key)
-                if n in self.MODS: self.held.discard(self.MODS[n])
+                if n in self.MODS:
+                    mod = self.MODS[n]; self.held.discard(mod); self._held_ts.pop(mod, None)
             self.listener = keyboard.Listener(on_press=press, on_release=release)
             self.listener.start(); self.ok = True
         except Exception:
@@ -1275,6 +1533,9 @@ class Scanner:
         self.hot = Hotkeys(lambda: self.trigger("scan"), lambda: self.trigger("toggle"))
         self.portal = PortalHotkeys(lambda: self.trigger("scan"), lambda: self.trigger("toggle"), lambda m: self.ui.log(m))
         self._last_trig = {}; self.portal_keys = None
+        self._scan_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._wake = threading.Event()
         threading.Thread(target=self.loop, daemon=True).start()
 
     def trigger(self, what):
@@ -1295,8 +1556,9 @@ class Scanner:
     def start(self):
         if not re.match(r"^https?://[^/]+", self.c["url"]): self.ui.state(T("bad_url"), "bad"); return False
         if not CODE_RE.match(self.c["code"]): self.ui.state(T("bad_code"), "bad"); return False
-        if not tesseract_ok(): self.ui.state(T("no_tess"), "bad"); return False
+        if not tesseract_ok() and not paddle_available(): self.ui.state(T("no_tess"), "bad"); return False
         self.running = True; self.next_auto = 0; self.next_ping = 0
+        self._wake.set()
         self.ui.event("running", True)
         # Taste gibt es auf dieser Tastatur nicht (z.B. Ö bei Dvorak), dann F9 und F10 nehmen
         if not key_on_layout(self.c["scan_key"]) or not key_on_layout(self.c["auto_key"]):
@@ -1316,6 +1578,7 @@ class Scanner:
         # Texterkennung im Hintergrund laden, das dauert beim ersten Mal ein paar Sekunden
         def load():
             p = paddle()
+            self.ui.event("engine", None)
             self.ui.log(T("engine_paddle") if p else T("engine_tess") + (f" ({_paddle_err})" if _paddle_err else ""))
         threading.Thread(target=load, daemon=True).start()
         self.show_running()
@@ -1334,16 +1597,17 @@ class Scanner:
 
     def loop(self):
         while True:
-            time.sleep(.25)
             now = time.time()
             if self.pending and not self.flushing and now >= self.next_web:
                 self.next_web = now + 4; self.flushing = True
                 threading.Thread(target=self.flush, daemon=True).start()
-            if not self.running: continue
-            if now >= self.next_ping:
+            if self.running and now >= self.next_ping:
                 self.next_ping = now + 60
                 threading.Thread(target=self.ping, daemon=True).start()
-            # Automatik entfernt, gescannt wird nur per Taste
+            paddle_maybe_unload()
+            wait_s = 4.0 if self.pending else (60.0 if self.running else 180.0)
+            self._wake.wait(timeout=wait_s)
+            self._wake.clear()
 
     def ping(self):
         """Meldet sich beim Server und sagt, ob die Website mit diesem Code gerade offen ist."""
@@ -1356,8 +1620,10 @@ class Scanner:
 
     def enqueue(self, body):
         body["auto"] = False
-        self.pending.append(body); del self.pending[:-40]
-        n = len(self.pending)
+        with self._pending_lock:
+            self.pending.append(body); del self.pending[:-40]
+            n = len(self.pending)
+        self._wake.set()
         self.ui.log(T("q_log", n=n))
         if self.c["sounds"]: play("queued")
         if self.c["notify"]: notify(T("q_notify"))
@@ -1365,36 +1631,114 @@ class Scanner:
 
     def flush(self):
         try:
-            if not self.pending or not self.ping(): return
+            with self._pending_lock:
+                has_p = bool(self.pending)
+            if not has_p or not self.ping(): return
             sent = 0
-            while self.pending:
+            while True:
+                with self._pending_lock:
+                    if not self.pending: break
+                    body = self.pending[0]
                 try:
-                    status, _ = post(self.c["url"] + "/api/pair/scan", self.pending[0])
-                    if status == 429: break
+                    status, _ = post(self.c["url"] + "/api/pair/scan", body)
+                    if status == 429 or status >= 500: break
                 except Exception: break
-                self.pending.pop(0); sent += 1
+                with self._pending_lock:
+                    if self.pending and self.pending[0] is body:
+                        self.pending.pop(0)
+                    elif body in self.pending:
+                        self.pending.remove(body)
+                if 200 <= status < 300: sent += 1
             if sent:
                 self.ui.log(T("q_sent", n=sent))
                 if self.c["sounds"]: play("ok")
                 if self.c["notify"]: notify(T("q_sent", n=sent))
-            self.ui.event("queue", len(self.pending))
+            with self._pending_lock:
+                rem = len(self.pending)
+            self.ui.event("queue", rem)
             if self.running: self.show_running()
-            elif not self.pending: self.ui.state(T("stopped"), "muted")
+            elif not rem: self.ui.state(T("stopped"), "muted")
         finally: self.flushing = False
 
+    def _sc_active(self):
+        """Schneller 0-CPU-Check fuer Auto-Modus: laeuft StarCitizen.exe (via /proc/comm + 4KB cmdline)?"""
+        now = time.time()
+        last = getattr(self, "_sc_chk", None)
+        if last and now - last[0] < 4.0:
+            return last[1]
+        ok = True
+        try:
+            sc_running = False
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit(): continue
+                try:
+                    with open(f"/proc/{pid}/comm", "rb") as f:
+                        comm = f.read(64).strip().lower()
+                    if comm == b"starcitizen.exe":
+                        sc_running = True; break
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        cmd = f.read(4096).lower()
+                    if b"starcitizen.exe" in cmd:
+                        sc_running = True; break
+                except OSError:
+                    continue
+            if not sc_running:
+                ok = False
+            elif not os.environ.get("WAYLAND_DISPLAY") and shutil.which("xdotool"):
+                r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=0.4)
+                title = (r.stdout or "").strip()
+                if title and not title.lower().startswith("star citizen"):
+                    ok = False
+        except Exception:
+            ok = True
+        self._sc_chk = (now, ok)
+        return ok
+
     def scan(self, auto, pre=None):
-        if self.busy and pre is None:
-            if auto: return
-            # Noch am Lesen des letzten Bildes: das neue Bild trotzdem sofort machen und danach lesen.
-            # So kann man runterscrollen und direkt nochmal drücken, ohne zu warten
+        if auto and pre is None and not self._sc_active():
+            return
+        with self._scan_lock:
+            if self.busy and pre is None:
+                if auto: return
+                if len(self.backlog) >= 6: return
+                is_backlog = True
+            else:
+                if not self.running and not auto:
+                    if not self.start(): return
+                self.busy = True
+                is_backlog = False
+        if is_backlog:
             try: im, how = screenshot(self.c.get("shot", "auto"), self.c.get("screen", "auto"))
             except Exception as e: self.ui.log(str(e)); return
             if self.c["sounds"]: play("shot")
-            self.backlog.append(im); self.ui.log(T("held", n=len(self.backlog)))
-            return
-        if not self.running and not auto:
-            if not self.start(): return
-        self.busy = True
+            take_direct = False
+            with self._scan_lock:
+                if not self.busy:
+                    self.busy = True; take_direct = True
+                else:
+                    self.backlog.append(im); n_bl = len(self.backlog)
+            if not take_direct:
+                self.ui.log(T("held", n=n_bl))
+                return
+            pre = im; auto = False
+        # Backlog in genau EINEM Worker-Thread abarbeiten ohne self.busy dazwischen freizugeben (0 parallele OCR-Races!)
+        cur_auto, cur_pre = auto, pre
+        try:
+            while True:
+                self._scan_one(cur_auto, cur_pre)
+                with self._scan_lock:
+                    if self.backlog:
+                        cur_pre = self.backlog.pop(0); cur_auto = False
+                    else:
+                        self.busy = False
+                        break
+        except Exception:
+            with self._scan_lock:
+                self.busy = False
+            raise
+
+    def _scan_one(self, auto, pre=None):
+        im = None; shots = []
         try:
             if pre is not None: im = pre
             else:
@@ -1407,36 +1751,33 @@ class Scanner:
                 fp = fingerprint(im)
                 if fp == self.last_print: return
                 self.last_print = fp
-                # erst kurz schauen, ob überhaupt ein Terminal zu sehen ist
-                quick = run_ocr([im], quick=True)
-                txt = " ".join(l["t"] for p in quick["passes"] for l in p["lines"])
-                if not TERMINAL_WORDS.search(txt): forget_monitor(); return
             else:
                 self.ui.state(T("reading"), "warn")
             shots = [im]
-            # Weitere Aufnahmen braucht nur Tesseract. Mit PaddleOCR reicht eine, das spart unter Wayland Sekunden,
-            # weil grim, spectacle oder das Portal für jedes Bild neu starten.
             for _ in range(0 if paddle() or pre is not None else (1 if auto else 2)):
                 time.sleep(.35)
                 try: shots.append(screenshot(self.c.get("shot", "auto"), self.c.get("screen", "auto"))[0])
                 except Exception: break
-            # Bild ist gemacht: kurzer Ton, jetzt darf man im Terminal weiterscrollen und nochmal drücken
             if not auto and pre is None and self.c["sounds"]: play("shot")
             try:
                 ocr = None
                 p = paddle()
+                self.ui.event("engine", None)
                 if p:
                     try: ocr = p.read(shots[0])
                     except Exception as e: self.ui.log(T("paddle_fail") + f" {e}")
-                if not ocr or not any(ps["lines"] for ps in ocr["passes"]): ocr = run_ocr(shots)
+                if not ocr or not any(ps["lines"] for ps in ocr["passes"]): ocr = run_ocr(shots, quick=auto)
             except Exception as e:
                 self.ui.log(T("ocr_fail") + f" {e}")
                 if not auto: self.ui.state(T("ocr_fail"), "bad")
                 return
+            if auto:
+                txt = " ".join(l["t"] for ps in (ocr.get("passes") or []) for l in ps.get("lines") or [])
+                if not TERMINAL_WORDS.search(txt): forget_monitor(); return
             body = {"pair": self.c["code"], "ver": VERSION, "auto": auto, "ocr": ocr, "image": jpeg64(im), "time": int(time.time() * 1000)}
-            # Nur senden, wenn die Website offen ist, sonst in der App stapeln
-            # Website war gerade eben offen: nicht extra nachfragen, das spart eine Runde zum Server
-            if self.pending or (time.time() - getattr(self, "web_seen", 0) > 60 and not self.ping()):
+            with self._pending_lock:
+                has_p = bool(self.pending)
+            if has_p or (time.time() - getattr(self, "web_seen", 0) > 60 and not self.ping()):
                 self.enqueue(body); return
             try: status, raw = post(self.c["url"] + "/api/pair/scan", body)
             except Exception as e:
@@ -1461,9 +1802,12 @@ class Scanner:
                 self.ui.log(n); self.ui.state(n, "warn")
                 if self.c["sounds"]: play("err")
         finally:
-            self.busy = False
-            # gemerkte Bilder der Reihe nach lesen
-            if self.backlog: nxt = self.backlog.pop(0); threading.Thread(target=self.scan, args=(False, nxt), daemon=True).start()
+            for s_im in shots:
+                try: s_im.close()
+                except Exception: pass
+            if im is not None and im not in shots:
+                try: im.close()
+                except Exception: pass
 
 # ---------------------------------------------------------------- Oberfläche (Qt 6 / PySide6 — Flight Deck Obsidian & Gold)
 C = {
@@ -1593,7 +1937,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none;
 
 
 def _build_qt_widgets():
-    from PySide6.QtCore import Qt, QRectF, QPointF, QTimer, Signal, QSize
+    from PySide6.QtCore import Qt, QRectF, QPointF, QTimer, Signal, QSize, QObject
     from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QPainterPath, QIcon, QFont, QKeySequence, QGuiApplication
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
@@ -1857,21 +2201,22 @@ class App:
         self.pinned = bool(conf.get("pinned", False))
         if os.environ.get("CD_MINI") == "1":
             self.pinned = True
-        self.sc = Scanner(conf, self)
+        # 0-Hz Qt-Signal-Brücke VOR Scanner/serve_commands anlegen, damit kein fruehes Event verloren geht
+        class _Bridge(qt["QObject"]):
+            wake = qt["Signal"]()
+        self._bridge = _Bridge(self.win)
+        self._bridge.wake.connect(self.pump, qt["Qt"].QueuedConnection)
 
+        self.sc = Scanner(conf, self)
         self.build()
         if not self.demo_mode:
-            serve_commands(lambda cmd: self.q.put(("cmd", cmd)))
-
-        self.timer = qt["QTimer"](self.win)
-        self.timer.timeout.connect(self.pump)
-        self.timer.start(80)
+            serve_commands(lambda cmd: self._push("cmd", cmd))
 
         if not self.demo_mode:
             self.log(T("ready"))
-            if not tesseract_ok() and not paddle():
+            if not tesseract_ok() and not paddle_available():
                 self.state(T("no_tess"), "bad")
-            threading.Thread(target=lambda: (paddle(), self.q.put(("engine", None))), daemon=True).start()
+            # Lazy-Load erst bei Start/Scan (0 MB ONNX-RAM solange die App nur im Tray wartet)
             threading.Thread(target=cleanup_old_linux_remnants, daemon=True).start()
             qt["QTimer"].singleShot(1800, lambda: self.check_updates(False))
             if not CODE_RE.match(conf.get("code", "")):
@@ -1936,8 +2281,7 @@ class App:
 
     def _open_site(self):
         try:
-            subprocess.Popen(["xdg-open", self.c.get("url") or "https://sccargodeck.com"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _spawn_reap(["xdg-open", self.c.get("url") or "https://sccargodeck.com"])
         except Exception:
             pass
 
@@ -2376,9 +2720,14 @@ class App:
             self.c["pin_x"], self.c["pin_y"] = p.x(), p.y()
 
     # ------------------------------------------------ Zustand
-    def log(self, t): self.q.put(("log", t))
-    def state(self, t, kind): self.q.put(("state", (t, kind)))
-    def event(self, what, val): self.q.put((what, val))
+    def _push(self, kind, val):
+        self.q.put((kind, val))
+        if getattr(self, "_bridge", None) is not None:
+            try: self._bridge.wake.emit()
+            except Exception: pass
+    def log(self, t): self._push("log", t)
+    def state(self, t, kind): self._push("state", (t, kind))
+    def event(self, what, val): self._push(what, val)
 
     def sub_text(self, kind):
         if self.sc.pending and kind == "warn": return T("q_sub")
@@ -2440,7 +2789,7 @@ class App:
 
     def show_engine(self):
         if self.demo_mode: return
-        self._set_engine_pill(bool(_paddle), _paddle_err)
+        self._set_engine_pill(paddle_available() and _paddle_err is None, _paddle_err)
 
     def _sync_logbox(self):
         self.logbox.setPlainText("\n".join(self.logs))
@@ -2577,11 +2926,11 @@ class App:
             try:
                 rel = fetch_latest_release(self.c.get("url") or "https://sccargodeck.com")
                 if rel and ver_gt(rel.get("ver"), VERSION):
-                    self.q.put(("upd_found", rel))
+                    self._push("upd_found", rel)
                 else:
-                    self.q.put(("upd_none", manual))
+                    self._push("upd_none", manual)
             except Exception:
-                self.q.put(("upd_err", T("upd_err") if manual else ""))
+                self._push("upd_err", T("upd_err") if manual else "")
         threading.Thread(target=go, daemon=True).start()
 
     def start_update(self):
@@ -2597,11 +2946,11 @@ class App:
             try:
                 def prog(stage, pct):
                     msg = T("upd_dl", v=v, p=pct) if stage == "dl" else T("upd_inst")
-                    self.q.put(("upd_prog", msg))
+                    self._push("upd_prog", msg)
                 new_script = install_linux_update(rel, self.c, on_progress=prog)
-                self.q.put(("upd_restart", (new_script, v)))
+                self._push("upd_restart", (new_script, v))
             except Exception as e:
-                self.q.put(("upd_err", T("upd_fail", e=str(e))))
+                self._push("upd_err", T("upd_fail", e=str(e)))
         threading.Thread(target=go, daemon=True).start()
 
     def _finish_update_restart(self, info):

@@ -1,0 +1,20 @@
+## Deutsch
+- Komplett neue, einheitliche Flight-Deck-Oberfläche für Windows und Linux (Qt 6) inklusive Französisch
+- 1-Klick-Update direkt in der App (mit SHA-256-Prüfung) inklusive automatischem Entfernen alter Versionen und „Was ist neu“-Anzeige
+- 2 bis 3× schnellere lokale Texterkennung bei 62 % weniger RAM dank verschlanktem ONNX-Modell (13,9 MB) und Scroll-Cache
+- Zuverlässige Erkennung auch auf schrägen 3D-Terminals, gebogenen Monitoren, dunklen Pyro-Terminals und kleinen Preisen pro UNIT
+- Stabilitätsfixes für Scan-Warteschlange, Windows-Skalierung (DPI), Mini-Fenster und Linux-Wayland-Hotkeys
+
+## English
+- Redesigned unified Flight Deck UI for Windows and Linux (Qt 6) plus full French language support
+- One-click in-app updates (with SHA-256 verification), automatic removal of older versions and a clear “What's new” summary
+- 2 to 3× faster local OCR with 62% lower memory usage thanks to the pruned ONNX model (13.9 MB) and scroll cache
+- Accurate detection even on angled 3D terminals, curved monitors, dark Pyro terminals and small per-UNIT prices
+- Stability fixes for scan queue retries, Windows high-DPI capture, mini overlay window and Linux Wayland shortcuts
+
+## Français
+- Nouvelle interface Flight Deck unifiée pour Windows et Linux (Qt 6) avec prise en charge complète du français
+- Mise à jour en un clic dans l'application (avec vérification SHA-256), suppression automatique des anciennes versions et résumé des nouveautés
+- OCR local 2 à 3× plus rapide et 62 % moins de RAM grâce au modèle ONNX allégé (13,9 Mo) et au cache de défilement
+- Lecture fiable même sur les terminaux 3D inclinés, écrans incurvés, terminaux sombres de Pyro et prix par UNIT
+- Corrections de stabilité pour la file d'attente des scans, le DPI Windows, la mini-fenêtre et les raccourcis Wayland

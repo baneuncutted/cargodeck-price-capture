@@ -213,9 +213,8 @@ static class Ocr
         if (maxCh && !binar) MaxChannel(bmp, invert, k);
         if (binar) Binarize(bmp, pad);
 
-        var sb = ToSoftwareBitmap(bmp);
+        using var sb = ToSoftwareBitmap(bmp);
         var res = await engine.RecognizeAsync(sb);
-        sb.Dispose();
 
         var lines = new List<Line>();
         foreach (var l in res.Lines)

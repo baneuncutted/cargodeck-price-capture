@@ -53,7 +53,25 @@ class GameLogWatcher
         FileInfo fi;
         try { fi = new FileInfo(Path); if (!fi.Exists) return; } catch { return; }
         long len = fi.Length;
-        if (pos < 0) { pos = len; return; }
+        if (pos < 0)
+        {
+            // Beim Erststart letzte 256 KB nach aktuellem Standort (<RequestLocationInventory>) scannen, keine alten Trades
+            try
+            {
+                using var fs0 = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                long start = Math.Max(0, len - 256 * 1024);
+                fs0.Seek(start, SeekOrigin.Begin);
+                var tail = new byte[len - start];
+                int tn = fs0.Read(tail, 0, tail.Length);
+                foreach (var l in Encoding.UTF8.GetString(tail, 0, tn).Split('\n'))
+                {
+                    if (l.Contains("<RequestLocationInventory>")) { var m = ReLoc.Match(l); if (m.Success) loc = m.Groups[1].Value; }
+                }
+            }
+            catch { }
+            pos = len;
+            return;
+        }
         if (len < pos) { pos = 0; rest = ""; loc = null; inv.Clear(); waitBuy.Clear(); }   // neues Spiel, neue Datei
         if (len == pos) { Expire(); return; }
         try

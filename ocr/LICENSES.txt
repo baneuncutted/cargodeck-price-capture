@@ -1,8 +1,8 @@
 Texterkennung auf Cargo Deck
 
-PaddleOCR Modelle (PP-OCRv4 Textzeilen, PP-OCRv5 Englisch), Apache License 2.0
+PaddleOCR Modelle (PP-OCRv6 Tiny Textzeilen, PP-OCRv6 Small Texterkennung), Apache License 2.0
 https://github.com/PaddlePaddle/PaddleOCR
-ONNX Fassung: https://huggingface.co/monkt/paddleocr-onnx und RapidOCR (https://github.com/RapidAI/RapidOCR), Apache License 2.0
+ONNX Fassung: RapidOCR (https://github.com/RapidAI/RapidOCR), Apache License 2.0
 
-ONNX Runtime Web 1.20.1, MIT License, Copyright (c) Microsoft Corporation
+ONNX Runtime 1.20.1, MIT License, Copyright (c) Microsoft Corporation
 https://github.com/microsoft/onnxruntime

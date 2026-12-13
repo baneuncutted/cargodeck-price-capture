@@ -10,6 +10,7 @@ static class Sound
 
     static readonly Dictionary<Kind, byte[]> Cache = new();
     static SoundPlayer _player;
+    static MemoryStream _stream;
 
     public static void Play(Kind kind)
     {
@@ -29,7 +30,10 @@ static class Sound
                 Cache[kind] = wav;
             }
             _player?.Stop();
-            _player = new SoundPlayer(new MemoryStream(wav));
+            _player?.Dispose();
+            _stream?.Dispose();
+            _stream = new MemoryStream(wav);
+            _player = new SoundPlayer(_stream);
             _player.Play();
         }
         catch { }
