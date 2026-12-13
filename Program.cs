@@ -32,7 +32,7 @@ static class Program
         AppDomain.CurrentDomain.UnhandledException += (s, e) => Crash(e.ExceptionObject as Exception, false);
         TaskScheduler.UnobservedTaskException += (s, e) => { Crash(e.Exception, false); e.SetObserved(); };
 
-        Lang.En = Config.Load().Lang == "en";
+        Lang.Code = Config.Load().Lang;
         using var mutex = new Mutex(true, "CargoDeckScanner_single", out bool first);
         if (!first && args.Contains("--restart"))
         {

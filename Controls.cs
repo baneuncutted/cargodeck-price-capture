@@ -68,6 +68,7 @@ class CardPanel : Panel
 {
     public Color LineColor { get; set; } = Color.FromArgb(0x23, 0x28, 0x33);
     public Color GlowColor { get; set; } = Color.FromArgb(0xe2, 0xa8, 0x4b);
+    public Color? LeftAccent { get; set; }
     public Color Fill { get; set; } = Color.FromArgb(0x13, 0x16, 0x1b);
     public int Radius { get; set; } = 12;
     public bool Glow { get; set; } = false;
@@ -79,6 +80,14 @@ class CardPanel : Panel
         g.Clear(Parent?.BackColor ?? BackColor);
         using var path = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Radius * K);
         using (var b = new SolidBrush(Fill)) g.FillPath(b, path);
+        if (LeftAccent.HasValue)
+        {
+            var st = g.Save();
+            g.SetClip(path);
+            using var ab = new SolidBrush(LeftAccent.Value);
+            g.FillRectangle(ab, 0f, 0f, 3.5f * K, Height);
+            g.Restore(st);
+        }
         using (var p = new Pen(LineColor)) g.DrawPath(p, path);
         if (Glow)
         {
@@ -86,6 +95,29 @@ class CardPanel : Panel
             { InterpolationColors = new ColorBlend { Colors = new[] { Color.Transparent, Color.FromArgb(145, GlowColor), Color.Transparent }, Positions = new[] { 0f, .5f, 1f } } };
             g.FillRectangle(br, Radius * K, 0.5f, Width - 2 * Radius * K, 1f);
         }
+    }
+}
+
+// Kompakte Status- oder Tasten-Kapsel wie in der Linux-App und auf sccargodeck.com
+class PillBadge : Control
+{
+    public Color Fill { get; set; } = Color.FromArgb(0x18, 0x1c, 0x23);
+    public Color Border { get; set; } = Color.FromArgb(0x2a, 0x30, 0x3d);
+    public int Radius { get; set; } = 10;
+    public PillBadge()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+    }
+    float K => DeviceDpi / 96f;
+    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Parent is CardPanel cp ? cp.Fill : (Parent?.BackColor ?? BackColor));
+        using var path = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Radius * K);
+        using (var b = new SolidBrush(Fill)) g.FillPath(b, path);
+        using (var p = new Pen(Border)) g.DrawPath(p, path);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height), ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }
 
@@ -221,10 +253,11 @@ static class KeyNames
                 if (ch > ' ') return char.ToUpper(ch).ToString();
             }
             if (k >= Keys.NumPad0 && k <= Keys.NumPad9) return "Num " + (vk - (int)Keys.NumPad0);
-            if (Lang.En) return k switch { Keys.Next => "Page Down", Keys.PageUp => "Page Up", Keys.Space => "Space", _ => k.ToString() };
+            if (Lang.Code == "en") return k switch { Keys.Next => "Page Down", Keys.PageUp => "Page Up", Keys.Space => "Space", _ => k.ToString() };
+            if (Lang.Code == "fr") return k switch { Keys.Next => "Page bas", Keys.PageUp => "Page haut", Keys.Insert => "Inser", Keys.Delete => "Suppr", Keys.Home => "Début", Keys.End => "Fin", Keys.Space => "Espace", _ => k.ToString() };
             return k switch { Keys.Next => "Bild ab", Keys.PageUp => "Bild auf", Keys.Insert => "Einfg", Keys.Delete => "Entf", Keys.Home => "Pos1", Keys.End => "Ende", Keys.Space => "Leertaste", _ => k.ToString() };
         }
-        catch { return "Taste " + vk; }
+        catch { return (Lang.Code == "fr" ? "Touche " : Lang.Code == "en" ? "Key " : "Taste ") + vk; }
     }
 }
 
@@ -234,7 +267,7 @@ class KeyBox : Button
     int _vk; bool _capture;
     public event EventHandler Changed;
     public int Vk { get => _vk; set { _vk = value; if (!_capture) Text = KeyNames.Name(value); } }
-    public KeyBox() { Click += (s, e) => { _capture = true; Text = Lang.En ? "Key…" : "Taste…"; Focus(); }; LostFocus += (s, e) => { if (_capture) { _capture = false; Text = KeyNames.Name(_vk); } }; }
+    public KeyBox() { Click += (s, e) => { _capture = true; Text = Lang.Code == "fr" ? "Touche…" : Lang.Code == "en" ? "Key…" : "Taste…"; Focus(); }; LostFocus += (s, e) => { if (_capture) { _capture = false; Text = KeyNames.Name(_vk); } }; }
     protected override bool IsInputKey(Keys keyData) => _capture || base.IsInputKey(keyData);
     protected override bool ProcessDialogKey(Keys keyData) => _capture ? true : base.ProcessDialogKey(keyData);
     protected override void OnKeyDown(KeyEventArgs e)

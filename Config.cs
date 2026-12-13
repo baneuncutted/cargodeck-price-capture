@@ -17,7 +17,7 @@ class Config
     public bool Notify { get; set; } = true;
     public bool Autostart { get; set; } = false;
     public bool StartMinimized { get; set; } = false;
-    public string Lang { get; set; } = "";          // de oder en, leer = wie Windows
+    public string Lang { get; set; } = "";          // de, en oder fr, leer = wie Windows
     public bool Pinned { get; set; } = false;       // kleines Fenster immer im Vordergrund, wie beim Windows Rechner
     public bool TopMost { get; set; } = false;      // großes Fenster immer im Vordergrund
     public int PinX { get; set; } = -1;
@@ -29,7 +29,15 @@ class Config
     public string GameLogPath { get; set; } = "";   // leer heißt automatisch suchen
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern ushort GetUserDefaultUILanguage();
-    public static string SystemLang() { try { return (GetUserDefaultUILanguage() & 0x3FF) == 0x07 ? "de" : "en"; } catch { return "de"; } }
+    public static string SystemLang()
+    {
+        try
+        {
+            int lang = GetUserDefaultUILanguage() & 0x3FF;
+            return lang == 0x07 ? "de" : lang == 0x0C ? "fr" : "en";
+        }
+        catch { return "de"; }
+    }
 
     static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CargoDeck");
     static string FilePath => Path.Combine(Dir, "scanner.json");
@@ -49,7 +57,7 @@ class Config
                 if (string.IsNullOrEmpty(c.AutoKey)) c.AutoKey = "ä";
                 if (c.ScanVk <= 0) c.ScanVk = KeyNames.FromChar(c.ScanKey);
                 if (c.AutoVk <= 0) c.AutoVk = KeyNames.FromChar(c.AutoKey);
-                if (c.Lang != "de" && c.Lang != "en") c.Lang = SystemLang();
+                if (c.Lang != "de" && c.Lang != "en" && c.Lang != "fr") c.Lang = SystemLang();
                 return c;
             }
         }

@@ -14,7 +14,8 @@ namespace CargoDeckScanner;
 class MainForm : Form
 {
     // Flight Deck Farben wie auf sccargodeck.com (Obsidian & Gold)
-    static readonly Color cBg = Color.FromArgb(0x09, 0x0a, 0x0c), cPanel = Color.FromArgb(0x13, 0x16, 0x1b), cPanel2 = Color.FromArgb(0x19, 0x1d, 0x24),
+    static readonly Color cBg = Color.FromArgb(0x09, 0x0a, 0x0c), cBgIn = Color.FromArgb(0x0d, 0x0f, 0x13),
+        cPanel = Color.FromArgb(0x13, 0x16, 0x1b), cPanel2 = Color.FromArgb(0x19, 0x1d, 0x24),
         cPanel3 = Color.FromArgb(0x20, 0x25, 0x2e), cLine = Color.FromArgb(0x23, 0x28, 0x33), cLine2 = Color.FromArgb(0x32, 0x39, 0x47),
         cText = Color.FromArgb(0xf2, 0xf4, 0xf7), cMuted = Color.FromArgb(0x98, 0xa0, 0xb0), cDim = Color.FromArgb(0x66, 0x70, 0x85),
         cAccent = Color.FromArgb(0xe2, 0xa8, 0x4b), cGood = Color.FromArgb(0x38, 0xc9, 0x7a), cBad = Color.FromArgb(0xe0, 0x5a, 0x5a),
@@ -24,8 +25,9 @@ class MainForm : Form
     static readonly Regex CodeRe = new("^[A-Z2-9]{12}$");
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
 
-    // Größe in logischen Pixeln: großes Fenster hochkant, kleines Fenster im Vordergrund wie beim Windows Rechner
-    const int FW = 400, FH = 790, MW = 300, MH = 172;
+    // Größe in logischen Pixeln (identisch zur Linux-Qt6-Version): großes Fenster hochkant, kleines Mini-Fenster immer im Vordergrund
+    const int FW = 468, FH = 760, CW = 428, MW = 324, MH = 174;
+    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.9.0";
 
     readonly Config cfg = Config.Load();
     readonly bool startInTray;
@@ -51,6 +53,8 @@ class MainForm : Form
     Toggle cAutoMode, cSound, cNotify, cAutostart, cTop;
     Label lState, lStateSub, lLast, lLastSub, lEngine, lMiniState, lMiniSub, lMiniLast, lQueue;
     RButton bQueueOpen;
+    CardPanel heroCard, miniCard;
+    PillBadge stBadge, kbdBadge, engBadge;
     Panel dot, miniDot;
     ListBox log;
     NotifyIcon tray;
@@ -79,7 +83,7 @@ class MainForm : Form
     public MainForm(bool tray, bool run = false)
     {
         startInTray = tray; startRun = run;
-        Lang.En = cfg.Lang == "en";
+        Lang.Code = cfg.Lang;
         AutoScaleMode = AutoScaleMode.None;
         k = DeviceDpi / 96f;
         Text = "Cargo Deck Price Capture";
@@ -137,7 +141,7 @@ class MainForm : Form
     }
     TextBox Tb(Control parent, int x, int y, int w, bool mono = false)
     {
-        var t = new TextBox { Left = S(x), Top = S(y), Width = S(w), BackColor = cPanel2, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = mono ? new Font("Consolas", 12.5f, FontStyle.Bold) : new Font("Segoe UI", 11f) };
+        var t = new TextBox { Left = S(x), Top = S(y), Width = S(w), BackColor = cBgIn, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = mono ? new Font("Consolas", 13f, FontStyle.Bold) : new Font("Segoe UI", 10.5f) };
         parent.Controls.Add(t); return t;
     }
     RButton Btn(Control parent, string text, int x, int y, int w, int h, bool primary, string icon = null, float size = 10.5f)
@@ -158,12 +162,17 @@ class MainForm : Form
         kb.Changed += (s, e) => { bSave.Primary = true; bSave.Invalidate(); Log(T("new_key", KeyNames.Name(kb.Vk))); };
         parent.Controls.Add(kb); return kb;
     }
-    CardPanel Card(Control parent, int y, int h, string title, int x = 0, int w = 368, bool glow = false)
+    CardPanel Card(Control parent, int y, int h, string title, int x = 0, int w = CW, bool glow = false, Color? leftAccent = null)
     {
-        var p = new CardPanel { Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = cPanel, LineColor = cLine, GlowColor = cAccent, Glow = glow, BackColor = cPanel };
+        var p = new CardPanel { Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = cPanel, LineColor = cLine, GlowColor = cAccent, Glow = glow, LeftAccent = leftAccent, BackColor = cPanel };
         parent.Controls.Add(p);
-        if (title != null) L(p, title, 16, 11, cMuted, 9f, true);
+        if (title != null) L(p, title.ToUpperInvariant(), 16, 12, cMuted, 8.25f, true);
         return p;
+    }
+    PillBadge Badge(Control parent, string text, int x, int y, int w, int h, Color fill, Color border, Color fg, bool mono = false, float size = 8.5f, int radius = 10)
+    {
+        var b = new PillBadge { Text = text, Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = fill, Border = border, ForeColor = fg, Radius = radius, Font = new Font(mono ? "Consolas" : "Segoe UI", size, FontStyle.Bold) };
+        parent.Controls.Add(b); return b;
     }
     Panel Dot(Control parent, int x, int y, int size)
     {
@@ -189,27 +198,27 @@ class MainForm : Form
         mini = new Panel { Left = 0, Top = 0, Width = S(MW), Height = S(MH), BackColor = cBg, Visible = false };
         Controls.Add(full); Controls.Add(mini);
 
-        // Kopf
-        var logo = new PictureBox { Left = S(16), Top = S(16), Width = S(34), Height = S(34), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
+        // Kopf (identisch zur Linux-App: Logo + Cargo Deck + Price Capture · v1.9.0 | DE EN FR + Pin)
+        var logo = new PictureBox { Left = S(20), Top = S(16), Width = S(36), Height = S(36), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
         if (Icon != null) logo.Image = new Icon(Icon, 64, 64).ToBitmap();
         full.Controls.Add(logo);
-        var t1 = L(full, "Cargo", 58, 13, cText, 14f, true);
-        L(full, "Deck", 58 + (int)(t1.PreferredWidth / k), 13, cAccent, 14f, true);
-        L(full, T("subtitle"), 59, 37, cMuted, 8.75f);
-        langSeg = new Seg { Left = S(252), Top = S(18), Width = S(84), Height = S(30), SolidActive = true, Items = new[] { "DE", "EN" }, Font = new Font("Segoe UI", 9f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
-        langSeg.Selected = Lang.En ? 1 : 0;
-        langSeg.Changed += (s, e) => SwitchLang(langSeg.Selected == 1);
+        var t1 = L(full, "Cargo", 66, 13, cText, 13.5f, true);
+        L(full, "Deck", 66 + (int)(t1.PreferredWidth / k), 13, cAccent, 13.5f, true);
+        L(full, $"{T("subtitle")} · v{Ver}", 67, 36, cMuted, 8.5f);
+        langSeg = new Seg { Left = S(298), Top = S(18), Width = S(108), Height = S(32), SolidActive = true, Items = new[] { "DE", "EN", "FR" }, Font = new Font("Segoe UI", 8.75f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
+        langSeg.Selected = Lang.Code == "fr" ? 2 : Lang.Code == "en" ? 1 : 0;
+        langSeg.Changed += (s, e) => SwitchLang(langSeg.Selected == 2 ? "fr" : langSeg.Selected == 1 ? "en" : "de");
         full.Controls.Add(langSeg);
-        bPin = Btn(full, "", 344, 18, 40, 30, false, "", 11f);
+        bPin = Btn(full, "", 414, 18, 34, 32, false, "", 10.5f);
         tips.SetToolTip(bPin, T("pin"));
         bPin.Click += (s, e) => ApplyPin(true, true);
 
-        // Reiter
-        nav = new Seg { Left = S(16), Top = S(64), Width = S(368), Height = S(40), Items = new[] { T("nav_scan"), T("nav_set"), T("nav_help") }, Font = new Font("Segoe UI", 10f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
+        // Reiter (3 Segmente mit großzügigem Abstand)
+        nav = new Seg { Left = S(20), Top = S(66), Width = S(CW), Height = S(42), Items = new[] { T("nav_scan"), T("nav_set"), T("nav_help") }, Font = new Font("Segoe UI", 9.75f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
         full.Controls.Add(nav);
-        pgScan = new Panel { Left = S(16), Top = S(116), Width = S(368), Height = S(FH - 116 - 12), BackColor = cBg };
-        pgSet = new Panel { Left = S(16), Top = S(116), Width = S(368), Height = S(FH - 116 - 12), BackColor = cBg, AutoScroll = true, Visible = false };
-        pgHelp = new Panel { Left = S(8), Top = S(116), Width = S(384), Height = S(FH - 116 - 12), BackColor = cBg, AutoScroll = true, Visible = false };
+        pgScan = new Panel { Left = S(20), Top = S(122), Width = S(CW), Height = S(FH - 122 - 16), BackColor = cBg };
+        pgSet = new Panel { Left = S(20), Top = S(122), Width = S(CW + 14), Height = S(FH - 122 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
+        pgHelp = new Panel { Left = S(20), Top = S(122), Width = S(CW + 14), Height = S(FH - 122 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
         full.Controls.Add(pgScan); full.Controls.Add(pgSet); full.Controls.Add(pgHelp);
         Dark(pgSet); Dark(pgHelp);
         nav.Changed += (s, e) => ShowPage(nav.Selected);
@@ -220,35 +229,54 @@ class MainForm : Form
         ResumeLayout();
     }
 
+    void ApplyStatusBadge(Color col)
+    {
+        if (stBadge == null || stBadge.IsDisposed) return;
+        if (col == cGood) { stBadge.Text = T("badge_live"); stBadge.Fill = Color.FromArgb(0x11, 0x28, 0x1d); stBadge.Border = Color.FromArgb(0x22, 0x5a, 0x3c); stBadge.ForeColor = cGood; }
+        else if (col == cWarn) { stBadge.Text = T("badge_busy"); stBadge.Fill = Color.FromArgb(0x2b, 0x21, 0x12); stBadge.Border = Color.FromArgb(0x5e, 0x49, 0x24); stBadge.ForeColor = cWarn; }
+        else if (col == cBad) { stBadge.Text = T("badge_err"); stBadge.Fill = Color.FromArgb(0x2a, 0x14, 0x17); stBadge.Border = Color.FromArgb(0x5e, 0x25, 0x2c); stBadge.ForeColor = cBad; }
+        else { stBadge.Text = T("badge_idle"); stBadge.Fill = Color.FromArgb(0x18, 0x1c, 0x23); stBadge.Border = Color.FromArgb(0x2a, 0x30, 0x3d); stBadge.ForeColor = cMuted; }
+        stBadge.Invalidate();
+    }
+
     void BuildScan()
     {
         var p = pgScan;
-        var st = Card(p, 0, 94, null, 0, 368, true);
-        dot = Dot(st, 14, 16, 22);
-        lState = L(st, stateTitle, 44, 13, cText, 13f, true, 310, 28);
-        lStateSub = L(st, stateSub, 45, 44, cMuted, 9.25f, false, 310, 40);
+        heroCard = Card(p, 0, 114, null, 0, CW, false, stateCol);
+        dot = Dot(heroCard, 18, 17, 18);
+        lState = L(heroCard, stateTitle, 44, 13, cText, 13f, true, 276, 26);
+        stBadge = Badge(heroCard, T("badge_idle"), CW - 92, 15, 76, 22, Color.FromArgb(0x18, 0x1c, 0x23), Color.FromArgb(0x2a, 0x30, 0x3d), cMuted);
+        ApplyStatusBadge(stateCol);
+        lStateSub = L(heroCard, stateSub, 18, 45, cMuted, 9f, false, CW - 36, 32);
+        L(heroCard, T("key_scan"), 18, 82, cDim, 8.5f);
+        kbdBadge = Badge(heroCard, $"{T("ctrl")} {KeyNames.Name(cfg.ScanVk)}", 104, 78, 104, 24, cPanel2, cLine2, cAccent, true, 9f, 6);
 
-        bStart = Btn(p, running ? T("stop") : T("start"), 0, 106, 368, 54, !running, running ? "  " : "  ", 12f);
-        bNow = Btn(p, T("scan_now"), 0, 170, 368, 44, false, "  ", 10.5f);
+        bStart = Btn(p, running ? T("stop") : T("start"), 0, 126, CW, 48, !running, running ? "  " : "  ", 11.5f);
+        bNow = Btn(p, T("scan_now"), 0, 184, CW, 42, false, "  ", 10f);
 
-        var am = Card(p, 226, 62, null);
-        cAutoMode = Tg(am, T("auto"), 16, 17);
-        L(am, T("every"), 188, 21, cMuted, 9.5f);
-        nInt = new NumericUpDown { Left = S(222), Top = S(18), Width = S(52), Minimum = 3, Maximum = 60, Value = 5, BackColor = cPanel2, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Segoe UI", 10f) };
+        var am = Card(p, 238, 52, null, 0, CW);
+        cAutoMode = Tg(am, T("auto"), 16, 13);
+        L(am, T("every"), 226, 16, cMuted, 9.25f);
+        nInt = new NumericUpDown { Left = S(296), Top = S(13), Width = S(52), Minimum = 3, Maximum = 60, Value = 5, BackColor = cBgIn, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Segoe UI", 9.5f) };
         am.Controls.Add(nInt);
-        L(am, T("seconds"), 280, 21, cMuted, 9.5f);
+        L(am, T("seconds"), 356, 16, cMuted, 9.25f);
 
-        var ls = Card(p, 300, 96, T("last_title"));
-        lLast = L(ls, lastTitle, 16, 34, cText, 12f, true, 336, 26);
-        lLastSub = L(ls, lastSub, 16, 62, cMuted, 9f, false, 336, 30);
-        bQueueOpen = Btn(ls, T("q_open"), 222, 6, 132, 28, true, null, 9f);
+        var ls = Card(p, 302, 88, T("last_title"), 0, CW);
+        lLast = L(ls, lastTitle, 16, 34, cText, 11f, true, CW - 32, 24);
+        lLastSub = L(ls, lastSub, 16, 58, cMuted, 8.75f, false, CW - 32, 24);
+        bQueueOpen = Btn(ls, T("q_open"), CW - 144, 7, 130, 24, false, null, 8.5f);
         bQueueOpen.Click += (s, e) => OpenSite();
 
-        var lg = Card(p, 408, FH - 116 - 12 - 408, T("log_title"));
-        log = new ListBox { Left = S(12), Top = S(34), Width = S(344), Height = lg.Height - S(44), BackColor = cPanel, ForeColor = cMuted, BorderStyle = BorderStyle.None, IntegralHeight = false, Font = new Font("Segoe UI", 9f), SelectionMode = SelectionMode.None };
+        int lgTop = 402;
+        var lg = Card(p, lgTop, FH - 122 - 16 - lgTop, T("log_title"), 0, CW);
+        engBadge = Badge(lg, T("engine_load"), CW - 118, 8, 102, 22, Color.FromArgb(0x18, 0x1c, 0x23), Color.FromArgb(0x2a, 0x30, 0x3d), cMuted);
+        var logWrap = new CardPanel { Left = S(14), Top = S(36), Width = S(CW - 28), Height = lg.Height - S(48), Fill = cBgIn, LineColor = Color.FromArgb(0x1e, 0x23, 0x2d), Radius = 8, BackColor = cBgIn };
+        log = new ListBox { Left = S(8), Top = S(6), Width = logWrap.Width - S(16), Height = logWrap.Height - S(12), BackColor = cBgIn, ForeColor = cMuted, BorderStyle = BorderStyle.None, IntegralHeight = false, Font = new Font("Consolas", 8.5f), SelectionMode = SelectionMode.None };
         foreach (var l in logLines) log.Items.Add(l);
         Dark(log);
-        lg.Controls.Add(log);
+        logWrap.Controls.Add(log);
+        lg.Controls.Add(logWrap);
+        ShowEngine();
 
         bStart.Click += (s, e) => { if (running) StopScanner(); else StartScanner(); };
         bNow.Click += async (s, e) =>
@@ -266,46 +294,47 @@ class MainForm : Form
     void BuildSettings()
     {
         var p = pgSet;
-        var pv = Card(p, 0, 176, T("conn_title"));
+        int sw = CW - 12;
+        var pv = Card(p, 0, 194, T("conn_title"), 0, sw);
         L(pv, T("url"), 16, 36, cMuted, 9f);
-        tUrl = Tb(pv, 16, 56, 336);
-        L(pv, T("code"), 16, 96, cMuted, 9f);
-        tCode = Tb(pv, 16, 116, 164, true); tCode.CharacterCasing = CharacterCasing.Upper; tCode.MaxLength = 12;
-        Wrap(pv, T("code_hint"), 190, 114, 164, cMuted, 8.5f);
-        lQueue = L(pv, "", 16, 150, cWarn, 9f, true, 336, 20);
+        tUrl = Tb(pv, 16, 56, sw - 32);
+        L(pv, T("code"), 16, 98, cMuted, 9f);
+        tCode = Tb(pv, 16, 118, sw - 32, true); tCode.CharacterCasing = CharacterCasing.Upper; tCode.MaxLength = 12;
+        Wrap(pv, T("code_hint"), 16, 150, sw - 32, cDim, 8.25f);
+        lQueue = L(pv, "", 16, 170, cWarn, 8.75f, true, sw - 32, 20);
 
-        var pk = Card(p, 188, 186, T("keys_title"));
-        L(pk, T("keys_hint"), 16, 30, cDim, 8.5f);
-        L(pk, T("key_scan"), 16, 64, cText, 10f);
-        L(pk, T("ctrl"), 168, 64, cMuted, 9.5f);
-        kScan = KB(pk, 256, 58);
-        L(pk, T("key_auto"), 16, 102, cText, 10f, false, 150, 22);
-        L(pk, T("ctrl"), 168, 102, cMuted, 9.5f);
-        kAuto = KB(pk, 256, 96);
-        bSave = Btn(pk, T("save_restart"), 16, 138, 336, 36, false, "  ", 10f);
+        var pk = Card(p, 206, 194, T("keys_title"), 0, sw);
+        L(pk, T("keys_hint"), 16, 32, cDim, 8.5f);
+        L(pk, T("key_scan"), 16, 64, cText, 9.75f, false, 180, 22);
+        L(pk, T("ctrl"), 238, 64, cMuted, 9.5f);
+        kScan = KB(pk, sw - 112, 58);
+        L(pk, T("key_auto"), 16, 102, cText, 9.75f, false, 200, 22);
+        L(pk, T("ctrl"), 238, 102, cMuted, 9.5f);
+        kAuto = KB(pk, sw - 112, 96);
+        bSave = Btn(pk, T("save_restart"), 16, 142, sw - 32, 38, false, "  ", 9.75f);
         bSave.Click += (s, e) => SaveAndRestart();
 
-        var po = Card(p, 386, 176, T("opt_title"));
+        var po = Card(p, 412, 180, T("opt_title"), 0, sw);
         cSound = Tg(po, T("opt_sound"), 16, 38);
-        cNotify = Tg(po, T("opt_notify"), 16, 70);
-        cAutostart = Tg(po, T("opt_autostart"), 16, 102);
-        cTop = Tg(po, T("opt_top"), 16, 134);
+        cNotify = Tg(po, T("opt_notify"), 16, 72);
+        cAutostart = Tg(po, T("opt_autostart"), 16, 106);
+        cTop = Tg(po, T("opt_top"), 16, 140);
 
-        var pe = Card(p, 574, 72, T("engine_title"));
-        lEngine = L(pe, T("engine_load"), 16, 34, cMuted, 9f, false, 336, 34);
+        var pe = Card(p, 604, 76, T("engine_title"), 0, sw);
+        lEngine = L(pe, T("engine_load"), 16, 36, cMuted, 9f, false, sw - 32, 34);
         ShowEngine();
 
-        pOvl = Card(p, 658, 10, T("ov_title"));
+        pOvl = Card(p, 692, 10, T("ov_title"), 0, sw);
         cOvl = Tg(pOvl, T("ov_show"), 16, 38);
-        int oy = Wrap(pOvl, T("ov_hint"), 16, 72, 336, cMuted, 8.5f);
+        int oy = Wrap(pOvl, T("ov_hint"), 16, 72, sw - 32, cMuted, 8.5f);
         pOvl.Height = S(oy + 14);
         pOvl.Visible = ovlAllowed;
-        int gy0 = 658 + oy + 26;
-        pGlog = Card(p, gy0, 10, T("gl_title"));
+        int gy0 = 692 + oy + 26;
+        pGlog = Card(p, gy0, 10, T("gl_title"), 0, sw);
         cGlog = Tg(pGlog, T("gl_on"), 16, 38);
-        lGlog = L(pGlog, "", 16, 70, cMuted, 8.5f, false, 220, 20);
-        var bPick = Btn(pGlog, T("gl_pick"), 244, 64, 108, 28, false, null, 9f);
-        int gy = Wrap(pGlog, T("gl_hint"), 16, 100, 336, cMuted, 8.5f);
+        lGlog = L(pGlog, "", 16, 72, cMuted, 8.5f, false, sw - 152, 20);
+        var bPick = Btn(pGlog, T("gl_pick"), sw - 128, 66, 112, 28, false, null, 8.75f);
+        int gy = Wrap(pGlog, T("gl_hint"), 16, 102, sw - 32, cMuted, 8.5f);
         pGlog.Height = S(gy + 14);
         pGlog.Visible = ovlAllowed;
         L(p, " ", 0, gy0 + gy + 20, cBg, 6f);   // Platz unten beim Scrollen
@@ -335,13 +364,13 @@ class MainForm : Form
     void BuildHelp()
     {
         var p = pgHelp;
-        int y = 0, x = 8, w = 352;
-        L(p, T("help_title"), x, y, cText, 13f, true); y += 34;
+        int y = 0, x = 0, w = CW - 12;
+        L(p, T("help_title"), x, y, cText, 12.5f, true); y += 32;
         var steps = new[] { ("h1_t", T("h1")), ("h2_t", T("h2")), ("h3_t", T("h3")), ("h4_t", T("h4", KeyNames.Name(cfg.ScanVk))), ("h5_t", T("h5")) };
         for (int i = 0; i < steps.Length; i++)
         {
             var c = Card(p, y, 10, null, x, w);
-            var num = new Label { Text = (i + 1).ToString(), Left = S(14), Top = S(14), Width = S(28), Height = S(28), TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 11f, FontStyle.Bold), ForeColor = cDark, BackColor = cPanel };
+            var num = new Label { Text = (i + 1).ToString(), Left = S(14), Top = S(14), Width = S(28), Height = S(28), TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), ForeColor = cDark, BackColor = cPanel };
             num.Paint += (s, e) =>
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; e.Graphics.Clear(cPanel);
@@ -349,39 +378,40 @@ class MainForm : Form
                 TextRenderer.DrawText(e.Graphics, num.Text, num.Font, new Rectangle(0, 0, num.Width, num.Height), cDark, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             };
             c.Controls.Add(num);
-            int yy = Wrap(c, T(steps[i].Item1), 54, 14, w - 70, cText, 10.5f, true);
-            yy = Wrap(c, steps[i].Item2, 54, yy + 2, w - 70, cMuted, 9.25f);
-            c.Height = S(Math.Max(yy + 14, 58));
+            int yy = Wrap(c, T(steps[i].Item1), 54, 14, w - 70, cText, 10f, true);
+            yy = Wrap(c, steps[i].Item2, 54, yy + 3, w - 70, cMuted, 9f);
+            c.Height = S(Math.Max(yy + 14, 62));
             y += (int)Math.Ceiling(c.Height / k) + 10;
         }
-        y += 6;
+        y += 4;
         var tc = Card(p, y, 10, T("tips_title"), x, w);
         int ty = 36;
         foreach (var tk in new[] { "tip1", "tip2", "tip3", "tip4" })
         {
             L(tc, "•", 16, ty - 1, cAccent, 11f, true);
-            ty = Wrap(tc, T(tk), 32, ty, w - 48, cMuted, 9.25f) + 8;
+            ty = Wrap(tc, T(tk), 32, ty, w - 48, cMuted, 9f) + 8;
         }
-        tc.Height = S(ty + 6);
+        tc.Height = S(ty + 8);
         y += (int)Math.Ceiling(tc.Height / k) + 12;
-        var bo = Btn(p, T("open_site"), x, y, w, 40, true, "  ", 10.5f);
+        var bo = Btn(p, T("open_site"), x, y, w, 44, true, "  ", 10.5f);
         bo.Click += (s, e) => OpenSite();
-        L(p, " ", x, y + 52, cBg, 6f);   // Platz unten beim Scrollen
+        L(p, " ", x, y + 54, cBg, 6f);   // Platz unten beim Scrollen
     }
 
-    // Kleines Fenster, bleibt im Vordergrund wie der Windows Rechner
+    // Kleines Fenster, bleibt im Vordergrund (identisch zur Linux-Mini-Karte)
     void BuildMini()
     {
         var p = mini;
-        miniDot = Dot(p, 12, 13, 20);
-        lMiniState = L(p, stateTitle, 38, 11, cText, 11.5f, true, 200, 24);
-        bUnpin = Btn(p, "", 250, 8, 40, 30, false, "", 11f);
+        miniCard = Card(p, 10, MH - 20, null, 10, MW - 20, false, stateCol);
+        miniDot = Dot(miniCard, 14, 14, 16);
+        lMiniState = L(miniCard, stateTitle, 38, 11, cText, 11f, true, 206, 22);
+        bUnpin = Btn(miniCard, "", MW - 20 - 44, 9, 32, 30, false, "", 10.5f);
         tips.SetToolTip(bUnpin, T("unpin"));
         bUnpin.Click += (s, e) => ApplyPin(false, true);
-        lMiniSub = L(p, stateSub, 39, 36, cMuted, 8.75f, false, 250, 34);
-        bMiniScan = Btn(p, T("scan_short"), 12, 76, 134, 42, true, "  ", 10.5f);
-        bMiniAuto = Btn(p, T("auto_short"), 154, 76, 134, 42, false, "  ", 10.5f);
-        lMiniLast = L(p, lastTitle, 12, 128, cMuted, 8.75f, false, 276, 36);
+        lMiniSub = L(miniCard, stateSub, 38, 34, cMuted, 8.25f, false, 208, 30);
+        bMiniScan = Btn(miniCard, T("scan_short"), 14, 70, 174, 40, true, "  ", 10f);
+        bMiniAuto = Btn(miniCard, T("auto_short"), 196, 70, 94, 40, false, "  ", 9.5f);
+        lMiniLast = L(miniCard, lastTitle, 14, 120, cDim, 8.25f, false, MW - 48, 22);
         bMiniScan.Click += async (s, e) => { if (!running) StartScanner(); if (running) await Scan(false); };
         bMiniAuto.Click += (s, e) => { if (!running) StartScanner(); if (!running) return; cAutoMode.Checked = !cAutoMode.Checked; };
     }
@@ -396,10 +426,19 @@ class MainForm : Form
 
     void ShowEngine()
     {
-        if (lEngine == null || lEngine.IsDisposed) return;
         var p = PaddleOcr.Get();
-        lEngine.Text = p != null ? T("engine_paddle") : PaddleOcr.LoadError != null ? T("engine_win", PaddleOcr.LoadError) : T("engine_load");
-        lEngine.ForeColor = p != null ? cGood : cMuted;
+        if (lEngine != null && !lEngine.IsDisposed)
+        {
+            lEngine.Text = p != null ? T("engine_paddle") : PaddleOcr.LoadError != null ? T("engine_win", PaddleOcr.LoadError) : T("engine_load");
+            lEngine.ForeColor = p != null ? cGood : cMuted;
+        }
+        if (engBadge != null && !engBadge.IsDisposed)
+        {
+            if (p != null) { engBadge.Text = "● PaddleOCR"; engBadge.Fill = Color.FromArgb(0x11, 0x28, 0x1d); engBadge.Border = Color.FromArgb(0x22, 0x5a, 0x3c); engBadge.ForeColor = cGood; }
+            else if (PaddleOcr.LoadError != null) { engBadge.Text = "● WinOCR"; engBadge.Fill = Color.FromArgb(0x2b, 0x21, 0x12); engBadge.Border = Color.FromArgb(0x5e, 0x49, 0x24); engBadge.ForeColor = cWarn; }
+            else { engBadge.Text = T("engine_load"); engBadge.Fill = Color.FromArgb(0x18, 0x1c, 0x23); engBadge.Border = Color.FromArgb(0x2a, 0x30, 0x3d); engBadge.ForeColor = cMuted; }
+            engBadge.Invalidate();
+        }
     }
 
     void SyncAuto()
@@ -408,15 +447,15 @@ class MainForm : Form
         if (bMiniAuto != null) { bMiniAuto.Primary = cAutoMode.Checked; bMiniAuto.Invalidate(); }
     }
 
-    // Sprache umschalten: alles neu aufbauen, Einstellungen und Verlauf bleiben
-    void SwitchLang(bool en)
+    // Sprache umschalten (DE / EN / FR): alles neu aufbauen, Einstellungen und Verlauf bleiben
+    void SwitchLang(string code)
     {
-        if (Lang.En == en) return;
+        if (Lang.Code == code) return;
         ReadForm();
-        Lang.En = en; cfg.Lang = en ? "en" : "de"; cfg.Save();
+        Lang.Code = code; cfg.Lang = code; cfg.Save();
         if (running) { var (t, s) = RunningText(); stateTitle = t; stateSub = s; }
         else { stateTitle = T("stopped"); stateSub = T("stopped_sub"); }
-        if (lastTitle == (en ? "Noch nichts gescannt" : "Nothing scanned yet")) lastTitle = T("last_none");
+        if (Lang.IsLastNone(lastTitle)) lastTitle = T("last_none");
         Build(); LoadForm(); SetupTray();
         ApplyPin(false);
     }
@@ -471,7 +510,7 @@ class MainForm : Form
         cfg.Code = tCode.Text.Trim().ToUpperInvariant();
         cfg.Mode = cAutoMode.Checked ? "auto" : "hotkey";
         cfg.Interval = (int)nInt.Value;
-        if (kScan.Vk > 0) { cfg.ScanVk = kScan.Vk; cfg.ScanKey = KeyNames.Name(kScan.Vk); }
+        if (kScan.Vk > 0) { cfg.ScanVk = kScan.Vk; cfg.ScanKey = KeyNames.Name(kScan.Vk); if (kbdBadge != null) kbdBadge.Text = $"{T("ctrl")} {cfg.ScanKey}"; }
         if (kAuto.Vk > 0) { cfg.AutoVk = kAuto.Vk; cfg.AutoKey = KeyNames.Name(kAuto.Vk); }
         cfg.Sounds = cSound.Checked; cfg.Notify = cNotify.Checked; cfg.Autostart = cAutostart.Checked; cfg.TopMost = cTop.Checked;
         cfg.Save();
@@ -541,6 +580,9 @@ class MainForm : Form
         stateTitle = title; stateSub = sub ?? ""; stateCol = col;
         foreach (var l in new[] { lState, lMiniState }) if (l != null) l.Text = title;
         foreach (var l in new[] { lStateSub, lMiniSub }) if (l != null) l.Text = stateSub;
+        if (heroCard != null) { heroCard.LeftAccent = col; heroCard.Invalidate(); }
+        if (miniCard != null) { miniCard.LeftAccent = col; miniCard.Invalidate(); }
+        ApplyStatusBadge(col);
         dot?.Invalidate(); miniDot?.Invalidate();
     }
     void SetLast(string title, string sub)
@@ -753,7 +795,7 @@ class MainForm : Form
         lastWebCheck = DateTime.Now;
         try
         {
-            using var c = new StringContent(JsonSerializer.Serialize(new { pair = cfg.Code }), Encoding.UTF8, "application/json");
+            using var c = new StringContent(JsonSerializer.Serialize(new { pair = cfg.Code, ver = Ver }), Encoding.UTF8, "application/json");
             var r = await Http.PostAsync(cfg.Url + "/api/pair/ping", c);
             var j = JsonNode.Parse(await r.Content.ReadAsStringAsync());
             return r.IsSuccessStatusCode && ((bool?)j?["web"] ?? false);
@@ -780,7 +822,7 @@ class MainForm : Form
     {
         int n = queue.Count;
         if (lQueue != null) lQueue.Text = n > 0 ? T("q_code", n) : "";
-        if (bQueueOpen != null) bQueueOpen.Visible = n > 0;
+        if (bQueueOpen != null) { bQueueOpen.Primary = n > 0; bQueueOpen.Invalidate(); }
         if (n > 0)
         {
             SetState(n == 1 ? T("q_title1") : T("q_title", n), T("q_sub"), cWarn);
@@ -933,7 +975,7 @@ class MainForm : Form
                 if (!TerminalWords.IsMatch(txt)) return;
             }
 
-            var body = new JsonObject { ["pair"] = cfg.Code, ["auto"] = auto, ["ocr"] = ocr, ["image"] = img, ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+            var body = new JsonObject { ["pair"] = cfg.Code, ["ver"] = Ver, ["auto"] = auto, ["ocr"] = ocr, ["image"] = img, ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
             // Nur senden, wenn die Website offen ist. Sonst in der App stapeln, bis sie offen ist.
             if (queue.Count > 0 || !await Ping())
             {

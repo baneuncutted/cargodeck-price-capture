@@ -5,7 +5,7 @@
 import base64, io, json, math, os, queue, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 APP = "cargodeck-scanner"
 CODE_RE = re.compile(r"^[A-Z2-9]{12}$")
 TERMINAL_WORDS = re.compile(r"COMMODIT|SHOP INVENTOR|LOCAL MARKET|IN DEMAND|YOUR INVENTOR|SHOP QUANTIT", re.I)
@@ -17,112 +17,137 @@ CONF_FILE = os.path.join(CONF_DIR, "scanner.json")
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
 SOCK = os.path.join(RUN_DIR, APP + "-" + str(os.getuid()) + ".sock")
 
-# ---------------------------------------------------------------- Sprache
+# ---------------------------------------------------------------- Sprache (DE / EN / FR)
 TEXT = {
-    "title": ("Cargo Deck Price Capture", "Cargo Deck Price Capture"),
-    "subtitle": ("Liest Preise vom Handelsterminal", "Reads prices from the trade terminal"),
-    "nav_scan": ("Erfassen", "Capture"), "nav_set": ("Einstellungen", "Settings"), "nav_help": ("Anleitung", "Guide"),
-    "scan_now": ("Jetzt scannen", "Scan now"), "auto": ("Automatik", "Auto mode"), "auto_short": ("Auto", "Auto"), "every": ("alle", "every"),
-    "last_title": ("Letzter Scan", "Last scan"), "last_none": ("Noch nichts gescannt", "Nothing scanned yet"),
-    "last_ok": ("{n} Preise um {t}", "{n} prices at {t}"), "last_look": ("Schau auf die Website, dort prüfen und übernehmen.", "Check the website, review and apply them there."),
-    "conn_title": ("Verbindung", "Connection"), "code_lbl": ("Kopplungscode", "Pairing code"),
-    "code_hint": ("Steht auf der Website unter Einstellungen, Price Capture.", "Shown on the website under Settings, Price Capture."),
-    "keys_title": ("Tasten", "Keys"),
-    "keys_hint": ("Unter Wayland fragt das System beim Start nach den Tasten. Geht das nicht, in den Systemeinstellungen ein Tastenkürzel mit diesem Befehl anlegen.", "On Wayland the system asks for the keys when starting. If that does not work, create a shortcut in the system settings with this command."),
-    "opt_title": ("Optionen", "Options"), "engine_title": ("Texterkennung", "Text recognition"), "engine_load": ("wird geladen…", "loading…"),
-    "engine_paddle_s": ("PaddleOCR, die gleiche Technik wie auf der Website", "PaddleOCR, the same technology as the website"),
-    "engine_tess_s": ("Tesseract, bitte install.sh nochmal ausführen für die neue Erkennung", "Tesseract, please run install.sh again for the new recognition"),
-    "sub_hot": ("{k} am Terminal im Spiel drücken", "Press {k} at the terminal in game"),
-    "sub_auto": ("Alle {n} Sekunden, nur wenn ein Terminal zu sehen ist", "Every {n} seconds, only when a terminal is visible"),
-    "sub_stopped": ("Drück auf Start, dann wartet Price Capture auf deine Taste.", "Press Start, then Price Capture waits for your key."),
-    "help_title": ("So funktioniert es", "How it works"),
-    "h1_t": ("Code holen", "Get the code"), "h1": ("Öffne Cargo Deck im Browser, geh auf Einstellungen und kopiere den Code unter Price Capture.", "Open Cargo Deck in your browser, go to Settings and copy the code under Price Capture."),
-    "h2_t": ("Code eintragen", "Enter the code"), "h2": ("Unter Einstellungen den Code einfügen. Die Adresse der Website stimmt schon.", "Paste the code under Settings. The website address is already correct."),
-    "h3_t": ("Starten", "Start"), "h3": ("Auf Start drücken. Der Punkt wird grün. Unter Wayland kommt einmal ein Fenster vom System für die Tasten, dort bestätigen.", "Press Start. The dot turns green. On Wayland the system shows a window for the keys once, confirm it there."),
-    "h4_t": ("Im Spiel scannen", "Scan in game"), "h4": ("Am Handelsterminal {k} drücken. Ein kurzer Ton sagt dir, dass das Bild gemacht ist. Gibt es weiter unten noch mehr Waren, im Terminal runterscrollen und nochmal {k} drücken, so oft du willst.", "At the trade terminal press {k}. A short sound tells you the screenshot is taken. If there are more goods further down, scroll down in the terminal and press {k} again, as often as you like."),
-    "h5_t": ("Auf der Website übernehmen", "Apply on the website"), "h5": ("Der Scan Check erscheint auf der Website und wächst mit jedem weiteren Bild. Du musst zwischendurch nichts drücken. Am Ende einmal prüfen und übernehmen, dann fließen die Preise in deine Routen.", "The scan check shows up on the website and grows with every further screenshot. You don't need to press anything in between. At the end check it once and apply, then the prices flow into your routes."),
-    "tips_title": ("Tipps", "Tips"),
-    "tip1": ("Setz auf der Website deinen Standort, bei der Station auf „Ich bin hier“. Dann ist die Station sofort klar und alles geht schneller.", "Set your location on the website, click “I'm here” on the station. Then the station is clear right away and everything is faster."),
-    "tip2": ("Das Terminal sollte groß und gut lesbar im Bild sein. Mit Screenshot testen siehst du, was Price Capture sieht.", "The terminal should be large and readable on screen. Test screenshot shows what Price Capture sees."),
-    "tip3": ("Mit der Nadel oben rechts bleibt ein kleines Fenster immer im Vordergrund, wie beim Windows Rechner.", "The pin at the top right keeps a small window always on top, like the Windows calculator."),
-    "tip5": ("Bilder mit höchstens 4 Minuten Abstand gehören zum selben Terminal. Die Station vom ersten Bild gilt für alle.", "Screenshots at most 4 minutes apart belong to the same terminal. The station from the first one counts for all of them."),
-    "tip4": ("Mehrere Bildschirme gehen automatisch, Price Capture nimmt den mit dem Spiel.", "Multiple screens work automatically, Price Capture takes the one with the game."),
-    "open_site": ("Website öffnen", "Open website"),
+    "title": ("Cargo Deck Price Capture", "Cargo Deck Price Capture", "Cargo Deck Price Capture"),
+    "subtitle": ("Price Capture", "Price Capture", "Price Capture"),
+    "nav_scan": ("Erfassen", "Capture", "Scanner"),
+    "nav_set": ("Einstellungen", "Settings", "Paramètres"),
+    "nav_help": ("Anleitung", "Guide", "Aide"),
+    "scan_now": ("Jetzt scannen", "Scan now", "Scanner maintenant"),
+    "auto": ("Automatik", "Auto mode", "Mode auto"),
+    "auto_short": ("Auto", "Auto", "Auto"),
+    "every": ("alle", "every", "toutes les"),
+    "last_title": ("Letzter Scan", "Last scan", "Dernier scan"),
+    "last_none": ("Noch nichts gescannt", "Nothing scanned yet", "Aucun scan pour l'instant"),
+    "last_ok": ("{n} Preise um {t}", "{n} prices at {t}", "{n} prix à {t}"),
+    "last_look": ("Im Browser auf Cargo Deck prüfen und übernehmen.", "Review and apply on Cargo Deck in your browser.", "Vérifie et valide sur Cargo Deck dans ton navigateur."),
+    "conn_title": ("Verbindung", "Connection", "Connexion"),
+    "code_lbl": ("Kopplungscode", "Pairing code", "Code d'appairage"),
+    "code_hint": ("Findest du auf sccargodeck.com unter Einstellungen → Price Capture.", "Found on sccargodeck.com under Settings → Price Capture.", "Disponible sur sccargodeck.com dans Paramètres → Price Capture."),
+    "keys_title": ("Tastenkürzel", "Shortcuts", "Raccourcis"),
+    "keys_hint": ("Unter Wayland fragt das System beim Start nach der Taste. Alternativ ein System-Tastenkürzel mit diesem Befehl anlegen.", "On Wayland the system asks for the hotkey on start. Alternatively create a system shortcut with this command.", "Sous Wayland, le système demande la touche au démarrage. Sinon crée un raccourci système avec cette commande."),
+    "copy_cmd": ("Kopieren", "Copy", "Copier"),
+    "copied": ("Kopiert", "Copied", "Copié"),
+    "opt_title": ("Optionen", "Options", "Options"),
+    "engine_title": ("Texterkennung (lokal)", "Text recognition (local)", "Reconnaissance (locale)"),
+    "engine_load": ("wird geladen…", "loading…", "chargement…"),
+    "engine_paddle_s": ("PaddleOCR aktiv, läuft komplett lokal auf deinem PC", "PaddleOCR active, runs completely locally on your PC", "PaddleOCR actif, tourne uniquement sur ton PC"),
+    "engine_tess_s": ("Tesseract aktiv, führe install.sh für PaddleOCR aus", "Tesseract active, run install.sh for PaddleOCR", "Tesseract actif, lance install.sh pour PaddleOCR"),
+    "sub_hot": ("Drücke {k} am Handelsterminal im Spiel.", "Press {k} at the trade terminal in game.", "Appuie sur {k} devant un terminal en jeu."),
+    "sub_auto": ("Alle {n} Sekunden, nur wenn ein Terminal sichtbar ist.", "Every {n} seconds, only when a terminal is visible.", "Toutes les {n} s, uniquement devant un terminal."),
+    "sub_stopped": ("Drücke auf Starten, dann wartet Price Capture auf deine Taste.", "Press Start, then Price Capture waits for your hotkey.", "Clique sur Démarrer pour attendre ta touche de scan."),
+    "badge_idle": ("Standby", "Standby", "Veille"),
+    "badge_live": ("Aktiv", "Active", "Actif"),
+    "badge_busy": ("Liest…", "Reading…", "Lecture…"),
+    "badge_err": ("Prüfen", "Check", "Vérifier"),
+    "pin_tip": ("Kleines Fenster immer im Vordergrund", "Compact always-on-top window", "Petite fenêtre toujours au premier plan"),
+    "unpin_tip": ("Zurück zum großen Fenster", "Back to full window", "Revenir à la fenêtre complète"),
+    "help_title": ("In 5 Schritten startklar", "Ready in 5 steps", "Prêt en 5 étapes"),
+    "h1_t": ("Code holen", "Get the code", "Récupérer le code"),
+    "h1": ("Öffne Cargo Deck im Browser, geh auf Einstellungen und kopiere den 12-stelligen Code unter Price Capture.", "Open Cargo Deck in your browser, go to Settings and copy the 12-character code under Price Capture.", "Ouvre Cargo Deck dans ton navigateur, va dans Paramètres et copie le code à 12 caractères sous Price Capture."),
+    "h2_t": ("Code eintragen", "Enter the code", "Saisir le code"),
+    "h2": ("Füge den Code hier unter Einstellungen ein. Die Adresse sccargodeck.com stimmt schon.", "Paste the code here under Settings. The address sccargodeck.com is already set.", "Colle le code ici dans Paramètres. L'adresse sccargodeck.com est déjà prête."),
+    "h3_t": ("Starten", "Start", "Démarrer"),
+    "h3": ("Drücke auf Starten. Der Status wird grün. Unter Wayland fragt dein Desktop einmal nach der Freigabe für die Taste.", "Press Start. The status turns green. On Wayland your desktop asks once to allow the shortcut.", "Clique sur Démarrer. Le statut passe au vert. Sous Wayland, confirme l'accès au raccourci une fois."),
+    "h4_t": ("Im Spiel scannen", "Scan in game", "Scanner en jeu"),
+    "h4": ("Am Handelsterminal {k} drücken. Ein kurzer Ton bestätigt die Aufnahme. Für mehr Waren einfach runterscrollen und nochmal {k} drücken.", "Press {k} at the trade terminal. A soft sound confirms the shot. Scroll down and press {k} again for more rows.", "Appuie sur {k} au terminal. Un son léger confirme la capture. Fais défiler et réappuie sur {k} pour la suite."),
+    "h5_t": ("Im Browser übernehmen", "Apply in browser", "Valider dans le navigateur"),
+    "h5": ("Der Scan-Check öffnet sich auf Cargo Deck und sammelt alle Bilder einer Serie. Einmal prüfen, übernehmen, fertig.", "The Scan Check opens on Cargo Deck and combines all shots of a series. Review once, apply, done.", "Le Scan Check s'ouvre sur Cargo Deck et regroupe toutes tes captures. Vérifie, valide, c'est fini."),
+    "tips_title": ("Gut zu wissen", "Good to know", "Bon à savoir"),
+    "tip1": ("Alles läuft lokal auf deinem PC, es werden keine Screenshots dauerhaft gespeichert.", "Everything runs locally on your PC, no screenshots are stored permanently.", "Tout tourne sur ton PC, aucune capture n'est sauvegardée durablement."),
+    "tip2": ("Setz auf der Website bei deiner Station „Ich bin hier“, dann wird die Station sofort erkannt.", "Click “I'm here” on your station on the website so the station is matched right away.", "Indique ta station sur le site (« Je suis ici ») pour une reconnaissance instantanée."),
+    "tip3": ("Mit der Nadel oben rechts schaltest du in das kompakte Mini-Fenster immer im Vordergrund.", "The pin icon at the top right switches to the compact always-on-top mini window.", "L'épingle en haut à droite passe en mini-fenêtre compacte toujours visible."),
+    "tip5": ("Bilder mit höchstens 4 Minuten Abstand landen automatisch zusammen im selben Scan-Check.", "Screenshots within 4 minutes automatically combine into the same Scan Check.", "Les captures espacées de moins de 4 min se regroupent dans le même Scan Check."),
+    "tip4": ("Mehrere Bildschirme gehen automatisch, Price Capture nimmt den mit Star Citizen.", "Multiple monitors work automatically, Price Capture picks the one with Star Citizen.", "Le multi-écrans fonctionne automatiquement, Price Capture choisit celui du jeu."),
+    "open_site": ("Website öffnen ↗", "Open website ↗", "Ouvrir le site ↗"),
 
-    "site": ("Website", "Website"),
-    "code": ("Code von der Website (Einstellungen)", "Code from the website (settings)"),
-    "mode": ("Scannen", "Scanning"),
-    "m_hot": ("Per Tastenkürzel", "By hotkey"),
-    "m_auto": ("Automatisch alle", "Automatically every"),
-    "sec": ("Sekunden", "seconds"),
-    "k_scan": ("Scannen", "Scan"),
-    "k_auto": ("Automatik an/aus", "Auto on/off"),
-    "record": ("Taste setzen", "Set key"),
-    "press": ("Tasten drücken…", "Press keys…"),
-    "sounds": ("Töne", "Sounds"),
-    "notify": ("Meldungen", "Notifications"),
-    "topmost": ("Immer im Vordergrund", "Always on top"),
-    "autostart": ("Mit dem System starten", "Start with the system"),
-    "start": ("Starten", "Start"),
-    "stop": ("Stoppen", "Stop"),
-    "save": ("Speichern", "Save"),
-    "testshot": ("Screenshot testen", "Test screenshot"),
-    "shot": ("Screenshot", "Screenshot"),
-    "screen": ("Bildschirm", "Screen"),
-    "scr_auto": ("Automatisch, der mit dem Spiel", "Automatic, the one with the game"),
-    "scr_all": ("Alle Bildschirme", "All screens"),
-    "auto_sel": ("Automatisch wählen", "Pick automatically"),
-    "stopped": ("Gestoppt", "Stopped"),
-    "ready": ("Bereit", "Ready"),
-    "running_hot": ("Läuft", "Running"),
-    "running_auto": ("Läuft automatisch", "Running automatically"),
-    "reading": ("Lese Terminal…", "Reading terminal…"),
-    "bad_url": ("Website Adresse prüfen", "Check the website address"),
-    "bad_code": ("Code fehlt oder ist falsch, 12 Zeichen von der Website", "Code missing or wrong, 12 characters from the website"),
-    "no_tess": ("Tesseract fehlt. Bitte install.sh ausführen oder tesseract installieren.", "Tesseract is missing. Run install.sh or install tesseract."),
-    "no_shot": ("Kein Screenshot möglich. Unter Wayland grim, spectacle oder gnome-screenshot installieren.", "No screenshot possible. On Wayland install grim, spectacle or gnome-screenshot."),
-    "busy": ("Noch beschäftigt, einen Moment", "Still busy, one moment"),
-    "held": ("Bild gemacht, wird gleich gelesen ({n} warten)", "Screenshot taken, read in a moment ({n} waiting)"),
-    "sent_ok": ("{n} Preise erkannt {st}", "{n} prices recognized {st}"),
-    "sent_look": ("{n} Preise erkannt {st}, schau auf die Seite", "{n} prices recognized {st}, check the website"),
-    "q_title": ("{n} Scans warten", "{n} scans waiting"),
-    "q_title1": ("1 Scan wartet", "1 scan waiting"),
-    "q_sub": ("Öffne Cargo Deck im Browser, dann werden sie automatisch hochgeladen.", "Open Cargo Deck in your browser, then they upload automatically."),
-    "q_log": ("Website nicht offen, Scan gespeichert ({n} warten)", "Website not open, scan stored ({n} waiting)"),
-    "q_code": ("{n} gespeicherte Scans für diesen Code", "{n} stored scans for this code"),
-    "q_notify": ("Scan gespeichert. Öffne Cargo Deck im Browser, dann wird er hochgeladen.", "Scan stored. Open Cargo Deck in your browser, then it gets uploaded."),
-    "q_sent": ("{n} gespeicherte Scans hochgeladen, prüf sie auf der Website", "{n} stored scans uploaded, check them on the website"),
-    "last": ("Letzter Scan {t}, {n} Preise", "Last scan {t}, {n} prices"),
-    "no_term": ("Kein Terminal erkannt", "No terminal recognized"),
-    "send_fail": ("Senden fehlgeschlagen", "Sending failed"),
-    "unreach": ("Seite nicht erreichbar, Adresse prüfen", "Website not reachable, check the address"),
-    "ocr_fail": ("Texterkennung ging nicht", "Text recognition failed"),
-    "paddle_fail": ("Neue Texterkennung ging nicht, nehme Tesseract", "New text recognition failed, using Tesseract"),
-    "engine_paddle": ("Texterkennung bereit (PaddleOCR, wie auf der Website)", "Text recognition ready (PaddleOCR, same as the website)"),
-    "engine_tess": ("Neue Texterkennung fehlt, lese mit Tesseract. Bitte install.sh nochmal ausführen.", "New text recognition missing, reading with Tesseract. Please run install.sh again."),
-    "auto_on": ("Automatik an, alle {n} Sekunden", "Auto on, every {n} seconds"),
-    "auto_off": ("Automatik aus", "Auto off"),
-    "saved": ("Gespeichert", "Saved"),
-    "shot_ok": ("Screenshot mit {m}, {w} × {h} Pixel", "Screenshot with {m}, {w} × {h} pixels"),
-    "shot_saved": ("Zum Anschauen gespeichert: {p}", "Saved for checking: {p}"),
-    "hk_x11": ("Tastenkürzel aktiv", "Hotkeys active"),
-    "hk_none": ("Globale Tastenkürzel gehen hier nicht direkt. Lege in den Systemeinstellungen ein Tastenkürzel an mit dem Befehl:", "Global hotkeys don't work directly here. Create a keyboard shortcut in your system settings with the command:"),
-    "hk_portal": ("Tastenkürzel vom System aktiv, Scannen mit {k}", "System hotkeys active, scan with {k}"),
-    "hk_portal_wait": ("Tastenkürzel werden beim System angemeldet. Falls ein Fenster erscheint, dort bestätigen.", "Registering hotkeys with the system. If a window pops up, confirm it there."),
-    "hk_portal_no": ("Tastenkürzel wurden im System Fenster abgelehnt.", "Hotkeys were declined in the system window."),
-    "hk_portal_unset": ("(noch keine Taste, in den Systemeinstellungen unter Tastenkürzel festlegen)", "(no key yet, set it in the system settings under shortcuts)"),
-    "hk_portal_err": ("Tastenkürzel über das System gingen nicht", "System hotkeys failed"),
-    "hk_game": ("Zusätzlich direkt im Spiel Fenster", "Also directly in the game window"),
-    "hk_hint": ("Tipp: Unter Wayland in den Systemeinstellungen ein Tastenkürzel mit dem Befehl anlegen:", "Tip: on Wayland, create a keyboard shortcut in the system settings with the command:"),
-    "log": ("Verlauf", "Log"),
-    "keys_swapped": ("Deine Tastatur hat diese Taste nicht, darum jetzt {k} zum Scannen und {a} für die Automatik", "Your keyboard doesn't have that key, so now {k} scans and {a} toggles auto"),
-    "lang": ("Sprache", "Language"),
-    "already": ("Price Capture läuft schon.", "Price Capture is already running."),
-    "started": ("Gestartet", "Started"),
+    "site": ("Website-Adresse", "Website address", "Adresse du site"),
+    "code": ("Code von der Website", "Code from website", "Code du site"),
+    "mode": ("Scannen", "Scanning", "Scan"),
+    "m_hot": ("Per Tastenkürzel", "By hotkey", "Par raccourci"),
+    "m_auto": ("Automatisch alle", "Automatically every", "Auto toutes les"),
+    "sec": ("Sekunden", "seconds", "secondes"),
+    "k_scan": ("Scan-Taste", "Scan key", "Touche de scan"),
+    "k_auto": ("Automatik an/aus", "Auto on/off", "Auto activé/désactivé"),
+    "record": ("Taste setzen", "Set key", "Définir"),
+    "press": ("Drücken…", "Press key…", "Appuie…"),
+    "sounds": ("Leise Bestätigungstöne", "Soft confirmation sounds", "Sons de confirmation discrets"),
+    "notify": ("Desktop-Benachrichtigungen", "Desktop notifications", "Notifications bureau"),
+    "topmost": ("Immer im Vordergrund", "Always on top", "Toujours au premier plan"),
+    "autostart": ("Mit dem System starten", "Start with system", "Lancer au démarrage"),
+    "start": ("Starten", "Start", "Démarrer"),
+    "stop": ("Stoppen", "Stop", "Arrêter"),
+    "save": ("Speichern", "Save", "Enregistrer"),
+    "testshot": ("Screenshot testen", "Test screenshot", "Tester capture"),
+    "shot": ("Aufnahme & Bildschirm", "Capture & display", "Capture et écran"),
+    "screen": ("Bildschirm", "Display", "Écran"),
+    "scr_auto": ("Automatisch (mit Spiel)", "Automatic (game display)", "Automatique (écran du jeu)"),
+    "scr_all": ("Alle Bildschirme", "All displays", "Tous les écrans"),
+    "auto_sel": ("Automatisch wählen", "Pick automatically", "Choix automatique"),
+    "stopped": ("Gestoppt", "Stopped", "Arrêté"),
+    "ready": ("Bereit", "Ready", "Prêt"),
+    "running_hot": ("Läuft", "Running", "En cours"),
+    "running_auto": ("Läuft automatisch", "Running automatically", "En cours (auto)"),
+    "reading": ("Lese Terminal…", "Reading terminal…", "Lecture du terminal…"),
+    "bad_url": ("Website-Adresse prüfen", "Check website address", "Vérifie l'adresse du site"),
+    "bad_code": ("Code fehlt oder falsch (12 Zeichen von der Website)", "Code missing or invalid (12 characters from website)", "Code manquant ou invalide (12 caractères)"),
+    "no_tess": ("Tesseract fehlt. Bitte install.sh ausführen.", "Tesseract missing. Please run install.sh.", "Tesseract manquant. Lance install.sh."),
+    "no_shot": ("Kein Screenshot-Tool gefunden (grim, spectacle oder gnome-screenshot installieren).", "No screenshot tool found (install grim, spectacle or gnome-screenshot).", "Aucun outil de capture trouvé (installe grim, spectacle ou gnome-screenshot)."),
+    "busy": ("Noch beschäftigt, einen Moment", "Still busy, one moment", "Occupé, un instant"),
+    "held": ("Bild gemacht, wird gleich gelesen ({n} warten)", "Screenshot taken, reading next ({n} queued)", "Capture prise, lecture en attente ({n})"),
+    "sent_ok": ("{n} Preise erkannt {st}", "{n} prices recognized {st}", "{n} prix reconnus {st}"),
+    "sent_look": ("{n} Preise erkannt {st}, schau auf die Seite", "{n} prices recognized {st}, check the website", "{n} prix reconnus {st}, vérifie sur le site"),
+    "q_title": ("{n} Scans warten", "{n} scans waiting", "{n} scans en attente"),
+    "q_title1": ("1 Scan wartet", "1 scan waiting", "1 scan en attente"),
+    "q_sub": ("Öffne Cargo Deck im Browser, dann werden sie automatisch übertragen.", "Open Cargo Deck in your browser to upload them automatically.", "Ouvre Cargo Deck dans ton navigateur pour les envoyer automatiquement."),
+    "q_log": ("Website nicht offen, Scan zwischengespeichert ({n} warten)", "Website closed, scan queued ({n} waiting)", "Site fermé, scan en file ({n} en attente)"),
+    "q_code": ("{n} gespeicherte Scans warten auf den Browser", "{n} queued scans waiting for browser", "{n} scans en attente du navigateur"),
+    "q_notify": ("Scan zwischengespeichert. Öffne Cargo Deck im Browser zum Übertragen.", "Scan queued. Open Cargo Deck in your browser to upload.", "Scan en attente. Ouvre Cargo Deck dans ton navigateur."),
+    "q_sent": ("{n} gespeicherte Scans übertragen, prüf sie auf der Website", "{n} queued scans uploaded, review on the website", "{n} scans en attente envoyés, vérifie sur le site"),
+    "last": ("Letzter Scan {t}, {n} Preise", "Last scan {t}, {n} prices", "Dernier scan {t}, {n} prix"),
+    "no_term": ("Kein Terminal erkannt", "No terminal recognized", "Aucun terminal reconnu"),
+    "send_fail": ("Senden fehlgeschlagen", "Sending failed", "Échec de l'envoi"),
+    "unreach": ("Seite nicht erreichbar, Adresse prüfen", "Website unreachable, check address", "Site inaccessible, vérifie l'adresse"),
+    "ocr_fail": ("Texterkennung fehlgeschlagen", "Text recognition failed", "Échec de la reconnaissance"),
+    "paddle_fail": ("PaddleOCR ging nicht, nutze Tesseract", "PaddleOCR failed, using Tesseract", "Échec PaddleOCR, passage sur Tesseract"),
+    "engine_paddle": ("Texterkennung bereit (PaddleOCR, lokal)", "Text recognition ready (PaddleOCR, local)", "Reconnaissance prête (PaddleOCR, local)"),
+    "engine_tess": ("Nutze Tesseract. Für PaddleOCR bitte install.sh ausführen.", "Using Tesseract. Run install.sh for PaddleOCR.", "Utilise Tesseract. Lance install.sh pour PaddleOCR."),
+    "auto_on": ("Automatik an, alle {n} Sekunden", "Auto on, every {n} seconds", "Mode auto activé, toutes les {n} s"),
+    "auto_off": ("Automatik aus", "Auto off", "Mode auto désactivé"),
+    "saved": ("Gespeichert", "Saved", "Enregistré"),
+    "shot_ok": ("Screenshot mit {m}, {w} × {h} Pixel", "Screenshot via {m}, {w} × {h} px", "Capture via {m}, {w} × {h} px"),
+    "shot_saved": ("Zum Prüfen gespeichert: {p}", "Saved for checking: {p}", "Enregistré pour test : {p}"),
+    "hk_x11": ("Tastenkürzel aktiv", "Hotkeys active", "Raccourcis actifs"),
+    "hk_none": ("Globale Tasten gehen hier nicht direkt. Lege in den Systemeinstellungen ein Tastenkürzel an mit:", "Global hotkeys unavailable here. Create a system shortcut with:", "Raccourcis globaux indisponibles ici. Crée un raccourci système avec :"),
+    "hk_portal": ("System-Tastenkürzel aktiv, Scannen mit {k}", "System hotkeys active, scan with {k}", "Raccourcis système actifs, scan avec {k}"),
+    "hk_portal_wait": ("Tastenkürzel werden beim System angemeldet. Falls ein Fenster erscheint, dort bestätigen.", "Registering hotkeys with the system. Confirm the dialog if one appears.", "Inscription des raccourcis système. Confirme la fenêtre si elle apparaît."),
+    "hk_portal_no": ("Tastenkürzel im System-Fenster abgelehnt.", "Hotkeys declined in system dialog.", "Raccourcis refusés dans la fenêtre système."),
+    "hk_portal_unset": ("(noch keine Taste in den Systemeinstellungen gesetzt)", "(no key set in system settings yet)", "(aucune touche définie dans les réglages système)"),
+    "hk_portal_err": ("System-Tastenkürzel gingen nicht", "System hotkeys failed", "Échec des raccourcis système"),
+    "hk_game": ("Zusätzlich direkt im Spiel-Fenster aktiv", "Also active directly in game window", "Également actif dans la fenêtre du jeu"),
+    "hk_hint": ("Tipp: Unter Wayland ein System-Tastenkürzel anlegen mit:", "Tip: on Wayland create a system shortcut with:", "Astuce : sous Wayland crée un raccourci système avec :"),
+    "log": ("Verlauf", "Activity", "Journal"),
+    "keys_swapped": ("Taste nicht auf deiner Tastatur, jetzt {k} zum Scannen", "Key missing on keyboard, now using {k} to scan", "Touche absente, utilisation de {k} pour scanner"),
+    "lang": ("Sprache", "Language", "Langue"),
+    "already": ("Price Capture läuft schon.", "Price Capture is already running.", "Price Capture est déjà lancé."),
+    "started": ("Gestartet", "Started", "Démarré"),
 }
 LANG = "de"
 def T(_key, **kw):
-    s = TEXT.get(_key, (_key, _key))[0 if LANG == "de" else 1]
+    row = TEXT.get(_key)
+    if not row: s = _key
+    else: s = row[0 if LANG == "de" else 2 if LANG == "fr" else 1]
     return s.format(**kw) if kw else s
 
 # ---------------------------------------------------------------- Einstellungen
@@ -933,7 +958,18 @@ def portal_screenshot():
         except Exception: pass
 
 def pretty_key(k):
-    return "+".join(p.strip("<>").capitalize() if p.startswith("<") else p.upper() for p in k.split("+"))
+    parts = []
+    for p in k.split("+"):
+        if p.startswith("<"):
+            name = p.strip("<>").lower()
+            if name == "ctrl": parts.append("Strg" if LANG == "de" else "Ctrl")
+            elif name == "cmd": parts.append("Super")
+            elif name == "shift": parts.append("Shift")
+            elif name == "alt": parts.append("Alt")
+            else: parts.append(name.upper() if re.fullmatch(r"f\d+", name) else name.capitalize())
+        else:
+            parts.append(p.upper())
+    return " + ".join(parts)
 
 # ---------------------------------------------------------------- Befehle von aussen (Tastenkürzel unter Wayland)
 def send_command(cmd):
@@ -1037,7 +1073,7 @@ class Scanner:
     def ping(self):
         """Meldet sich beim Server und sagt, ob die Website mit diesem Code gerade offen ist."""
         try:
-            status, raw = post(self.c["url"] + "/api/pair/ping", {"pair": self.c["code"]}, 10)
+            status, raw = post(self.c["url"] + "/api/pair/ping", {"pair": self.c["code"], "ver": VERSION}, 10)
             ok = status == 200 and bool(json.loads(raw).get("web"))
             if ok: self.web_seen = time.time()
             return ok
@@ -1122,7 +1158,7 @@ class Scanner:
                 self.ui.log(T("ocr_fail") + f" {e}")
                 if not auto: self.ui.state(T("ocr_fail"), "bad")
                 return
-            body = {"pair": self.c["code"], "auto": auto, "ocr": ocr, "image": jpeg64(im), "time": int(time.time() * 1000)}
+            body = {"pair": self.c["code"], "ver": VERSION, "auto": auto, "ocr": ocr, "image": jpeg64(im), "time": int(time.time() * 1000)}
             # Nur senden, wenn die Website offen ist, sonst in der App stapeln
             # Website war gerade eben offen: nicht extra nachfragen, das spart eine Runde zum Server
             if self.pending or (time.time() - getattr(self, "web_seen", 0) > 60 and not self.ping()):
@@ -1154,370 +1190,837 @@ class Scanner:
             # gemerkte Bilder der Reihe nach lesen
             if self.backlog: nxt = self.backlog.pop(0); threading.Thread(target=self.scan, args=(False, nxt), daemon=True).start()
 
-# ---------------------------------------------------------------- Oberfläche (Flight Deck Obsidian & Gold)
-C = {"bg": "#090a0c", "panel": "#13161b", "panel2": "#191d24", "panel3": "#20252e", "line": "#232833", "line2": "#323947",
-     "text": "#f2f4f7", "muted": "#98a0b0", "dim": "#667085",
-     "acc": "#e2a84b", "acc_hi": "#edba65", "good": "#38c97a", "warn": "#e2a84b", "bad": "#e05a5a"}
+# ---------------------------------------------------------------- Oberfläche (Qt 6 / PySide6 — Flight Deck Obsidian & Gold)
+C = {
+    "bg": "#090a0c", "bg_in": "#0d0f13", "panel": "#13161b", "panel2": "#191d24", "panel3": "#20252e",
+    "line": "#232833", "line2": "#323947", "text": "#f2f4f7", "muted": "#98a0b0", "dim": "#667085",
+    "acc": "#e2a84b", "acc_hi": "#edba65", "acc_bd": "#5e4924",
+    "good": "#38c97a", "good_bg": "#11281d", "good_bd": "#225a3c",
+    "warn": "#e2a84b", "warn_bg": "#2b2112", "warn_bd": "#5e4924",
+    "bad": "#e05a5a", "bad_bg": "#2a1417", "bad_bd": "#5e252c",
+    "muted_bg": "#181c23", "muted_bd": "#2a303d",
+}
+
+QSS = """
+* { font-family: "Inter", "Noto Sans", "Cantarell", "DejaVu Sans", sans-serif; }
+QMainWindow, QWidget#root, QWidget#page, QWidget#scrollInner { background-color: #090a0c; color: #f2f4f7; }
+QLabel { background: transparent; color: #f2f4f7; }
+QLabel#brandLeft { font-size: 17px; font-weight: 700; color: #f2f4f7; }
+QLabel#brandRight { font-size: 17px; font-weight: 700; color: #e2a84b; }
+QLabel#brandSub { font-size: 11px; color: #8c95a6; }
+QLabel#cardTitle { font-size: 11px; font-weight: 700; color: #8c95a6; letter-spacing: 0.5px; }
+QLabel#heroTitle { font-size: 17px; font-weight: 700; color: #f2f4f7; }
+QLabel#heroSub { font-size: 12px; color: #98a0b0; }
+QLabel#lastTitle { font-size: 14px; font-weight: 700; color: #f2f4f7; }
+QLabel#lastSub { font-size: 12px; color: #98a0b0; }
+QLabel#fieldLabel { font-size: 11.5px; font-weight: 600; color: #98a0b0; }
+QLabel#hint { font-size: 11px; color: #6c7689; }
+QLabel#queueHint { font-size: 11.5px; font-weight: 600; color: #e2a84b; }
+QLabel#stepTitle { font-size: 13px; font-weight: 700; color: #f2f4f7; }
+QLabel#stepBody { font-size: 12px; color: #98a0b0; }
+QLabel#guideHead { font-size: 16px; font-weight: 700; color: #f2f4f7; }
+QLabel#kbd {
+    background-color: #191d24; color: #e2a84b; border: 1px solid #323947; border-radius: 6px;
+    padding: 3px 9px; font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+    font-size: 11.5px; font-weight: 700;
+}
+QLabel#cmdBox {
+    background-color: #0d0f13; color: #d7dce5; border: 1px solid #242a36; border-radius: 7px;
+    padding: 7px 10px; font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+    font-size: 11.5px;
+}
+QFrame#card {
+    background-color: #13161b; border: 1px solid #232833; border-radius: 12px;
+}
+QFrame#segWrap {
+    background-color: #13161b; border: 1px solid #232833; border-radius: 10px;
+}
+QFrame#langWrap {
+    background-color: #13161b; border: 1px solid #232833; border-radius: 8px;
+}
+QFrame#divider {
+    background-color: #1e232d; max-height: 1px; min-height: 1px; border: none;
+}
+QPushButton#navBtn {
+    background: transparent; color: #98a0b0; border: 1px solid transparent; border-radius: 7px;
+    font-size: 12.5px; font-weight: 600; padding: 6px 8px;
+}
+QPushButton#navBtn:hover { color: #f2f4f7; background-color: #191d24; }
+QPushButton#navBtn[active="true"] {
+    background-color: #1d222b; color: #e2a84b; border: 1px solid #5e4924; font-weight: 700;
+}
+QPushButton#langBtn {
+    background: transparent; color: #8c95a6; border: none; border-radius: 6px;
+    font-size: 11px; font-weight: 700; padding: 0px;
+}
+QPushButton#langBtn:hover { color: #f2f4f7; }
+QPushButton#langBtn[active="true"] { background-color: #e2a84b; color: #090a0c; }
+QPushButton#primaryBtn {
+    background-color: #e2a84b; color: #090a0c; border: 1px solid #e2a84b; border-radius: 10px;
+    font-size: 14px; font-weight: 700; padding: 0 16px;
+}
+QPushButton#primaryBtn:hover { background-color: #edba65; border-color: #edba65; }
+QPushButton#primaryBtn:pressed { background-color: #d4983b; }
+QPushButton#stopBtn {
+    background-color: #191d24; color: #f2f4f7; border: 1px solid #353d4d; border-radius: 10px;
+    font-size: 14px; font-weight: 700; padding: 0 16px;
+}
+QPushButton#stopBtn:hover { background-color: #20252e; border-color: #e2a84b; color: #e2a84b; }
+QPushButton#secBtn {
+    background-color: #191d24; color: #f2f4f7; border: 1px solid #2e3544; border-radius: 10px;
+    font-size: 13px; font-weight: 600; padding: 0 14px;
+}
+QPushButton#secBtn:hover { background-color: #20252e; border-color: #e2a84b; color: #e2a84b; }
+QPushButton#smallBtn {
+    background-color: #191d24; color: #f2f4f7; border: 1px solid #323947; border-radius: 7px;
+    font-size: 11.5px; font-weight: 600; padding: 5px 12px;
+}
+QPushButton#smallBtn:hover { background-color: #20252e; border-color: #e2a84b; color: #e2a84b; }
+QPushButton#linkBtn {
+    background: transparent; color: #e2a84b; border: none; font-size: 11.5px; font-weight: 600; padding: 0px;
+}
+QPushButton#linkBtn:hover { color: #f2c879; }
+QLineEdit {
+    background-color: #0d0f13; color: #f2f4f7; border: 1px solid #2c3342; border-radius: 8px;
+    padding: 7px 11px; font-size: 12.5px; selection-background-color: #e2a84b; selection-color: #090a0c;
+}
+QLineEdit:focus { border-color: #e2a84b; }
+QLineEdit#codeEdit {
+    font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+    font-size: 15px; font-weight: 700; letter-spacing: 2px; padding: 8px 12px;
+}
+QComboBox {
+    background-color: #0d0f13; color: #f2f4f7; border: 1px solid #2c3342; border-radius: 8px;
+    padding: 6px 10px; font-size: 12px; min-height: 22px;
+}
+QComboBox:hover, QComboBox:focus { border-color: #e2a84b; }
+QComboBox::drop-down { border: none; width: 26px; }
+QComboBox QAbstractItemView {
+    background-color: #13161b; color: #f2f4f7; border: 1px solid #323947;
+    selection-background-color: #e2a84b; selection-color: #090a0c; outline: 0; padding: 4px;
+}
+QPlainTextEdit#logView {
+    background-color: #0d0f13; color: #98a0b0; border: 1px solid #1e232d; border-radius: 8px;
+    padding: 8px 10px; font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+    font-size: 11px;
+}
+QScrollArea { background: transparent; border: none; }
+QScrollBar:vertical {
+    background: transparent; width: 7px; margin: 2px 0 2px 2px;
+}
+QScrollBar::handle:vertical {
+    background: #2b3240; border-radius: 3px; min-height: 28px;
+}
+QScrollBar::handle:vertical:hover { background: #3e485c; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
+"""
+
+
+def _build_qt_widgets():
+    from PySide6.QtCore import Qt, QRectF, QPointF, QTimer, Signal, QSize
+    from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QPainterPath, QIcon, QFont, QKeySequence, QGuiApplication
+    from PySide6.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
+        QComboBox, QPlainTextEdit, QScrollArea, QVBoxLayout, QHBoxLayout, QStackedWidget,
+        QSizePolicy,
+    )
+
+    class LogoMark(QWidget):
+        """Gestochen scharfes Cargo Deck 4-Quadrate-Logo als Vektor."""
+        def __init__(self, size=36, parent=None):
+            super().__init__(parent)
+            self._s = size
+            self.setFixedSize(size, size)
+
+        def paintEvent(self, _e):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            s = self._s
+            p.setBrush(QColor("#13161b"))
+            p.setPen(QPen(QColor("#272d3a"), 1))
+            p.drawRoundedRect(QRectF(0.5, 0.5, s - 1, s - 1), 9, 9)
+            pad = s * 0.22
+            gap = s * 0.08
+            q = (s - 2 * pad - gap) / 2
+            r = max(2.2, q * 0.24)
+            p.setPen(Qt.NoPen)
+            cells = [
+                (pad, pad, "#f2f4f7", True),
+                (pad + q + gap, pad, "#e2a84b", True),
+                (pad, pad + q + gap, "#f2f4f7", True),
+                (pad + q + gap, pad + q + gap, "#323947", False),
+            ]
+            for x, y, col, fill in cells:
+                if fill:
+                    p.setBrush(QColor(col)); p.setPen(Qt.NoPen)
+                    p.drawRoundedRect(QRectF(x, y, q, q), r, r)
+                else:
+                    p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor("#98a0b0"), 1.6))
+                    p.drawRoundedRect(QRectF(x + 0.8, y + 0.8, q - 1.6, q - 1.6), r, r)
+
+    class StatusDot(QWidget):
+        """Ruhiger Statuspunkt mit weichem Hof."""
+        def __init__(self, size=18, parent=None):
+            super().__init__(parent)
+            self._s = size
+            self._kind = "muted"
+            self.setFixedSize(size, size)
+
+        def set_kind(self, kind):
+            self._kind = kind
+            self.update()
+
+        def paintEvent(self, _e):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            s = self._s
+            col = QColor(C.get(self._kind, C["dim"]) if self._kind != "muted" else C["dim"])
+            halo = QColor(col); halo.setAlpha(48)
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(QRectF(1, 1, s - 2, s - 2))
+            m = s * 0.28
+            p.setBrush(col)
+            p.drawEllipse(QRectF(m, m, s - 2 * m, s - 2 * m))
+
+    class AccentCard(QFrame):
+        """Karte mit 3px farbiger linker Statuskante wie auf sccargodeck.com."""
+        def __init__(self, accent=C["dim"], radius=12, parent=None):
+            super().__init__(parent)
+            self._accent = accent
+            self._radius = radius
+            self.setAttribute(Qt.WA_TranslucentBackground, False)
+
+        def set_accent(self, col):
+            self._accent = col
+            self.update()
+
+        def paintEvent(self, _e):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+            path = QPainterPath()
+            path.addRoundedRect(r, self._radius, self._radius)
+            p.fillPath(path, QColor(C["panel"]))
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(QRectF(0, 0, 3.5, self.height()), QColor(self._accent))
+            p.restore()
+            p.setPen(QPen(QColor(C["line"]), 1))
+            p.drawPath(path)
+
+    class IconButton(QPushButton):
+        """Quadratischer Vektor-Button für Pin / Unpin."""
+        def __init__(self, kind="pin", size=34, parent=None):
+            super().__init__(parent)
+            self._kind = kind
+            self._hov = False
+            self.setFixedSize(size, 32)
+            self.setCursor(Qt.PointingHandCursor)
+
+        def enterEvent(self, e):
+            self._hov = True; self.update(); super().enterEvent(e)
+
+        def leaveEvent(self, e):
+            self._hov = False; self.update(); super().leaveEvent(e)
+
+        def paintEvent(self, _e):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+            p.setBrush(QColor(C["panel3"] if self._hov else C["panel"]))
+            p.setPen(QPen(QColor(C["acc"] if self._hov else C["line2"]), 1))
+            p.drawRoundedRect(r, 8, 8)
+            col = QColor(C["acc"] if self._hov else C["text"])
+            p.setPen(QPen(col, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+            cx, cy = self.width() / 2, self.height() / 2
+            if self._kind == "pin":
+                path = QPainterPath()
+                path.moveTo(cx - 4, cy - 6.5)
+                path.lineTo(cx + 4, cy - 6.5)
+                path.lineTo(cx + 3, cy - 0.5)
+                path.lineTo(cx + 6, cy + 2)
+                path.lineTo(cx - 6, cy + 2)
+                path.lineTo(cx - 3, cy - 0.5)
+                path.closeSubpath()
+                p.drawPath(path)
+                p.drawLine(QPointF(cx, cy + 2), QPointF(cx, cy + 7.5))
+            else:
+                p.drawRoundedRect(QRectF(cx - 7, cy - 5, 14, 10.5), 2, 2)
+                p.drawLine(QPointF(cx - 1, cy + 1), QPointF(cx + 6.5, cy - 6.5))
+                p.drawLine(QPointF(cx + 2.5, cy - 6.5), QPointF(cx + 6.5, cy - 6.5))
+                p.drawLine(QPointF(cx + 6.5, cy - 6.5), QPointF(cx + 6.5, cy - 2.5))
+
+    class ToggleSwitch(QWidget):
+        """Sauberer Pill-Schalter wie im Cargo Deck Designsystem."""
+        toggled = Signal(bool)
+
+        def __init__(self, checked=False, parent=None):
+            super().__init__(parent)
+            self._checked = bool(checked)
+            self.setFixedSize(42, 24)
+            self.setCursor(Qt.PointingHandCursor)
+
+        def isChecked(self): return self._checked
+
+        def setChecked(self, val):
+            val = bool(val)
+            if self._checked != val:
+                self._checked = val
+                self.update()
+
+        def mouseReleaseEvent(self, e):
+            if e.button() == Qt.LeftButton:
+                self._checked = not self._checked
+                self.update()
+                self.toggled.emit(self._checked)
+
+        def paintEvent(self, _e):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            w, h = self.width(), self.height()
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(C["acc"] if self._checked else C["line2"]))
+            p.drawRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
+            d = h - 6
+            x = w - d - 3 if self._checked else 3
+            p.setBrush(QColor("#090a0c" if self._checked else "#f2f4f7"))
+            p.drawEllipse(QRectF(x, 3, d, d))
+
+    class StepBadge(QWidget):
+        """Goldener runder Schritt-Zähler (1–5)."""
+        def __init__(self, num, parent=None):
+            super().__init__(parent)
+            self._num = str(num)
+            self.setFixedSize(28, 28)
+
+        def paintEvent(self, _e):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(C["acc"]))
+            p.drawEllipse(QRectF(0, 0, 28, 28))
+            p.setPen(QColor("#090a0c"))
+            f = p.font(); f.setPointSize(10); f.setBold(True); p.setFont(f)
+            p.drawText(QRectF(0, 0, 28, 28), Qt.AlignCenter, self._num)
+
+    class StyledComboBox(QComboBox):
+        """QComboBox mit scharfem Vektor-Pfeil rechts."""
+        def paintEvent(self, e):
+            super().paintEvent(e)
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing)
+            cx = self.width() - 15
+            cy = self.height() / 2 + 1
+            p.setPen(QPen(QColor(C["acc"] if self.underMouse() else C["muted"]), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawLine(QPointF(cx - 4, cy - 2), QPointF(cx, cy + 2))
+            p.drawLine(QPointF(cx, cy + 2), QPointF(cx + 4, cy - 2))
+
+    class MainWindow(QMainWindow):
+        def __init__(self, app_ctrl):
+            super().__init__()
+            self._ctrl = app_ctrl
+
+        def keyPressEvent(self, e):
+            if self._ctrl.handle_record_key(e):
+                return
+            super().keyPressEvent(e)
+
+        def moveEvent(self, e):
+            super().moveEvent(e)
+            self._ctrl.on_moved()
+
+        def closeEvent(self, e):
+            e.accept()
+            self._ctrl.quit()
+
+    return locals()
+
 
 class App:
-    """Oberfläche im Stil der Website: hochkant, Reiter Scanner, Einstellungen und Anleitung,
-    kleines Fenster im Vordergrund wie beim Windows Rechner."""
-    W, H, MW, MH = 400, 790, 300, 176
+    """Moderne Qt-6-Oberfläche im Cargo Deck Flight-Deck-Stil (DE / EN / FR)."""
+    W, H, MW, MH = 468, 760, 324, 174
 
     def __init__(self, conf, minimized=False):
-        import tkinter as tk
-        from tkinter import ttk, font as tkfont
-        self.tk, self.ttk, self.c = tk, ttk, conf
+        self.qt = _build_qt_widgets()
+        qt = self.qt
+        self.c = conf
         self.q = queue.Queue()
-        self.root = root = tk.Tk(className=APP)
-        root.title(T("title")); root.configure(bg=C["bg"]); root.resizable(False, False)
-        fams = set(tkfont.families(root))
-        self.ff = next((f for f in ("Inter", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans") if f in fams), "Sans")
-        self.mono = next((f for f in ("JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono") if f in fams), "Monospace")
-        self.icon_img = None
-        try:
-            icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cargodeck-scanner.png")
-            if os.path.exists(icon):
-                img = tk.PhotoImage(file=icon); root.iconphoto(True, img)
-                small = os.path.join(os.path.dirname(icon), "cargodeck-scanner-36.png")
-                if os.path.exists(small): self.icon_img = tk.PhotoImage(file=small)
-                else: f = max(1, img.width() // 36); self.icon_img = img.subsample(f, f)
-        except Exception: pass
-        st = ttk.Style(root)
-        try: st.theme_use("clam")
-        except Exception: pass
-        st.configure("TCombobox", fieldbackground=C["panel2"], background=C["panel2"], foreground=C["text"], arrowcolor=C["acc"], bordercolor=C["line2"], lightcolor=C["panel2"], darkcolor=C["panel2"], padding=5)
-        st.map("TCombobox", fieldbackground=[("readonly", C["panel2"])], foreground=[("readonly", C["text"])], selectbackground=[("readonly", C["panel2"])], selectforeground=[("readonly", C["text"])])
-        st.configure("Vertical.TScrollbar", background=C["panel2"], troughcolor=C["bg"], bordercolor=C["bg"], arrowcolor=C["muted"], lightcolor=C["panel2"], darkcolor=C["panel2"])
-        root.option_add("*TCombobox*Listbox.background", C["panel"]); root.option_add("*TCombobox*Listbox.foreground", C["text"])
-        root.option_add("*TCombobox*Listbox.selectBackground", C["acc"]); root.option_add("*TCombobox*Listbox.selectForeground", "#090a0c")
-        root.option_add("*TCombobox*Listbox.font", (self.ff, 10))
+        self.demo_mode = bool(os.environ.get("CD_SCREENSHOT"))
+        self.recording = None
 
-        self.logs = []; self.cur_state = (T("ready"), "muted"); self.last = None; self.page = 0; self.body = None
+        self.qapp = qt["QApplication"].instance() or qt["QApplication"](sys.argv)
+        self.qapp.setApplicationName(APP)
+        self.qapp.setDesktopFileName("io.github.baneuncutted.CargoDeckScanner")
+        self.qapp.setStyleSheet(QSS)
+
+        self.win = qt["MainWindow"](self)
+        self.win.setWindowTitle(T("title"))
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cargodeck-scanner.png")
+        if os.path.exists(icon_path):
+            self.win.setWindowIcon(qt["QIcon"](icon_path))
+
+        self.logs = []
+        self.cur_state = (T("ready"), "muted")
+        self.last = None
+        self.page = 0
         self.pinned = bool(conf.get("pinned", False))
+        if os.environ.get("CD_MINI") == "1":
+            self.pinned = True
         self.sc = Scanner(conf, self)
+
         self.build()
-        serve_commands(lambda cmd: self.q.put(("cmd", cmd)))
-        root.protocol("WM_DELETE_WINDOW", self.quit)
-        root.bind("<Configure>", self._moved)
-        root.after(100, self.pump)
-        self.log(T("ready"))
-        if not tesseract_ok() and not paddle(): self.state(T("no_tess"), "bad")
-        threading.Thread(target=lambda: (paddle(), self.q.put(("engine", None))), daemon=True).start()
-        if not CODE_RE.match(conf.get("code", "")): self.show_page(2)
-        if os.environ.get("CD_PAGE"): self.show_page(int(os.environ["CD_PAGE"]))
-        if minimized or conf.get("autostart") or "--was-running" in sys.argv:
-            if CODE_RE.match(conf["code"]): root.after(400, self.toggle_run)
-            if minimized and not self.pinned: root.after(200, root.iconify)
+        if not self.demo_mode:
+            serve_commands(lambda cmd: self.q.put(("cmd", cmd)))
 
-    # ------------------------------------------------ Bausteine
-    def F(self, size=10, bold=False): return (self.ff, size, "bold") if bold else (self.ff, size)
+        self.timer = qt["QTimer"](self.win)
+        self.timer.timeout.connect(self.pump)
+        self.timer.start(80)
 
-    def card(self, parent, title=None, pady=(0, 10), accent_top=False):
-        tk = self.tk
-        outer = tk.Frame(parent, bg=C["line"], bd=0); outer.pack(fill="x", pady=pady)
-        if accent_top: tk.Frame(outer, bg=C["acc"], height=1).pack(fill="x", padx=56)
-        inner = tk.Frame(outer, bg=C["panel"], bd=0, padx=16, pady=12); inner.pack(fill="both", expand=True, padx=1, pady=(0 if accent_top else 1, 1))
-        if title: tk.Label(inner, text=title, bg=C["panel"], fg=C["muted"], font=self.F(9, True), anchor="w").pack(fill="x", pady=(0, 8))
-        return inner
-
-    def lbl(self, parent, text, fg=None, size=10, bold=False, wrap=0, **kw):
-        l = self.tk.Label(parent, text=text, bg=parent["bg"], fg=fg or C["text"], font=self.F(size, bold), anchor="w", justify="left", wraplength=wrap or 0, **kw)
-        return l
-
-    def entry(self, parent, value="", mono=False):
-        e = self.tk.Entry(parent, bg=C["panel2"], fg=C["text"], insertbackground=C["text"], relief="flat", highlightthickness=1,
-                          highlightbackground=C["line2"], highlightcolor=C["acc"], font=(self.mono, 13, "bold") if mono else self.F(11))
-        e.insert(0, value)
-        return e
-
-    def button(self, parent, text, cmd, primary=False, w=360, h=44, size=11, icon=None):
-        tk = self.tk
-        cv = tk.Canvas(parent, width=w, height=h, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2")
-        cv.primary = primary; cv.hover = False; cv.text = text; cv.icon = icon
-        def draw():
-            cv.delete("all")
-            if cv.primary: fill = C["acc_hi"] if cv.hover else C["acc"]; fg = "#090a0c"; bd = fill
-            else: fill = C["panel3"] if cv.hover else C["panel2"]; fg = C["acc"] if cv.hover else C["text"]; bd = C["acc"] if cv.hover else C["line2"]
-            self.round_rect(cv, 1, 1, w - 2, h - 2, 10, fill=fill, outline=bd)
-            label = (cv.icon + "  " if cv.icon else "") + cv.text
-            cv.create_text(w / 2, h / 2, text=label, fill=fg, font=self.F(size, True))
-        cv.redraw = draw
-        cv.bind("<Enter>", lambda e: (setattr(cv, "hover", True), draw()))
-        cv.bind("<Leave>", lambda e: (setattr(cv, "hover", False), draw()))
-        cv.bind("<Button-1>", lambda e: cmd())
-        draw(); return cv
-
-    def set_btn(self, cv, text=None, primary=None, icon=None):
-        if text is not None: cv.text = text
-        if primary is not None: cv.primary = primary
-        if icon is not None: cv.icon = icon
-        cv.redraw()
-
-    def toggle(self, parent, text, var, cmd=None):
-        tk = self.tk
-        f = tk.Frame(parent, bg=parent["bg"], cursor="hand2")
-        cv = tk.Canvas(f, width=40, height=22, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2"); cv.pack(side="left")
-        l = tk.Label(f, text=text, bg=parent["bg"], fg=C["text"], font=self.F(10), cursor="hand2"); l.pack(side="left", padx=(10, 0))
-        def draw():
-            cv.delete("all"); on = var.get()
-            self.round_rect(cv, 1, 1, 39, 21, 10, fill=C["acc"] if on else C["line2"], outline="")
-            x = 21 if on else 4
-            cv.create_oval(x, 4, x + 15, 19, fill="#090a0c" if on else C["text"], outline="")
-        def flip(e=None):
-            var.set(not var.get()); draw()
-            if cmd: cmd()
-        for w in (f, cv, l): w.bind("<Button-1>", flip)
-        var.trace_add("write", lambda *a: draw())
-        draw(); return f
-
-    def seg(self, parent, items, sel, cmd, w=360, h=40, size=10, solid=False):
-        tk = self.tk
-        cv = tk.Canvas(parent, width=w, height=h, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2")
-        cv.sel = sel; cv.hov = -1
-        n = len(items); iw = (w - 6) / n
-        def draw():
-            cv.delete("all")
-            self.round_rect(cv, 1, 1, w - 2, h - 2, 10, fill=C["panel"], outline=C["line"])
-            for i, it in enumerate(items):
-                x0 = 3 + i * iw
-                if i == cv.sel:
-                    if solid: self.round_rect(cv, x0 + 1, 4, x0 + iw - 1, h - 4, 7, fill=C["acc"], outline=C["acc"])
-                    else: self.round_rect(cv, x0 + 1, 4, x0 + iw - 1, h - 4, 7, fill=C["panel2"], outline="#5e4924")
-                col = ("#090a0c" if solid else C["acc"]) if i == cv.sel else C["text"] if i == cv.hov else C["muted"]
-                cv.create_text(x0 + iw / 2, h / 2, text=it, fill=col, font=self.F(size, i == cv.sel))
-        def at(x): return max(0, min(n - 1, int((x - 3) // iw)))
-        cv.bind("<Motion>", lambda e: (setattr(cv, "hov", at(e.x)), draw()))
-        cv.bind("<Leave>", lambda e: (setattr(cv, "hov", -1), draw()))
-        def click(e):
-            i = at(e.x)
-            if i != cv.sel: cv.sel = i; draw(); cmd(i)
-        cv.bind("<Button-1>", click)
-        cv.redraw = draw; draw(); return cv
-
-    def icon_btn(self, parent, kind, cmd):
-        """Kleiner Knopf mit gezeichneter Nadel (festpinnen) oder Pfeil (zurück zum großen Fenster)."""
-        tk = self.tk
-        cv = tk.Canvas(parent, width=40, height=30, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2"); cv.hover = False
-        def draw():
-            cv.delete("all")
-            col = C["acc"] if cv.hover else C["text"]
-            self.round_rect(cv, 1, 1, 38, 28, 8, fill=C["panel3"] if cv.hover else C["panel2"], outline=C["acc"] if cv.hover else C["line2"])
-            if kind == "pin":
-                cv.create_polygon(16, 8, 24, 8, 23, 15, 26, 18, 14, 18, 17, 15, fill="", outline=col, width=1.6)
-                cv.create_line(20, 18, 20, 24, fill=col, width=1.6)
+        if not self.demo_mode:
+            self.log(T("ready"))
+            if not tesseract_ok() and not paddle():
+                self.state(T("no_tess"), "bad")
+            threading.Thread(target=lambda: (paddle(), self.q.put(("engine", None))), daemon=True).start()
+            if not CODE_RE.match(conf.get("code", "")):
+                self.show_page(2)
+        if os.environ.get("CD_PAGE"):
+            self.show_page(int(os.environ["CD_PAGE"]))
+        if self.demo_mode:
+            if os.environ.get("CD_DEMO_STATE") == "running":
+                self.sc.running = True
+                self.cur_state = (T("running_hot"), "good")
+                self.last = (18, "Lorville", "15:42")
+                self.logs = [
+                    "15:42:18  " + T("sent_ok", n=18, st="Lorville"),
+                    "15:41:02  " + T("started") + ", " + T("hk_x11") + " " + pretty_key(self.c["scan_key"]),
+                    "15:40:55  " + T("engine_paddle"),
+                ]
+                self.render_state(); self.render_last(); self._sync_logbox()
             else:
-                cv.create_rectangle(12, 9, 28, 21, outline=col, width=1.6)
-                cv.create_line(20, 15, 27, 8, fill=col, width=1.6); cv.create_line(23, 8, 27, 8, 27, 12, fill=col, width=1.6)
-        cv.bind("<Enter>", lambda e: (setattr(cv, "hover", True), draw()))
-        cv.bind("<Leave>", lambda e: (setattr(cv, "hover", False), draw()))
-        cv.bind("<Button-1>", lambda e: cmd())
-        draw(); return cv
+                self.logs = [
+                    "15:53:30  " + T("ready"),
+                    "15:53:29  " + T("engine_paddle"),
+                ]
+                self._sync_logbox()
+            self._set_engine_pill(True)
 
-    @staticmethod
-    def round_rect(cv, x1, y1, x2, y2, r, **kw):
-        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
-        return cv.create_polygon(pts, smooth=True, **kw)
+        if not self.demo_mode and (minimized or conf.get("autostart") or "--was-running" in sys.argv):
+            if CODE_RE.match(conf["code"]):
+                qt["QTimer"].singleShot(400, self.toggle_run)
+            if minimized and not self.pinned:
+                qt["QTimer"].singleShot(200, self.win.showMinimized)
 
-    def dot(self, parent, size=22):
-        cv = self.tk.Canvas(parent, width=size, height=size, bg=parent["bg"], highlightthickness=0, bd=0)
-        return cv
+    # ------------------------------------------------ Hilfs-Bausteine
+    def _card(self, title=None, right_widget=None):
+        qt = self.qt
+        f = qt["QFrame"](); f.setObjectName("card")
+        lay = qt["QVBoxLayout"](f)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        if title or right_widget:
+            hdr = qt["QHBoxLayout"](); hdr.setContentsMargins(0, 0, 0, 2); hdr.setSpacing(8)
+            if title:
+                tl = qt["QLabel"](title.upper()); tl.setObjectName("cardTitle")
+                hdr.addWidget(tl)
+            hdr.addStretch(1)
+            if right_widget:
+                hdr.addWidget(right_widget)
+            lay.addLayout(hdr)
+        return f, lay
 
-    def draw_dot(self, cv, kind):
-        if not cv or not cv.winfo_exists(): return
-        cv.delete("all"); s = int(cv["width"]); col = C.get(kind, C["muted"]) if kind != "muted" else C["dim"]
-        glow = {"good": "#163b28", "warn": "#3d2f18", "bad": "#3d1e22"}.get(kind, "#20252e")
-        cv.create_oval(1, 1, s - 1, s - 1, fill=glow, outline="")
-        m = s * .25; cv.create_oval(m, m, s - m, s - m, fill=col, outline="")
+    def _badge_style(self, kind):
+        if kind == "good": bg, bd, fg = C["good_bg"], C["good_bd"], C["good"]
+        elif kind == "warn": bg, bd, fg = C["warn_bg"], C["warn_bd"], C["warn"]
+        elif kind == "bad": bg, bd, fg = C["bad_bg"], C["bad_bd"], C["bad"]
+        else: bg, bd, fg = C["muted_bg"], C["muted_bd"], C["muted"]
+        return (
+            f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
+            f"border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
+        )
 
-    def scroll_page(self, parent):
-        """Seite mit Scrollleiste, Mausrad geht auch."""
-        tk, ttk = self.tk, self.ttk
-        outer = tk.Frame(parent, bg=C["bg"])
-        cv = tk.Canvas(outer, bg=C["bg"], highlightthickness=0, bd=0, width=self.W - 32 - 14)
-        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
-        inner = tk.Frame(cv, bg=C["bg"])
-        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
-        win = cv.create_window((0, 0), window=inner, anchor="nw")
-        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
-        cv.configure(yscrollcommand=sb.set)
-        cv.pack(side="left", fill="both", expand=True); sb.pack(side="right", fill="y")
-        def wheel(e):
-            d = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
-            cv.yview_scroll(d * 2, "units")
-        for ev in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
-            outer.bind_all(ev, lambda e, c=cv: wheel(e) if self.page_canvas is c else None, add="+")
-        outer.canvas = cv
-        return outer, inner
+    def _open_site(self):
+        try:
+            subprocess.Popen(["xdg-open", self.c.get("url") or "https://sccargodeck.com"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    def _copy_cmd(self):
+        self.qt["QGuiApplication"].clipboard().setText(f"{APP} --scan")
+        if getattr(self, "copy_btn", None):
+            self.copy_btn.setText("✓ " + T("copied"))
+            self.qt["QTimer"].singleShot(1600, lambda: self.copy_btn.setText(T("copy_cmd")) if getattr(self, "copy_btn", None) else None)
 
     # ------------------------------------------------ Aufbau
     def build(self):
-        tk = self.tk
-        if self.body: self.body.destroy()
-        self.body = body = tk.Frame(self.root, bg=C["bg"]); body.pack(fill="both", expand=True)
-        self.full = full = tk.Frame(body, bg=C["bg"], padx=16, pady=14)
-        self.mini = mini = tk.Frame(body, bg=C["bg"], padx=12, pady=10)
-        self.page_canvas = None
+        qt = self.qt
+        Qt = qt["Qt"]
+        root = qt["QWidget"](); root.setObjectName("root")
+        outer = qt["QVBoxLayout"](root); outer.setContentsMargins(0, 0, 0, 0); outer.setSpacing(0)
 
-        # Kopf
-        top = tk.Frame(full, bg=C["bg"]); top.pack(fill="x")
-        # rechte Seite zuerst, sonst drückt der lange Untertitel die Sprachwahl zusammen
-        self.icon_btn(top, "pin", lambda: self.set_pin(True)).pack(side="right")
-        self.seg(top, ["DE", "EN"], 1 if LANG == "en" else 0, lambda i: self.set_lang("en" if i else "de"), w=84, h=30, size=9, solid=True).pack(side="right", padx=8)
-        if self.icon_img: tk.Label(top, image=self.icon_img, bg=C["bg"]).pack(side="left", padx=(0, 10))
-        tt = tk.Frame(top, bg=C["bg"]); tt.pack(side="left")
-        tr = tk.Frame(tt, bg=C["bg"]); tr.pack(anchor="w")
-        tk.Label(tr, text="Cargo", bg=C["bg"], fg=C["text"], font=self.F(14, True)).pack(side="left")
-        tk.Label(tr, text="Deck", bg=C["bg"], fg=C["acc"], font=self.F(14, True)).pack(side="left", padx=(4, 0))
-        tk.Label(tt, text=f"{T('subtitle')} · v{VERSION}", bg=C["bg"], fg=C["muted"], font=self.F(8)).pack(anchor="w")
+        self.mode_stack = qt["QStackedWidget"]()
+        outer.addWidget(self.mode_stack)
 
-        self.nav = self.seg(full, [T("nav_scan"), T("nav_set"), T("nav_help")], self.page, self.show_page, w=self.W - 32, h=40)
-        self.nav.pack(fill="x", pady=(14, 12))
-        self.pages = [self.build_scan(full), self.build_set(full), self.build_help(full)]
-        self.build_mini(mini)
+        # ---- Vollansicht
+        full = qt["QWidget"](); full.setObjectName("page")
+        fl = qt["QVBoxLayout"](full); fl.setContentsMargins(20, 18, 20, 18); fl.setSpacing(0)
+
+        # Kopfzeile
+        hdr = qt["QHBoxLayout"](); hdr.setContentsMargins(0, 0, 0, 0); hdr.setSpacing(10)
+        hdr.addWidget(qt["LogoMark"](38), 0, Qt.AlignVCenter)
+
+        brand = qt["QVBoxLayout"](); brand.setContentsMargins(0, 0, 0, 0); brand.setSpacing(1)
+        b_row = qt["QHBoxLayout"](); b_row.setContentsMargins(0, 0, 0, 0); b_row.setSpacing(4)
+        bl = qt["QLabel"]("Cargo"); bl.setObjectName("brandLeft")
+        br = qt["QLabel"]("Deck"); br.setObjectName("brandRight")
+        b_row.addWidget(bl); b_row.addWidget(br); b_row.addStretch(1)
+        brand.addLayout(b_row)
+        sub = qt["QLabel"](f"{T('subtitle')} · v{VERSION}"); sub.setObjectName("brandSub")
+        brand.addWidget(sub)
+        hdr.addLayout(brand, 1)
+
+        # Sprachwahl DE | EN | FR
+        lang_wrap = qt["QFrame"](); lang_wrap.setObjectName("langWrap")
+        lang_wrap.setFixedHeight(32)
+        ll = qt["QHBoxLayout"](lang_wrap); ll.setContentsMargins(3, 3, 3, 3); ll.setSpacing(2)
+        for code in ("de", "en", "fr"):
+            b = qt["QPushButton"](code.upper()); b.setObjectName("langBtn")
+            b.setFixedSize(32, 24); b.setCursor(Qt.PointingHandCursor)
+            b.setProperty("active", "true" if LANG == code else "false")
+            b.clicked.connect(lambda _=False, lg=code: self.set_lang(lg))
+            ll.addWidget(b)
+        hdr.addWidget(lang_wrap, 0, Qt.AlignVCenter)
+
+        pin_btn = qt["IconButton"]("pin", 34)
+        pin_btn.setToolTip(T("pin_tip"))
+        pin_btn.clicked.connect(lambda: self.set_pin(True))
+        hdr.addWidget(pin_btn, 0, Qt.AlignVCenter)
+        fl.addLayout(hdr)
+        fl.addSpacing(14)
+
+        # 3-Tab-Navigation
+        nav_wrap = qt["QFrame"](); nav_wrap.setObjectName("segWrap")
+        nav_wrap.setFixedHeight(44)
+        nl = qt["QHBoxLayout"](nav_wrap); nl.setContentsMargins(4, 4, 4, 4); nl.setSpacing(4)
+        self.nav_btns = []
+        for idx, key in enumerate(("nav_scan", "nav_set", "nav_help")):
+            b = qt["QPushButton"](T(key)); b.setObjectName("navBtn")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setSizePolicy(qt["QSizePolicy"].Expanding, qt["QSizePolicy"].Expanding)
+            b.clicked.connect(lambda _=False, i=idx: self.show_page(i))
+            nl.addWidget(b, 1)
+            self.nav_btns.append(b)
+        fl.addWidget(nav_wrap)
+        fl.addSpacing(14)
+
+        # Inhaltsseiten
+        self.page_stack = qt["QStackedWidget"]()
+        self.page_stack.addWidget(self.build_scan())
+        self.page_stack.addWidget(self.build_set())
+        self.page_stack.addWidget(self.build_help())
+        fl.addWidget(self.page_stack, 1)
+
+        self.mode_stack.addWidget(full)
+        self.mode_stack.addWidget(self.build_mini())
+
+        self.win.setCentralWidget(root)
         self.show_page(self.page)
         self.apply_pin()
         self.render_state()
-
-    def build_scan(self, full):
-        tk = self.tk
-        p = tk.Frame(full, bg=C["bg"])
-        c = self.card(p, accent_top=True)
-        row = tk.Frame(c, bg=C["panel"]); row.pack(fill="x")
-        self.dot_big = self.dot(row, 22); self.dot_big.pack(side="left", anchor="n", pady=(3, 0))
-        tx = tk.Frame(row, bg=C["panel"]); tx.pack(side="left", fill="x", padx=(10, 0))
-        self.st_title = self.lbl(tx, "", size=13, bold=True); self.st_title.pack(anchor="w")
-        self.st_sub = self.lbl(tx, "", fg=C["muted"], size=9, wrap=290); self.st_sub.pack(anchor="w")
-        self.startbtn = self.button(p, T("start"), self.toggle_run, primary=True, w=self.W - 32, h=54, size=12, icon="▶")
-        self.startbtn.pack(pady=(0, 8))
-        self.button(p, T("scan_now"), lambda: self.sc.trigger("scan"), w=self.W - 32, h=42, size=10).pack(pady=(0, 10))
-        c = self.card(p, T("last_title"))
-        self.last_t = self.lbl(c, T("last_none"), size=12, bold=True); self.last_t.pack(anchor="w")
-        self.last_s = self.lbl(c, "", fg=C["muted"], size=9, wrap=330); self.last_s.pack(anchor="w")
-        c = self.card(p, T("log"), pady=(0, 0))
-        self.logbox = tk.Text(c, height=9, bg=C["panel"], fg=C["muted"], relief="flat", font=(self.mono, 9), wrap="word", highlightthickness=0, bd=0)
-        self.logbox.pack(fill="both", expand=True)
-        for l in self.logs: self.logbox.insert("end", l + "\n")
         self.render_last()
+        self._sync_logbox()
+        self.show_engine()
+
+    def build_scan(self):
+        qt = self.qt; Qt = qt["Qt"]
+        p = qt["QWidget"](); p.setObjectName("page")
+        lay = qt["QVBoxLayout"](p); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(12)
+
+        # Status-Hero-Karte mit 3px linker Statuskante
+        self.hero_card = qt["AccentCard"](C["dim"])
+        hl = qt["QVBoxLayout"](self.hero_card); hl.setContentsMargins(18, 16, 16, 16); hl.setSpacing(10)
+
+        top = qt["QHBoxLayout"](); top.setContentsMargins(0, 0, 0, 0); top.setSpacing(10)
+        self.dot_big = qt["StatusDot"](18)
+        top.addWidget(self.dot_big, 0, Qt.AlignVCenter)
+        self.st_title = qt["QLabel"](""); self.st_title.setObjectName("heroTitle")
+        top.addWidget(self.st_title, 1)
+        self.st_badge = qt["QLabel"](T("badge_idle"))
+        top.addWidget(self.st_badge, 0, Qt.AlignVCenter)
+        hl.addLayout(top)
+
+        self.st_sub = qt["QLabel"](""); self.st_sub.setObjectName("heroSub"); self.st_sub.setWordWrap(True)
+        hl.addWidget(self.st_sub)
+
+        meta = qt["QHBoxLayout"](); meta.setContentsMargins(0, 4, 0, 0); meta.setSpacing(8)
+        kl = qt["QLabel"](T("k_scan")); kl.setObjectName("hint")
+        self.hero_kbd = qt["QLabel"](pretty_key(self.c["scan_key"])); self.hero_kbd.setObjectName("kbd")
+        meta.addWidget(kl); meta.addWidget(self.hero_kbd); meta.addStretch(1)
+        hl.addLayout(meta)
+        lay.addWidget(self.hero_card)
+
+        # Haupt-Buttons
+        self.startbtn = qt["QPushButton"]("▶   " + T("start"))
+        self.startbtn.setObjectName("primaryBtn")
+        self.startbtn.setFixedHeight(48)
+        self.startbtn.setCursor(Qt.PointingHandCursor)
+        self.startbtn.clicked.connect(self.toggle_run)
+        lay.addWidget(self.startbtn)
+
+        scanbtn = qt["QPushButton"](T("scan_now"))
+        scanbtn.setObjectName("secBtn")
+        scanbtn.setFixedHeight(42)
+        scanbtn.setCursor(Qt.PointingHandCursor)
+        scanbtn.clicked.connect(lambda: self.sc.trigger("scan"))
+        lay.addWidget(scanbtn)
+
+        # Letzter Scan
+        site_link = qt["QPushButton"](T("open_site")); site_link.setObjectName("linkBtn")
+        site_link.setCursor(Qt.PointingHandCursor); site_link.clicked.connect(self._open_site)
+        last_card, ll = self._card(T("last_title"), site_link)
+        self.last_t = qt["QLabel"](T("last_none")); self.last_t.setObjectName("lastTitle"); self.last_t.setWordWrap(True)
+        self.last_s = qt["QLabel"](""); self.last_s.setObjectName("lastSub"); self.last_s.setWordWrap(True)
+        self.last_s.hide()
+        ll.addWidget(self.last_t); ll.addWidget(self.last_s)
+        lay.addWidget(last_card)
+
+        # Verlauf + Live-Engine-Pill
+        self.eng_pill = qt["QLabel"](T("engine_load"))
+        self.eng_pill.setStyleSheet(self._badge_style("muted"))
+        log_card, lg = self._card(T("log"), self.eng_pill)
+        self.logbox = qt["QPlainTextEdit"](); self.logbox.setObjectName("logView")
+        self.logbox.setReadOnly(True)
+        self.logbox.setMinimumHeight(140)
+        lg.addWidget(self.logbox, 1)
+        lay.addWidget(log_card, 1)
         return p
 
-    def build_set(self, full):
-        tk, ttk = self.tk, self.ttk
-        outer, p = self.scroll_page(full)
-        c = self.card(p, T("conn_title"))
-        self.lbl(c, T("site"), fg=C["muted"], size=9).pack(anchor="w")
-        self.url = self.entry(c, self.c["url"]); self.url.pack(fill="x", pady=(2, 10), ipady=4)
-        self.lbl(c, T("code_lbl"), fg=C["muted"], size=9).pack(anchor="w")
-        self.code = self.entry(c, self.c["code"], mono=True); self.code.pack(fill="x", pady=(2, 4), ipady=4)
-        self.lbl(c, T("code_hint"), fg=C["dim"], size=8, wrap=320).pack(anchor="w")
-        self.qlbl = self.lbl(c, T("q_code", n=len(self.sc.pending)) if self.sc.pending else "", fg=C["warn"], size=9, bold=True); self.qlbl.pack(anchor="w")
-        for e in (self.url, self.code): e.bind("<FocusOut>", lambda ev: self.apply())
+    def _scroll_wrap(self):
+        qt = self.qt; Qt = qt["Qt"]
+        sa = qt["QScrollArea"]()
+        sa.setWidgetResizable(True)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = qt["QWidget"](); inner.setObjectName("scrollInner")
+        lay = qt["QVBoxLayout"](inner); lay.setContentsMargins(0, 0, 6, 8); lay.setSpacing(12)
+        sa.setWidget(inner)
+        return sa, lay
 
-        c = self.card(p, T("keys_title"))
-        self.keys = {}
-        for name, lbl in (("scan_key", T("k_scan")),):
-            r = tk.Frame(c, bg=C["panel"]); r.pack(fill="x", pady=3)
-            self.lbl(r, lbl, size=10).pack(side="left")
-            self.button(r, T("record"), lambda n=name: self.record(n), w=96, h=30, size=9).pack(side="right")
-            v = tk.StringVar(value=pretty_key(self.c[name])); self.keys[name] = v
-            tk.Label(r, textvariable=v, bg=C["panel2"], fg=C["acc"], font=(self.mono, 10, "bold"), padx=8, pady=4, width=10).pack(side="right", padx=8)
-        self.lbl(c, T("keys_hint"), fg=C["dim"], size=8, wrap=320).pack(anchor="w", pady=(8, 0))
-        tk.Label(c, text=f"{APP} --scan", bg=C["panel2"], fg=C["text"], font=(self.mono, 9), anchor="w", justify="left", padx=8, pady=4).pack(fill="x", pady=(4, 0))
+    def build_set(self):
+        qt = self.qt; Qt = qt["Qt"]
+        sa, lay = self._scroll_wrap()
 
-        c = self.card(p, T("shot"))
-        self.shot = tk.StringVar(value=self.c.get("shot", "auto"))
+        # Verbindung
+        c_conn, cl = self._card(T("conn_title"))
+        l1 = qt["QLabel"](T("site")); l1.setObjectName("fieldLabel")
+        self.url_edit = qt["QLineEdit"](self.c["url"])
+        self.url_edit.editingFinished.connect(self.apply)
+        l2 = qt["QLabel"](T("code_lbl")); l2.setObjectName("fieldLabel")
+        self.code_edit = qt["QLineEdit"](self.c["code"]); self.code_edit.setObjectName("codeEdit")
+        self.code_edit.setMaxLength(16)
+        self.code_edit.setPlaceholderText("XXXX XXXX XXXX")
+        self.code_edit.editingFinished.connect(self.apply)
+        hint = qt["QLabel"](T("code_hint")); hint.setObjectName("hint"); hint.setWordWrap(True)
+        self.qlbl = qt["QLabel"](T("q_code", n=len(self.sc.pending)) if self.sc.pending else "")
+        self.qlbl.setObjectName("queueHint"); self.qlbl.setWordWrap(True)
+        if not self.sc.pending: self.qlbl.hide()
+        cl.addWidget(l1); cl.addWidget(self.url_edit); cl.addSpacing(4)
+        cl.addWidget(l2); cl.addWidget(self.code_edit); cl.addWidget(hint); cl.addWidget(self.qlbl)
+        lay.addWidget(c_conn)
+
+        # Tastenkürzel
+        c_key, kl = self._card(T("keys_title"))
+        kr = qt["QHBoxLayout"](); kr.setSpacing(8)
+        klbl = qt["QLabel"](T("k_scan")); klbl.setStyleSheet("font-size: 13px; color: #f2f4f7;")
+        self.key_pill = qt["QLabel"](pretty_key(self.c["scan_key"])); self.key_pill.setObjectName("kbd")
+        self.rec_btn = qt["QPushButton"](T("record")); self.rec_btn.setObjectName("smallBtn")
+        self.rec_btn.setCursor(Qt.PointingHandCursor)
+        self.rec_btn.clicked.connect(lambda: self.start_record("scan_key"))
+        kr.addWidget(klbl, 1); kr.addWidget(self.key_pill); kr.addWidget(self.rec_btn)
+        kl.addLayout(kr)
+        kh = qt["QLabel"](T("keys_hint")); kh.setObjectName("hint"); kh.setWordWrap(True)
+        kl.addWidget(kh)
+        cmd_row = qt["QHBoxLayout"](); cmd_row.setSpacing(8)
+        cmd_lbl = qt["QLabel"](f"{APP} --scan"); cmd_lbl.setObjectName("cmdBox")
+        self.copy_btn = qt["QPushButton"](T("copy_cmd")); self.copy_btn.setObjectName("smallBtn")
+        self.copy_btn.setCursor(Qt.PointingHandCursor); self.copy_btn.clicked.connect(self._copy_cmd)
+        cmd_row.addWidget(cmd_lbl, 1); cmd_row.addWidget(self.copy_btn)
+        kl.addLayout(cmd_row)
+        lay.addWidget(c_key)
+
+        # Aufnahme & Bildschirm
+        c_shot, sl = self._card(T("shot"))
+        sr = qt["QHBoxLayout"](); sr.setSpacing(8)
+        self.shot_cb = qt["StyledComboBox"]()
         opts = ["auto"] + [mm[0] for mm in SHOT_METHODS if not mm[1] or shutil.which(mm[1])]
-        r = tk.Frame(c, bg=C["panel"]); r.pack(fill="x")
-        cb = ttk.Combobox(r, values=opts, textvariable=self.shot, state="readonly", width=14, font=self.F(10)); cb.pack(side="left")
-        cb.bind("<<ComboboxSelected>>", lambda e: self.apply())
-        self.button(r, T("testshot"), self.test_shot, w=160, h=32, size=9).pack(side="right")
-        mons = monitors(); self.screen = None
+        self.shot_cb.addItems(opts)
+        cur_shot = self.c.get("shot", "auto")
+        if cur_shot in opts: self.shot_cb.setCurrentText(cur_shot)
+        self.shot_cb.currentIndexChanged.connect(lambda _i: self.apply())
+        test_btn = qt["QPushButton"](T("testshot")); test_btn.setObjectName("smallBtn")
+        test_btn.setFixedHeight(34); test_btn.setCursor(Qt.PointingHandCursor)
+        test_btn.clicked.connect(self.test_shot)
+        sr.addWidget(self.shot_cb, 1); sr.addWidget(test_btn)
+        sl.addLayout(sr)
+
+        mons = monitors()
+        self.screen_cb = None; self.scr_names = {}
         if len(mons) > 1:
-            self.lbl(c, T("screen"), fg=C["muted"], size=9).pack(anchor="w", pady=(10, 2))
+            ml = qt["QLabel"](T("screen")); ml.setObjectName("fieldLabel")
+            sl.addSpacing(4); sl.addWidget(ml)
             self.scr_names = {T("scr_auto"): "auto", T("scr_all"): "all"}
-            for m in mons: self.scr_names[f"{m[0]}  ({m[3]} × {m[4]})"] = m[0]
+            for m in mons:
+                self.scr_names[f"{m[0]}  ({m[3]} × {m[4]})"] = m[0]
+            self.screen_cb = qt["StyledComboBox"]()
+            self.screen_cb.addItems(list(self.scr_names.keys()))
             cur = next((k for k, v in self.scr_names.items() if v == self.c.get("screen", "auto")), T("scr_auto"))
-            self.screen = tk.StringVar(value=cur)
-            cb = ttk.Combobox(c, values=list(self.scr_names), textvariable=self.screen, state="readonly", font=self.F(10)); cb.pack(fill="x")
-            cb.bind("<<ComboboxSelected>>", lambda e: self.apply())
+            self.screen_cb.setCurrentText(cur)
+            self.screen_cb.currentIndexChanged.connect(lambda _i: self.apply())
+            sl.addWidget(self.screen_cb)
+        lay.addWidget(c_shot)
 
-        c = self.card(p, T("opt_title"))
-        self.sounds = tk.BooleanVar(value=self.c["sounds"]); self.notif = tk.BooleanVar(value=self.c["notify"])
-        self.autost = tk.BooleanVar(value=self.c["autostart"]); self.topm = tk.BooleanVar(value=self.c.get("topmost", False))
-        for txt, var in ((T("sounds"), self.sounds), (T("notify"), self.notif), (T("autostart"), self.autost), (T("topmost"), self.topm)):
-            self.toggle(c, txt, var, self.apply).pack(anchor="w", pady=4)
+        # Optionen
+        c_opt, ol = self._card(T("opt_title"))
+        ol.setSpacing(10)
+        self.toggles = {}
+        rows = [
+            ("sounds", T("sounds"), self.c["sounds"]),
+            ("notify", T("notify"), self.c["notify"]),
+            ("autostart", T("autostart"), self.c["autostart"]),
+            ("topmost", T("topmost"), self.c.get("topmost", False)),
+        ]
+        for idx, (key, label, val) in enumerate(rows):
+            if idx > 0:
+                div = qt["QFrame"](); div.setObjectName("divider"); ol.addWidget(div)
+            r = qt["QHBoxLayout"](); r.setSpacing(10)
+            tl = qt["QLabel"](label); tl.setStyleSheet("font-size: 12.5px; color: #f2f4f7;")
+            sw = qt["ToggleSwitch"](val)
+            sw.toggled.connect(lambda _v: self.apply())
+            self.toggles[key] = sw
+            r.addWidget(tl, 1); r.addWidget(sw)
+            ol.addLayout(r)
+        lay.addWidget(c_opt)
 
-        c = self.card(p, T("engine_title"))
-        self.engine_l = self.lbl(c, T("engine_load"), fg=C["muted"], size=9, wrap=320); self.engine_l.pack(anchor="w")
-        self.show_engine()
-        return outer
+        # Texterkennung
+        c_eng, el = self._card(T("engine_title"))
+        er = qt["QHBoxLayout"](); er.setSpacing(10)
+        self.eng_dot = qt["StatusDot"](14)
+        self.engine_l = qt["QLabel"](T("engine_load")); self.engine_l.setWordWrap(True)
+        self.engine_l.setStyleSheet("font-size: 12px; color: #98a0b0;")
+        er.addWidget(self.eng_dot, 0, Qt.AlignTop); er.addWidget(self.engine_l, 1)
+        el.addLayout(er)
+        lay.addWidget(c_eng)
+        lay.addStretch(1)
+        return sa
 
-    def build_help(self, full):
-        tk = self.tk
-        outer, p = self.scroll_page(full)
-        self.lbl(p, T("help_title"), size=13, bold=True).pack(anchor="w", pady=(0, 10))
+    def build_help(self):
+        qt = self.qt; Qt = qt["Qt"]
+        sa, lay = self._scroll_wrap()
+        head = qt["QLabel"](T("help_title")); head.setObjectName("guideHead")
+        lay.addWidget(head)
+
         steps = [("h1_t", "h1"), ("h2_t", "h2"), ("h3_t", "h3"), ("h4_t", "h4"), ("h5_t", "h5")]
-        for i, (t, d) in enumerate(steps):
-            c = self.card(p, accent_top=True)
-            r = tk.Frame(c, bg=C["panel"]); r.pack(fill="x")
-            n = tk.Canvas(r, width=28, height=28, bg=C["panel"], highlightthickness=0); n.pack(side="left", anchor="n")
-            n.create_oval(1, 1, 27, 27, fill=C["acc"], outline=""); n.create_text(14, 14, text=str(i + 1), fill="#090a0c", font=self.F(11, True))
-            tx = tk.Frame(r, bg=C["panel"]); tx.pack(side="left", fill="x", padx=(12, 0))
-            self.lbl(tx, T(t), size=10, bold=True).pack(anchor="w")
-            self.lbl(tx, T(d, k=pretty_key(self.c["scan_key"])), fg=C["muted"], size=9, wrap=280).pack(anchor="w")
-        c = self.card(p, T("tips_title"))
-        for tk_ in ("tip1", "tip5", "tip2", "tip3", "tip4"):
-            r = tk.Frame(c, bg=C["panel"]); r.pack(fill="x", pady=3)
-            tk.Label(r, text="•", bg=C["panel"], fg=C["acc"], font=self.F(11, True)).pack(side="left", anchor="n")
-            self.lbl(r, T(tk_), fg=C["muted"], size=9, wrap=300).pack(side="left", padx=(6, 0))
-        def site():
-            try: subprocess.Popen(["xdg-open", self.c.get("url") or "https://sccargodeck.com"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception: pass
-        self.button(p, T("open_site"), site, primary=True, w=self.W - 52, h=40, size=10).pack(pady=(4, 16))
-        return outer
+        for i, (tk_, dk_) in enumerate(steps, 1):
+            card = qt["QFrame"](); card.setObjectName("card")
+            cl = qt["QHBoxLayout"](card); cl.setContentsMargins(14, 14, 16, 14); cl.setSpacing(12)
+            cl.addWidget(qt["StepBadge"](i), 0, Qt.AlignTop)
+            tx = qt["QVBoxLayout"](); tx.setSpacing(4)
+            tt = qt["QLabel"](T(tk_)); tt.setObjectName("stepTitle")
+            dd = qt["QLabel"](T(dk_, k=pretty_key(self.c["scan_key"]))); dd.setObjectName("stepBody"); dd.setWordWrap(True)
+            tx.addWidget(tt); tx.addWidget(dd)
+            cl.addLayout(tx, 1)
+            lay.addWidget(card)
 
-    def build_mini(self, m):
-        tk = self.tk
-        r = tk.Frame(m, bg=C["bg"]); r.pack(fill="x")
-        self.dot_mini = self.dot(r, 20); self.dot_mini.pack(side="left", anchor="n", pady=(2, 0))
-        tx = tk.Frame(r, bg=C["bg"]); tx.pack(side="left", fill="x", padx=(8, 0))
-        self.mini_t = self.lbl(tx, "", size=11, bold=True); self.mini_t.pack(anchor="w")
-        self.mini_s = self.lbl(tx, "", fg=C["muted"], size=8, wrap=210); self.mini_s.pack(anchor="w")
-        self.icon_btn(r, "unpin", lambda: self.set_pin(False)).pack(side="right", anchor="n")
-        b = tk.Frame(m, bg=C["bg"]); b.pack(fill="x", pady=(10, 6))
-        self.button(b, T("k_scan"), lambda: self.sc.trigger("scan"), primary=True, w=272, h=42, size=10).pack(side="left")
-        self.mini_last = self.lbl(m, T("last_none"), fg=C["muted"], size=8, wrap=270); self.mini_last.pack(anchor="w")
+        tips, tl = self._card(T("tips_title"))
+        for key in ("tip1", "tip5", "tip2", "tip3", "tip4"):
+            r = qt["QHBoxLayout"](); r.setSpacing(8)
+            dot = qt["QLabel"]("•"); dot.setStyleSheet("color: #e2a84b; font-size: 14px; font-weight: 700;")
+            txt = qt["QLabel"](T(key)); txt.setObjectName("stepBody"); txt.setWordWrap(True)
+            r.addWidget(dot, 0, Qt.AlignTop); r.addWidget(txt, 1)
+            tl.addLayout(r)
+        lay.addWidget(tips)
 
-    # ------------------------------------------------ Seiten und Fenster
+        btn = qt["QPushButton"](T("open_site")); btn.setObjectName("primaryBtn")
+        btn.setFixedHeight(44); btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(self._open_site)
+        lay.addWidget(btn)
+        lay.addStretch(1)
+        return sa
+
+    def build_mini(self):
+        qt = self.qt; Qt = qt["Qt"]
+        wrap = qt["QWidget"](); wrap.setObjectName("page")
+        wl = qt["QVBoxLayout"](wrap); wl.setContentsMargins(10, 10, 10, 10); wl.setSpacing(0)
+
+        self.mini_card = qt["AccentCard"](C["dim"], radius=12)
+        ml = qt["QVBoxLayout"](self.mini_card); ml.setContentsMargins(16, 12, 14, 12); ml.setSpacing(10)
+
+        top = qt["QHBoxLayout"](); top.setSpacing(9)
+        self.dot_mini = qt["StatusDot"](16)
+        top.addWidget(self.dot_mini, 0, Qt.AlignTop)
+        tx = qt["QVBoxLayout"](); tx.setSpacing(1)
+        self.mini_t = qt["QLabel"](""); self.mini_t.setStyleSheet("font-size: 14px; font-weight: 700; color: #f2f4f7;")
+        self.mini_s = qt["QLabel"](""); self.mini_s.setStyleSheet("font-size: 11px; color: #98a0b0;"); self.mini_s.setWordWrap(True)
+        tx.addWidget(self.mini_t); tx.addWidget(self.mini_s)
+        top.addLayout(tx, 1)
+        unpin = qt["IconButton"]("unpin", 32)
+        unpin.setToolTip(T("unpin_tip"))
+        unpin.clicked.connect(lambda: self.set_pin(False))
+        top.addWidget(unpin, 0, Qt.AlignTop)
+        ml.addLayout(top)
+
+        btn = qt["QPushButton"](T("scan_now")); btn.setObjectName("primaryBtn")
+        btn.setFixedHeight(40); btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(lambda: self.sc.trigger("scan"))
+        ml.addWidget(btn)
+
+        self.mini_last = qt["QLabel"](T("last_none")); self.mini_last.setObjectName("hint")
+        ml.addWidget(self.mini_last)
+        wl.addWidget(self.mini_card)
+        return wrap
+
+    # ------------------------------------------------ Seiten & Fenster
     def show_page(self, i):
         self.page = i
-        if getattr(self, "nav", None) and self.nav.sel != i: self.nav.sel = i; self.nav.redraw()
-        for n, pg in enumerate(getattr(self, "pages", [])):
-            if n == i: pg.pack(fill="both", expand=True)
-            else: pg.pack_forget()
-        self.page_canvas = getattr(self.pages[i], "canvas", None) if getattr(self, "pages", None) else None
+        self.page_stack.setCurrentIndex(i)
+        for idx, b in enumerate(self.nav_btns):
+            b.setProperty("active", "true" if idx == i else "false")
+            b.style().unpolish(b); b.style().polish(b)
+
+    def _set_topmost(self, on):
+        Qt = self.qt["Qt"]
+        cur = bool(self.win.windowFlags() & Qt.WindowStaysOnTopHint)
+        if cur != bool(on):
+            self.win.setWindowFlag(Qt.WindowStaysOnTopHint, bool(on))
+            if self.win.isVisible():
+                self.win.show()
 
     def apply_pin(self):
-        r = self.root
         if self.pinned:
-            self.full.pack_forget(); self.mini.pack(fill="both", expand=True)
+            self.mode_stack.setCurrentIndex(1)
+            self.win.setMinimumSize(self.MW, self.MH)
+            self.win.setMaximumSize(self.MW, self.MH)
+            self.win.resize(self.MW, self.MH)
             x, y = self.c.get("pin_x", -1), self.c.get("pin_y", -1)
-            if x is None or x < 0: x = r.winfo_screenwidth() - self.MW - 24; y = r.winfo_screenheight() - self.MH - 80
-            r.geometry(f"{self.MW}x{self.MH}+{x}+{y}")
-            try: r.attributes("-topmost", True)
-            except Exception: pass
+            if not self.demo_mode and x is not None and x >= 0 and y >= 0:
+                self.win.move(x, y)
+            self._set_topmost(True)
         else:
-            self.mini.pack_forget(); self.full.pack(fill="both", expand=True)
-            r.geometry(f"{self.W}x{self.H}")
-            try: r.attributes("-topmost", bool(self.c.get("topmost", False)))
-            except Exception: pass
+            self.mode_stack.setCurrentIndex(0)
+            self.win.setMinimumSize(444, 680)
+            self.win.setMaximumSize(560, 960)
+            self.win.resize(self.W, self.H)
+            self._set_topmost(bool(self.c.get("topmost", False)))
 
     def set_pin(self, on):
         self.pinned = on; self.c["pinned"] = on; self.save(); self.apply_pin()
 
-    def _moved(self, e):
-        if e.widget is self.root and self.pinned:
-            self.c["pin_x"], self.c["pin_y"] = self.root.winfo_x(), self.root.winfo_y()
+    def on_moved(self):
+        if self.pinned and not self.demo_mode:
+            p = self.win.pos()
+            self.c["pin_x"], self.c["pin_y"] = p.x(), p.y()
 
     # ------------------------------------------------ Zustand
     def log(self, t): self.q.put(("log", t))
@@ -1532,27 +2035,62 @@ class App:
         return ""
 
     def render_state(self):
-        t, kind = self.cur_state; sub = self.sub_text(kind)
-        for w, v in ((getattr(self, "st_title", None), t), (getattr(self, "mini_t", None), t), (getattr(self, "st_sub", None), sub), (getattr(self, "mini_s", None), sub)):
-            if w and w.winfo_exists(): w.config(text=v)
-        for w in (getattr(self, "st_title", None), getattr(self, "mini_t", None)):
-            if w and w.winfo_exists(): w.config(fg=C["text"] if kind in ("muted", "good") else C.get(kind, C["text"]))
-        self.draw_dot(getattr(self, "dot_big", None), kind); self.draw_dot(getattr(self, "dot_mini", None), kind)
-        if getattr(self, "startbtn", None): self.set_btn(self.startbtn, T("stop") if self.sc.running else T("start"), primary=not self.sc.running, icon="■" if self.sc.running else "▶")
+        t, kind = self.cur_state
+        sub = self.sub_text(kind)
+        col = C["text"] if kind in ("muted", "good") else C.get(kind, C["text"])
+        accent = C.get(kind, C["dim"]) if kind != "muted" else C["dim"]
+        badge_txt = T("badge_live" if kind == "good" else "badge_busy" if kind == "warn" else "badge_err" if kind == "bad" else "badge_idle")
+
+        self.st_title.setText(t); self.st_title.setStyleSheet(f"font-size: 17px; font-weight: 700; color: {col};")
+        self.st_sub.setText(sub); self.st_sub.setVisible(bool(sub))
+        self.st_badge.setText(badge_txt); self.st_badge.setStyleSheet(self._badge_style(kind))
+        self.hero_card.set_accent(accent); self.dot_big.set_kind(kind)
+        self.hero_kbd.setText(pretty_key(self.c["scan_key"]))
+
+        self.mini_t.setText(t); self.mini_t.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {col};")
+        self.mini_s.setText(sub); self.mini_s.setVisible(bool(sub))
+        self.mini_card.set_accent(accent); self.dot_mini.set_kind(kind)
+
+        if self.sc.running:
+            self.startbtn.setText("■   " + T("stop"))
+            self.startbtn.setObjectName("stopBtn")
+        else:
+            self.startbtn.setText("▶   " + T("start"))
+            self.startbtn.setObjectName("primaryBtn")
+        self.startbtn.style().unpolish(self.startbtn); self.startbtn.style().polish(self.startbtn)
 
     def render_last(self):
-        if not self.last: return
+        if not self.last:
+            self.last_t.setText(T("last_none"))
+            self.last_s.setText(""); self.last_s.hide()
+            self.mini_last.setText(T("last_none"))
+            return
         n, st, t = self.last
-        title = T("last_ok", n=n, t=t) + (f", {st}" if st else "")
-        for w, v in ((getattr(self, "last_t", None), title), (getattr(self, "last_s", None), T("last_look")), (getattr(self, "mini_last", None), title)):
-            if w and w.winfo_exists(): w.config(text=v)
+        title = T("last_ok", n=n, t=t) + (f" · {st}" if st else "")
+        self.last_t.setText(title)
+        self.last_s.setText(T("last_look")); self.last_s.show()
+        self.mini_last.setText(title)
+
+    def _set_engine_pill(self, is_paddle, err=None):
+        if is_paddle:
+            self.eng_pill.setText("● PaddleOCR"); self.eng_pill.setStyleSheet(self._badge_style("good"))
+            self.eng_dot.set_kind("good")
+            self.engine_l.setText(T("engine_paddle_s")); self.engine_l.setStyleSheet("font-size: 12px; color: #38c97a;")
+        elif err:
+            self.eng_pill.setText("● Tesseract"); self.eng_pill.setStyleSheet(self._badge_style("warn"))
+            self.eng_dot.set_kind("warn")
+            self.engine_l.setText(T("engine_tess_s") + f" ({err})"); self.engine_l.setStyleSheet("font-size: 12px; color: #e2a84b;")
+        else:
+            self.eng_pill.setText(T("engine_load")); self.eng_pill.setStyleSheet(self._badge_style("muted"))
+            self.eng_dot.set_kind("muted")
+            self.engine_l.setText(T("engine_load")); self.engine_l.setStyleSheet("font-size: 12px; color: #98a0b0;")
 
     def show_engine(self):
-        l = getattr(self, "engine_l", None)
-        if not l or not l.winfo_exists(): return
-        if _paddle: l.config(text=T("engine_paddle_s"), fg=C["good"])
-        elif _paddle_err: l.config(text=T("engine_tess_s") + f" ({_paddle_err})", fg=C["warn"])
-        else: l.config(text=T("engine_load"), fg=C["muted"])
+        if self.demo_mode: return
+        self._set_engine_pill(bool(_paddle), _paddle_err)
+
+    def _sync_logbox(self):
+        self.logbox.setPlainText("\n".join(self.logs))
 
     def pump(self):
         try:
@@ -1561,52 +2099,57 @@ class App:
                 if kind == "log":
                     line = time.strftime("%H:%M:%S  ") + v
                     self.logs.insert(0, line); del self.logs[80:]
-                    if self.logbox.winfo_exists(): self.logbox.insert("1.0", line + "\n"); self.logbox.delete("80.0", "end")
+                    self._sync_logbox()
                 elif kind == "state":
                     self.cur_state = v; self.render_state()
                 elif kind == "last":
                     self.last = (v[0], v[1], time.strftime("%H:%M")); self.render_last()
-                elif kind == "engine": self.show_engine()
+                elif kind == "engine":
+                    self.show_engine()
                 elif kind == "mode":
                     if self.sc.running: self.sc.show_running()
                 elif kind == "keys":
-                    self.keys["scan_key"].set(pretty_key(self.c["scan_key"]))
+                    self.key_pill.setText(pretty_key(self.c["scan_key"]))
+                    self.hero_kbd.setText(pretty_key(self.c["scan_key"]))
                     self.save()
-                elif kind == "running": self.render_state()
+                elif kind == "running":
+                    self.render_state()
                 elif kind == "queue":
-                    l = getattr(self, "qlbl", None)
-                    if l and l.winfo_exists(): l.config(text=T("q_code", n=v) if v else "")
-                    ls = getattr(self, "last_s", None)
-                    if v and ls and ls.winfo_exists(): ls.config(text=T("q_sub"))
+                    self.qlbl.setText(T("q_code", n=v) if v else "")
+                    self.qlbl.setVisible(bool(v))
+                    if v:
+                        self.last_s.setText(T("q_sub")); self.last_s.show()
                 elif kind == "popup":
-                    # Fenster zeigen und nach vorne holen, ohne es dauerhaft oben zu halten
-                    self.root.deiconify(); self.root.lift()
-                    try:
-                        self.root.attributes("-topmost", True)
-                        self.root.after(1500, lambda: self.root.attributes("-topmost", bool(self.c.get("topmost") or self.c.get("pinned"))))
-                    except Exception: pass
+                    self.win.showNormal(); self.win.raise_(); self.win.activateWindow()
+                    self._set_topmost(True)
+                    self.qt["QTimer"].singleShot(1500, lambda: self._set_topmost(bool(self.c.get("topmost") or self.c.get("pinned"))))
                 elif kind == "show":
-                    self.root.deiconify(); self.root.lift()
+                    self.win.showNormal(); self.win.raise_(); self.win.activateWindow()
                 elif kind == "cmd":
                     if v == "scan": self.sc.trigger(v)
-                    elif v == "show": self.root.deiconify(); self.root.lift()
-        except queue.Empty: pass
-        self.root.after(80, self.pump)
+                    elif v == "show": self.win.showNormal(); self.win.raise_(); self.win.activateWindow()
+        except queue.Empty:
+            pass
 
     # ------------------------------------------------ Einstellungen
     def read(self):
-        self.c["url"] = self.url.get().strip().rstrip("/")
-        self.c["code"] = self.code.get().strip().upper().replace(" ", "")
+        self.c["url"] = self.url_edit.text().strip().rstrip("/")
+        code = self.code_edit.text().strip().upper().replace(" ", "")
+        self.c["code"] = code
+        if self.code_edit.text() != code:
+            self.code_edit.setText(code)
         self.c["mode"] = "hotkey"
-        self.c["sounds"] = self.sounds.get(); self.c["notify"] = self.notif.get(); self.c["autostart"] = self.autost.get()
-        self.c["topmost"] = self.topm.get()
+        for k in ("sounds", "notify", "autostart", "topmost"):
+            self.c[k] = self.toggles[k].isChecked()
         if not self.pinned:
-            try: self.root.attributes("-topmost", self.c["topmost"])
-            except Exception: pass
-        self.c["shot"] = self.shot.get() or "auto"; self.c["lang"] = LANG
-        if self.screen is not None: self.c["screen"] = self.scr_names.get(self.screen.get(), "auto")
+            self._set_topmost(self.c["topmost"])
+        self.c["shot"] = self.shot_cb.currentText() or "auto"
+        self.c["lang"] = LANG
+        if self.screen_cb is not None:
+            self.c["screen"] = self.scr_names.get(self.screen_cb.currentText(), "auto")
 
     def save(self):
+        if self.demo_mode: return
         try: save_conf(self.c)
         except Exception as e: self.log(str(e))
 
@@ -1615,72 +2158,118 @@ class App:
         if self.sc.running:
             self.sc.show_running()
             self.sc.hot.start(self.c["scan_key"], self.c["auto_key"])
-            # Portal nur neu anmelden, wenn sich die Tasten geändert haben, sonst fragt das System jedes Mal
             keys = (self.c["scan_key"], self.c["auto_key"])
             if os.environ.get("WAYLAND_DISPLAY") and keys != self.sc.portal_keys:
                 if self.sc.portal.start(*keys): self.sc.portal_keys = keys; self.log(T("hk_portal_wait"))
-        else: self.render_state()
+        else:
+            self.render_state()
 
     def toggle_run(self):
         self.read(); self.save()
         if self.sc.running: self.sc.stop()
         else:
-            if not self.sc.start(): self.show_page(1) if not self.pinned else None
+            if not self.sc.start() and not self.pinned:
+                self.show_page(1)
 
     def test_shot(self):
         self.read()
         def go():
             try:
                 forget_monitor()
-                im, how = screenshot(self.c["shot"], self.c.get("screen", "auto")); self.log(T("shot_ok", m=how, w=im.width, h=im.height))
-                out = os.path.join(os.path.expanduser("~"), "cargodeck-screenshot-test.png"); im.save(out); self.log(T("shot_saved", p=out))
-            except Exception as e: self.log(str(e))
+                im, how = screenshot(self.c["shot"], self.c.get("screen", "auto"))
+                self.log(T("shot_ok", m=how, w=im.width, h=im.height))
+                out = os.path.join(os.path.expanduser("~"), "cargodeck-screenshot-test.png")
+                im.save(out); self.log(T("shot_saved", p=out))
+            except Exception as e:
+                self.log(str(e))
         threading.Thread(target=go, daemon=True).start()
 
-    def record(self, name):
-        """Nächste Tastenkombination im Fenster aufnehmen, im Format von pynput."""
-        self.keys[name].set(T("press"))
-        mods = {"Control_L": "<ctrl>", "Control_R": "<ctrl>", "Alt_L": "<alt>", "Alt_R": "<alt>", "Shift_L": "<shift>", "Shift_R": "<shift>", "Super_L": "<cmd>", "Super_R": "<cmd>"}
+    def start_record(self, name):
+        self.recording = name
+        self.key_pill.setText(T("press"))
+        self.win.setFocus()
+
+    def handle_record_key(self, e):
+        if not self.recording:
+            return False
+        Qt = self.qt["Qt"]
+        k = e.key()
+        if k in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_AltGr, Qt.Key_unknown):
+            return True
+        if k == Qt.Key_Escape:
+            self.key_pill.setText(pretty_key(self.c[self.recording]))
+            self.recording = None
+            return True
+        mods = e.modifiers()
         held = []
-        def down(e):
-            if e.keysym in mods:
-                if mods[e.keysym] not in held: held.append(mods[e.keysym])
-                return "break"
-            special = {"Return": "<enter>", "space": "<space>", "Tab": "<tab>", "Escape": "<esc>", "BackSpace": "<backspace>", "Insert": "<insert>", "Delete": "<delete>",
-                       "Home": "<home>", "End": "<end>", "Prior": "<page_up>", "Next": "<page_down>", "Up": "<up>", "Down": "<down>", "Left": "<left>", "Right": "<right>"}
-            if re.fullmatch(r"F\d+", e.keysym): key = "<" + e.keysym.lower() + ">"
-            elif e.keysym in special: key = special[e.keysym]
-            elif e.char and e.char.isprintable() and len(e.char) == 1 and e.char != " ": key = e.char.lower()
-            # mit Strg liefert Tk ein Steuerzeichen, dann das Zeichen der Taste selbst nehmen
-            elif 32 < e.keysym_num < 256: key = chr(e.keysym_num).lower()
-            elif len(e.keysym) == 1: key = e.keysym.lower()
-            else: return "break"
-            if re.fullmatch(r"<f\d+>", key) or held:
-                combo = "+".join(held + [key]); self.c[name] = combo; self.keys[name].set(pretty_key(combo))
-                self.root.unbind("<KeyPress>"); self.apply()
-            return "break"
-        self.root.bind("<KeyPress>", down); self.root.focus_force()
+        if mods & Qt.ControlModifier: held.append("<ctrl>")
+        if mods & Qt.AltModifier: held.append("<alt>")
+        if mods & Qt.ShiftModifier: held.append("<shift>")
+        if mods & Qt.MetaModifier: held.append("<cmd>")
+
+        special = {
+            Qt.Key_Return: "<enter>", Qt.Key_Enter: "<enter>", Qt.Key_Space: "<space>", Qt.Key_Tab: "<tab>",
+            Qt.Key_Backspace: "<backspace>", Qt.Key_Insert: "<insert>", Qt.Key_Delete: "<delete>",
+            Qt.Key_Home: "<home>", Qt.Key_End: "<end>", Qt.Key_PageUp: "<page_up>", Qt.Key_PageDown: "<page_down>",
+            Qt.Key_Up: "<up>", Qt.Key_Down: "<down>", Qt.Key_Left: "<left>", Qt.Key_Right: "<right>",
+        }
+        if Qt.Key_F1 <= k <= Qt.Key_F24:
+            key = f"<f{k - Qt.Key_F1 + 1}>"
+        elif k in special:
+            key = special[k]
+        else:
+            txt = e.text()
+            if txt and len(txt) == 1 and txt.isprintable() and txt != " " and ord(txt) >= 32:
+                key = txt.lower()
+            else:
+                seq = self.qt["QKeySequence"](k).toString().lower()
+                if len(seq) == 1 and seq.isprintable():
+                    key = seq
+                else:
+                    return True
+        if re.fullmatch(r"<f\d+>", key) or held:
+            combo = "+".join(held + [key])
+            name = self.recording
+            self.recording = None
+            self.c[name] = combo
+            self.key_pill.setText(pretty_key(combo))
+            self.hero_kbd.setText(pretty_key(combo))
+            self.apply()
+        return True
 
     def set_lang(self, lang):
         """Sprache sofort umstellen, ohne Neustart. Einstellungen und Verlauf bleiben."""
         global LANG
+        if lang == LANG: return
         try: self.read()
         except Exception: pass
         LANG = lang; self.c["lang"] = lang; self.save()
-        self.root.title(T("title"))
+        self.win.setWindowTitle(T("title"))
         if self.sc.running: self.sc.show_running()
-        elif self.cur_state[1] == "muted": self.cur_state = (T("stopped") if self.cur_state[0] in (TEXT["stopped"][0], TEXT["stopped"][1]) else T("ready"), "muted")
+        elif self.cur_state[1] == "muted":
+            self.cur_state = (T("stopped") if self.cur_state[0] in TEXT["stopped"] else T("ready"), "muted")
         self.build()
 
     def quit(self):
         try: self.read(); self.save()
         except Exception: pass
         self.sc.hot.stop(); self.sc.portal.stop()
-        try: os.remove(SOCK)
-        except Exception: pass
-        self.root.destroy(); os._exit(0)
+        if not self.demo_mode:
+            try: os.remove(SOCK)
+            except Exception: pass
+        os._exit(0)
 
-    def run(self): self.root.mainloop()
+    def run(self):
+        self.win.show()
+        shot_out = os.environ.get("CD_SCREENSHOT")
+        if shot_out:
+            def snap():
+                self.qapp.processEvents()
+                pix = self.win.grab()
+                pix.save(shot_out)
+                self.qapp.quit()
+            self.qt["QTimer"].singleShot(180, snap)
+        sys.exit(self.qapp.exec())
 
 # ---------------------------------------------------------------- Start
 def main():
@@ -1702,13 +2291,23 @@ def main():
     if "--shot-test" in args:
         im, how = screenshot(); print(how, im.size); return
     conf = load_conf()
-    LANG = conf.get("lang") or ("de" if os.environ.get("LANG", "").lower().startswith("de") else "en")
-    # nur eine Instanz, eine zweite holt das Fenster nach vorne
-    if send_command("show"): print(T("already")); return
+    env_lang = os.environ.get("CD_LANG") or conf.get("lang")
+    if env_lang in ("de", "en", "fr"):
+        LANG = env_lang
+    else:
+        sys_l = os.environ.get("LANG", "").lower()
+        LANG = "de" if sys_l.startswith("de") else "fr" if sys_l.startswith("fr") else "en"
+    if not os.environ.get("CD_SCREENSHOT"):
+        # nur eine Instanz, eine zweite holt das Fenster nach vorne
+        if send_command("show"): print(T("already")); return
     try:
         import PIL  # noqa: F401
     except ImportError:
         print("Pillow fehlt / is missing: sudo apt install python3-pil  (oder / or: pip install --user pillow)"); sys.exit(1)
+    try:
+        import PySide6  # noqa: F401
+    except ImportError:
+        print("PySide6 fehlt / is missing: install.sh ausführen oder pip install --user PySide6"); sys.exit(1)
     App(conf, minimized="--minimized" in args).run()
 
 if __name__ == "__main__":

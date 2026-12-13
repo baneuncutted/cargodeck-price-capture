@@ -13,30 +13,40 @@ warn(){ printf '\033[1;33m%s\033[0m\n' "$*"; }
 
 say "Cargo Deck Price Capture, Installation"
 
-# ---- Pakete: Python mit Tk, Pillow, Tesseract mit Englisch, Meldungen
+# ---- Pakete: Python mit Qt 6 (PySide6), Pillow, Tesseract mit Englisch, Meldungen
 SUDO=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null && SUDO=sudo
 if command -v apt-get >/dev/null; then
   $SUDO apt-get update -qq || true
-  $SUDO apt-get install -y python3 python3-tk python3-pil tesseract-ocr tesseract-ocr-eng libnotify-bin
+  $SUDO apt-get install -y python3 python3-pil tesseract-ocr tesseract-ocr-eng libnotify-bin
+  $SUDO apt-get install -y python3-pyside6.qtwidgets python3-pyside6.qtgui python3-pyside6.qtcore 2>/dev/null || true
   $SUDO apt-get install -y python3-jeepney python3-xlib python3-numpy 2>/dev/null || true
   $SUDO apt-get install -y python3-pynput 2>/dev/null || true
 elif command -v dnf >/dev/null; then
-  $SUDO dnf install -y python3 python3-tkinter python3-pillow tesseract tesseract-langpack-eng libnotify
+  $SUDO dnf install -y python3 python3-pillow tesseract tesseract-langpack-eng libnotify
+  $SUDO dnf install -y python3-pyside6 2>/dev/null || true
   $SUDO dnf install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
   $SUDO dnf install -y python3-pynput 2>/dev/null || true
 elif command -v pacman >/dev/null; then
-  $SUDO pacman -S --needed --noconfirm python tk python-pillow tesseract tesseract-data-eng libnotify
+  $SUDO pacman -S --needed --noconfirm python python-pillow tesseract tesseract-data-eng libnotify
+  $SUDO pacman -S --needed --noconfirm pyside6 2>/dev/null || true
   $SUDO pacman -S --needed --noconfirm python-jeepney python-xlib python-numpy python-onnxruntime 2>/dev/null || true
   $SUDO pacman -S --needed --noconfirm python-pynput 2>/dev/null || true
 elif command -v zypper >/dev/null; then
-  $SUDO zypper install -y python3 python3-tk python3-Pillow tesseract-ocr tesseract-ocr-traineddata-english libnotify-tools
+  $SUDO zypper install -y python3 python3-Pillow tesseract-ocr tesseract-ocr-traineddata-english libnotify-tools
+  $SUDO zypper install -y python3-pyside6 2>/dev/null || true
   $SUDO zypper install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
   $SUDO zypper install -y python3-pynput 2>/dev/null || true
 else
-  warn "Paketverwaltung nicht erkannt. Bitte selbst installieren: python3, tkinter, Pillow, tesseract (mit Englisch), notify-send"
+  warn "Paketverwaltung nicht erkannt. Bitte selbst installieren: python3, PySide6, Pillow, tesseract (mit Englisch), notify-send"
 fi
 
 pipu(){ python3 -m pip install --user "$@" 2>/dev/null || python3 -m pip install --user --break-system-packages "$@" 2>/dev/null; }
+
+# Moderne Qt-6-Oberfläche (PySide6)
+if ! python3 -c "import PySide6.QtWidgets" 2>/dev/null; then
+  say "Installiere die neue Oberfläche (PySide6 / Qt 6), das kann einen Moment dauern"
+  pipu PySide6 || warn "PySide6 konnte nicht installiert werden. Bitte manuell installieren: pip install --user PySide6"
+fi
 
 # Neue Texterkennung (PaddleOCR, wie auf der Website) braucht numpy und onnxruntime
 if ! python3 -c "import numpy, onnxruntime" 2>/dev/null; then
