@@ -1,0 +1,20 @@
+## Deutsch
+- Neues Flight-Deck-Design im exakt gleichen Obsidian- und Gold-Stil wie die Website, inklusive sauberer 4-Schritte-Anleitung und einheitlicher Vektor-Icons
+- Anpinnen (Nadel) hält das Fenster jetzt in voller Größe dauerhaft im Vordergrund, der kompakte Mini-Modus ist separat umschaltbar
+- Linux-Installer komplett überarbeitet, installiert jetzt auch bei Start mit sudo sauber im echten Benutzerkonto, ergänzt KDE-Suchbegriffe (cargodeck) und aktualisiert den Startmenü-Cache automatisch
+- Linux-App mit funktionierendem KWin-Wayland- und X11-Anpinnen, System-Tray-Symbol, Einzelinstanz-Sperre, sicherem Konfigurations-Speichern und Pflicht-SHA-256-Prüfung beim Update
+- Große Windows-Stabilitätsfixes für AltGr-Hotkeys, US- und FR-Tastaturlayouts, DPI-Wechsel, Multi-Monitor-Screenshots, saubere Overlay-Aufnahmen ohne Selbst-Capture, Scan-Warteschlange bei Serverfehlern und Pflicht-SHA-256-Prüfung
+
+## English
+- Refined Flight Deck UI matching the website's exact obsidian and gold design system, including a clear 4-step guide and crisp centered vector icons
+- Pinning now keeps the window always on top at full size, while Compact mode is controlled independently
+- Rebuilt Linux installer safely installs into the real user account even when run with sudo, adds KDE search keywords (cargodeck) and refreshes the desktop menu cache automatically
+- Linux app adds reliable KWin Wayland and X11 always-on-top pinning, system tray icon, single-instance lock, atomic config saving and mandatory SHA-256 update verification
+- Major Windows stability fixes for AltGr shortcuts, US and FR keyboard layouts, live DPI scaling, multi-monitor captures, overlay capture exclusion, offline queueing on server errors and mandatory SHA-256 update verification
+
+## Français
+- Interface Flight Deck harmonisée avec la palette obsidienne et or du site, avec guide clair en 4 étapes et icônes vectorielles centrées
+- L'épingle garde désormais la fenêtre au premier plan en taille normale, avec un bouton séparé pour le mode compact
+- Installateur Linux corrigé pour installer proprement dans le vrai compte utilisateur même avec sudo, avec mots-clés KDE (cargodeck) et mise à jour automatique du menu
+- Application Linux enrichie avec épinglage KWin Wayland et X11 fiable, icône dans la barre système, verrou d'instance unique, sauvegarde atomique et vérification SHA-256 obligatoire
+- Corrections majeures sous Windows pour les raccourcis AltGr, claviers US et FR, changement de DPI, captures multi-écrans, exclusion de l'overlay lors des captures, file d'attente hors ligne et vérification SHA-256 obligatoire
