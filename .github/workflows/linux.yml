@@ -32,6 +32,7 @@ jobs:
           cp LICENSE out/cargodeck-price-capture-linux/ 2>/dev/null || true
           python3 -m py_compile out/cargodeck-price-capture-linux/cargodeck-scanner.py
           bash -n out/cargodeck-price-capture-linux/install.sh
+          bash -n out/cargodeck-price-capture-linux/uninstall.sh
       - name: Paket bauen
         run: |
           rm -rf out/cargodeck-price-capture-linux/__pycache__

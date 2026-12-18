@@ -26,14 +26,15 @@
   <Resources>
     <Resource Language="de-DE" />
     <Resource Language="en-US" />
+    <Resource Language="fr-FR" />
   </Resources>
 
   <Applications>
     <Application Id="CargoDeckScanner" Executable="CargoDeckPriceCapture.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="__NAME__" Description="Liest Preise vom Star Citizen Handelsterminal"
-        BackgroundColor="#0c1119" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
+        BackgroundColor="#070708" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="Cargo Deck" />
-        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#0c1119" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#070708" />
       </uap:VisualElements>
       <Extensions>
         <desktop:Extension Category="windows.startupTask" Executable="CargoDeckPriceCapture.exe" EntryPoint="Windows.FullTrustApplication">

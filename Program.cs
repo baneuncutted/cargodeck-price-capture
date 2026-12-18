@@ -1,9 +1,18 @@
 using System.Drawing;
+using System.Runtime.InteropServices;
 
 namespace CargoDeckScanner;
 
 static class Program
 {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegisterWindowMessage(string lpString);
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    public static readonly int WM_SHOWME = RegisterWindowMessage("CargoDeckScanner_ShowMe");
+    static readonly IntPtr HWND_BROADCAST = new(0xFFFF);
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -33,7 +42,7 @@ static class Program
         TaskScheduler.UnobservedTaskException += (s, e) => { Crash(e.Exception, false); e.SetObserved(); };
 
         Lang.Code = Config.Load().Lang;
-        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.11.0";
+        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.12.0";
         using var mutex = new Mutex(true, "CargoDeckScanner_single", out bool first);
         if (!first && !args.Contains("--ui-shot"))
         {
@@ -45,7 +54,10 @@ static class Program
         }
         if (!first && !args.Contains("--ui-shot"))
         {
-            MessageBox.Show(Lang.T("already"), "Cargo Deck Price Capture");
+            // Laufende Instanz (auch aus dem Infobereich) direkt in den Vordergrund holen statt starrer Meldung
+            bool sent = false;
+            try { if (WM_SHOWME != 0) sent = PostMessage(HWND_BROADCAST, WM_SHOWME, IntPtr.Zero, IntPtr.Zero); } catch { }
+            if (!sent) MessageBox.Show(Lang.T("already"), "Cargo Deck Price Capture");
             return 0;
         }
         ApplicationConfiguration.Initialize();
@@ -83,4 +95,3 @@ static class Program
         if (show) try { MessageBox.Show(Lang.T("crash") + "\n\n" + ex?.Message + "\n\n" + Lang.T("crash_log"), "Cargo Deck Price Capture"); } catch { }
     }
 }
-

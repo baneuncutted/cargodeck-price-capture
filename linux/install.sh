@@ -1,140 +1,249 @@
 #!/usr/bin/env bash
 # Cargo Deck Price Capture für Linux installieren / install Cargo Deck Price Capture for Linux
-# Installiert nur für deinen Benutzer, nach ~/.local. Pakete kommen aus deiner Distribution.
-set -e
-cd "$(dirname "$0")"
+# Installiert für deinen Benutzer nach ~/.local (funktioniert auch, falls versehentlich mit sudo gestartet).
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+
 APP=cargodeck-scanner
-DEST="$HOME/.local/share/$APP"
 APPID=io.github.baneuncutted.CargoDeckScanner
-BIN="$HOME/.local/bin"
 
 say(){ printf '\033[1;36m%s\033[0m\n' "$*"; }
 warn(){ printf '\033[1;33m%s\033[0m\n' "$*"; }
+err(){ printf '\033[1;31m%s\033[0m\n' "$*" >&2; }
+
+# ---- Echten Zielbenutzer ermitteln (auch wenn jemand sudo ./install.sh nutzt)
+TARGET_USER="$(id -un)"
+TARGET_HOME="$HOME"
+AS_ROOT=0
+if [ "$(id -u)" -eq 0 ]; then
+  AS_ROOT=1
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    TARGET_USER="$SUDO_USER"
+    TARGET_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+    [ -n "$TARGET_HOME" ] || TARGET_HOME="/home/$SUDO_USER"
+    warn "Mit sudo gestartet: Installiere die App sauber für Benutzer '$TARGET_USER' ($TARGET_HOME) statt in /root."
+  elif [ "${CARGODECK_ALLOW_ROOT:-0}" != "1" ]; then
+    err "Bitte nicht direkt als root ausführen. Starte einfach als normaler Benutzer: ./install.sh"
+    exit 1
+  fi
+fi
+
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_GID="$(id -g "$TARGET_USER")"
+DATA_HOME="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$TARGET_HOME/.config}"
+[ "$AS_ROOT" -eq 1 ] && DATA_HOME="$TARGET_HOME/.local/share" && CONFIG_HOME="$TARGET_HOME/.config"
+
+DEST="$DATA_HOME/$APP"
+BIN="$TARGET_HOME/.local/bin"
+APPS_DIR="$DATA_HOME/applications"
+ICONS_BASE="$DATA_HOME/icons/hicolor"
+ICONS_DIR="$ICONS_BASE/256x256/apps"
+ICON_PATH="$ICONS_DIR/$APP.png"
+
+run_as_user(){
+  if [ "$AS_ROOT" -eq 1 ] && [ "$TARGET_USER" != "root" ]; then
+    if command -v sudo >/dev/null 2>&1; then
+      sudo -u "$TARGET_USER" -H env HOME="$TARGET_HOME" XDG_DATA_HOME="$DATA_HOME" XDG_CONFIG_HOME="$CONFIG_HOME" XDG_RUNTIME_DIR="/run/user/$TARGET_UID" "$@"
+    else
+      su -s /bin/sh "$TARGET_USER" -c 'HOME="$1" XDG_DATA_HOME="$2" XDG_CONFIG_HOME="$3" shift 3; exec "$@"' -- "$TARGET_HOME" "$DATA_HOME" "$CONFIG_HOME" "$@"
+    fi
+  else
+    "$@"
+  fi
+}
 
 say "Cargo Deck Price Capture, Installation"
 
-# ---- Pakete: Python mit Qt 6 (PySide6), Pillow, Tesseract mit Englisch, Meldungen
-SUDO=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null && SUDO=sudo
-if command -v apt-get >/dev/null; then
-  $SUDO apt-get update -qq || true
-  $SUDO apt-get install -y python3 python3-pil tesseract-ocr tesseract-ocr-eng libnotify-bin
-  $SUDO apt-get install -y python3-pyside6.qtwidgets python3-pyside6.qtgui python3-pyside6.qtcore 2>/dev/null || true
-  $SUDO apt-get install -y python3-jeepney python3-xlib python3-numpy 2>/dev/null || true
-  $SUDO apt-get install -y python3-pynput 2>/dev/null || true
-elif command -v dnf >/dev/null; then
-  $SUDO dnf install -y python3 python3-pillow tesseract tesseract-langpack-eng libnotify
-  $SUDO dnf install -y python3-pyside6 2>/dev/null || true
-  $SUDO dnf install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
-  $SUDO dnf install -y python3-pynput 2>/dev/null || true
-elif command -v pacman >/dev/null; then
-  $SUDO pacman -S --needed --noconfirm python python-pillow tesseract tesseract-data-eng libnotify
-  $SUDO pacman -S --needed --noconfirm pyside6 2>/dev/null || true
-  $SUDO pacman -S --needed --noconfirm python-jeepney python-xlib python-numpy python-onnxruntime 2>/dev/null || true
-  $SUDO pacman -S --needed --noconfirm python-pynput 2>/dev/null || true
-elif command -v zypper >/dev/null; then
-  $SUDO zypper install -y python3 python3-Pillow tesseract-ocr tesseract-ocr-traineddata-english libnotify-tools
-  $SUDO zypper install -y python3-pyside6 2>/dev/null || true
-  $SUDO zypper install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
-  $SUDO zypper install -y python3-pynput 2>/dev/null || true
-else
-  warn "Paketverwaltung nicht erkannt. Bitte selbst installieren: python3, PySide6, Pillow, tesseract (mit Englisch), notify-send"
+# ---- Pakete: Python mit Qt 6 (PySide6), Pillow, Tesseract mit Englisch, ONNX Runtime, Meldungen
+SUDO=""
+if [ "$AS_ROOT" -eq 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then SUDO="sudo"
+  elif command -v pkexec >/dev/null 2>&1; then SUDO="pkexec"
+  else warn "Weder root noch sudo gefunden. Überspringe Systempakete, prüfe Python-Pakete direkt."
+  fi
 fi
 
-pipu(){ python3 -m pip install --user "$@" 2>/dev/null || python3 -m pip install --user --break-system-packages "$@" 2>/dev/null; }
+if [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update -qq || true
+    $SUDO apt-get install -y python3 python3-pil python3-pip tesseract-ocr tesseract-ocr-eng libnotify-bin || true
+    $SUDO apt-get install -y python3-pyside6.qtwidgets python3-pyside6.qtgui python3-pyside6.qtcore libxcb-cursor0 2>/dev/null || true
+    $SUDO apt-get install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
+    $SUDO apt-get install -y python3-pynput 2>/dev/null || true
+  elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install -y python3 python3-pillow python3-pip tesseract tesseract-langpack-eng libnotify || true
+    $SUDO dnf install -y python3-pyside6 2>/dev/null || true
+    $SUDO dnf install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
+    $SUDO dnf install -y python3-pynput 2>/dev/null || true
+  elif command -v pacman >/dev/null 2>&1; then
+    $SUDO pacman -S --needed --noconfirm python python-pillow python-pip tesseract tesseract-data-eng libnotify || true
+    $SUDO pacman -S --needed --noconfirm pyside6 2>/dev/null || true
+    $SUDO pacman -S --needed --noconfirm python-jeepney python-xlib python-numpy python-onnxruntime 2>/dev/null || true
+    $SUDO pacman -S --needed --noconfirm python-pynput 2>/dev/null || true
+  elif command -v zypper >/dev/null 2>&1; then
+    $SUDO zypper install -y python3 python3-Pillow python3-pip tesseract-ocr tesseract-ocr-traineddata-english libnotify-tools || true
+    $SUDO zypper install -y python3-pyside6 2>/dev/null || true
+    $SUDO zypper install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
+    $SUDO zypper install -y python3-pynput 2>/dev/null || true
+  else
+    warn "Paketverwaltung nicht erkannt. Bitte selbst installieren: python3, PySide6, Pillow, tesseract (mit Englisch), notify-send"
+  fi
+fi
+
+pipu(){
+  run_as_user python3 -m pip install --user "$@" 2>/dev/null \
+    || run_as_user python3 -m pip install --user --break-system-packages "$@" 2>/dev/null \
+    || run_as_user python3 -m pip install "$@" 2>/dev/null
+}
 
 # Moderne Qt-6-Oberfläche (PySide6)
-if ! python3 -c "import PySide6.QtWidgets" 2>/dev/null; then
-  say "Installiere die neue Oberfläche (PySide6 / Qt 6), das kann einen Moment dauern"
+if ! run_as_user python3 -c "import PySide6.QtWidgets" 2>/dev/null; then
+  say "Installiere die Qt-6-Oberfläche (PySide6), das kann einen Moment dauern"
   pipu PySide6 || warn "PySide6 konnte nicht installiert werden. Bitte manuell installieren: pip install --user PySide6"
 fi
 
 # Neue Texterkennung (PaddleOCR, wie auf der Website) braucht numpy und onnxruntime
-if ! python3 -c "import numpy, onnxruntime" 2>/dev/null; then
+if ! run_as_user python3 -c "import numpy, onnxruntime" 2>/dev/null; then
   say "Installiere die Texterkennung (numpy, onnxruntime), das kann einen Moment dauern"
   pipu numpy onnxruntime || pipu onnxruntime || \
-    warn "onnxruntime ging nicht zu installieren. Price Capture liest dann mit Tesseract, das klappt schlechter."
+    warn "onnxruntime ging nicht zu installieren. Price Capture liest dann mit Tesseract als Fallback."
 fi
 
-# Tastenkürzel unter Wayland (KDE, GNOME 48+) laufen über das System Portal, dafür braucht es jeepney (reines Python)
-if ! python3 -c "import jeepney" 2>/dev/null; then
-  pipu jeepney || warn "jeepney nicht installiert. Tastenkürzel unter Wayland dann über die Systemeinstellungen mit dem Befehl: $APP --scan"
+# Tastenkürzel unter Wayland (KDE, GNOME 48+, Hyprland) laufen über das System-Portal (jeepney)
+if ! run_as_user python3 -c "import jeepney" 2>/dev/null; then
+  pipu jeepney || warn "jeepney nicht installiert. Tastenkürzel unter Wayland dann über die Systemeinstellungen mit: $BIN/$APP --scan"
 fi
 
-# Tastenkürzel unter X11 brauchen pynput. Ohne evdev, das müsste sonst kompiliert werden (Fedora hat kein fertiges Paket)
-if ! python3 -c "import pynput" 2>/dev/null; then
+# Tastenkürzel unter X11 / XWayland brauchen pynput (ohne evdev)
+if ! run_as_user python3 -c "import pynput" 2>/dev/null; then
   pipu pynput || pipu --no-deps pynput python-xlib six || \
-    warn "pynput nicht installiert. Tastenkürzel dann über die Systemeinstellungen mit dem Befehl: $APP --scan"
+    warn "pynput nicht installiert. Tastenkürzel dann über die Systemeinstellungen mit: $BIN/$APP --scan"
 fi
 
-# Unter Wayland braucht es ein Screenshot Werkzeug des Desktops
-if [ -n "$WAYLAND_DISPLAY" ]; then
-  if ! command -v grim >/dev/null && ! command -v spectacle >/dev/null && ! command -v gnome-screenshot >/dev/null && ! command -v flameshot >/dev/null; then
-    case "${XDG_CURRENT_DESKTOP,,}" in
-      *kde*) PKG=spectacle ;;
-      *gnome*) PKG=gnome-screenshot ;;
-      *) PKG=grim ;;
-    esac
+# Unter Wayland ein passendes Screenshot-Werkzeug sicherstellen (GNOME nutzt das XDG-Portal)
+DETECT_WAYLAND="${WAYLAND_DISPLAY:-}"
+DETECT_DESKTOP="${XDG_CURRENT_DESKTOP:-}"
+if [ -z "$DETECT_WAYLAND" ] && [ -S "/run/user/$TARGET_UID/wayland-0" -o -S "/run/user/$TARGET_UID/wayland-1" ]; then
+  DETECT_WAYLAND="wayland"
+fi
+if [ -n "$DETECT_WAYLAND" ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; then
+  PKG=""
+  case "${DETECT_DESKTOP,,}" in
+    *kde*) command -v spectacle >/dev/null 2>&1 || PKG=spectacle ;;
+    *gnome*) PKG="" ;; # GNOME 42+ nutzt direkt org.freedesktop.portal.Screenshot
+    *) if ! command -v grim >/dev/null 2>&1 && ! command -v spectacle >/dev/null 2>&1; then PKG=grim; fi ;;
+  esac
+  if [ -n "$PKG" ]; then
     warn "Wayland erkannt, installiere $PKG für Screenshots"
-    if command -v apt-get >/dev/null; then $SUDO apt-get install -y $PKG || true
-    elif command -v dnf >/dev/null; then $SUDO dnf install -y $PKG || true
-    elif command -v pacman >/dev/null; then $SUDO pacman -S --needed --noconfirm $PKG || true
-    elif command -v zypper >/dev/null; then $SUDO zypper install -y $PKG || true; fi
+    if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get install -y "$PKG" || true
+    elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y "$PKG" || true
+    elif command -v pacman >/dev/null 2>&1; then $SUDO pacman -S --needed --noconfirm "$PKG" || true
+    elif command -v zypper >/dev/null 2>&1; then $SUDO zypper install -y "$PKG" || true; fi
   fi
 fi
 
-# ---- Alte Varianten sauber entfernen (Einstellungen in ~/.config/cargodeck bleiben erhalten)
+# ---- Laufende Instanzen und alte Varianten sauber entfernen (nie install.sh selbst beenden!)
 say "Entferne alte Versionen von Cargo Deck Price Capture…"
-pkill -f "cargodeck-scanner\.py" 2>/dev/null || true
-pkill -f "cargodeck-price-capture" 2>/dev/null || true
+pkill -f "python.*/cargodeck-scanner\.py" 2>/dev/null || true
+pkill -f "^[^ ]*cargodeck-scanner\.py" 2>/dev/null || true
 sleep 0.4
-rm -rf "$DEST" \
-       "$HOME/.local/share/cargodeck-price-capture" \
-       "$HOME/.local/share/CargoDeckPriceCapture" \
-       "$HOME/.local/share/CargoDeckScanner"
-rm -f "$BIN/$APP" \
+
+run_as_user rm -rf "$DEST" "$DEST.new" "$DEST.old" \
+       "$DATA_HOME/cargodeck-price-capture" \
+       "$DATA_HOME/CargoDeckPriceCapture" \
+       "$DATA_HOME/CargoDeckScanner"
+run_as_user rm -f "$BIN/$APP" \
       "$BIN/cargodeck-price-capture" \
-      "$HOME/.local/share/applications/$APP.desktop" \
-      "$HOME/.local/share/applications/cargodeck-price-capture.desktop" \
-      "$HOME/.local/share/applications/$APPID.desktop" \
-      "$HOME/.local/share/icons/hicolor/256x256/apps/$APP.png" \
-      "$HOME/.local/share/icons/hicolor/256x256/apps/cargodeck-price-capture.png"
-if [ -e "/usr/local/bin/$APP" ] && [ -n "$SUDO" ]; then
+      "$APPS_DIR/$APP.desktop" \
+      "$APPS_DIR/cargodeck-price-capture.desktop" \
+      "$APPS_DIR/$APPID.desktop" \
+      "$ICON_PATH" \
+      "$ICONS_DIR/cargodeck-price-capture.png"
+if [ -e "/usr/local/bin/$APP" ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; then
   $SUDO rm -f "/usr/local/bin/$APP" 2>/dev/null || true
 fi
 
-# ---- Dateien
-mkdir -p "$DEST" "$BIN" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
+# ---- Dateien für den Zielbenutzer installieren
+run_as_user mkdir -p "$DEST" "$DEST/ocr" "$BIN" "$APPS_DIR" "$ICONS_DIR"
 cp cargodeck-scanner.py cargodeck-scanner.png "$DEST/"
 [ -f cargodeck-scanner-36.png ] && cp cargodeck-scanner-36.png "$DEST/"
-# Modelle der Texterkennung
-mkdir -p "$DEST/ocr"
+[ -f uninstall.sh ] && cp uninstall.sh "$DEST/"
+
+# Modelle der Texterkennung (auch bei Ausführung direkt aus git/linux/ finden)
+OCR_MISSING=0
 for f in det.onnx rec.onnx dict.txt LICENSES.txt; do
-  if [ -f "ocr/$f" ]; then cp "ocr/$f" "$DEST/ocr/"; elif [ -f "$f" ]; then cp "$f" "$DEST/ocr/"; fi
+  if [ -f "ocr/$f" ]; then cp "ocr/$f" "$DEST/ocr/"
+  elif [ -f "$f" ]; then cp "$f" "$DEST/ocr/"
+  elif [ -f "../ocr/$f" ]; then cp "../ocr/$f" "$DEST/ocr/"
+  elif [ "$f" = "det.onnx" ] || [ "$f" = "rec.onnx" ]; then OCR_MISSING=1
+  fi
 done
-cp cargodeck-scanner.png "$HOME/.local/share/icons/hicolor/256x256/apps/$APP.png"
+[ "$OCR_MISSING" -eq 1 ] && warn "Hinweis: PaddleOCR-Modelle (det.onnx / rec.onnx) fehlen im Ordner. Nutze das vollständige Release-Archiv für beste Erkennung."
+
+cp cargodeck-scanner.png "$ICON_PATH"
+
 cat > "$BIN/$APP" <<EOF
 #!/bin/sh
 exec python3 "$DEST/cargodeck-scanner.py" "\$@"
 EOF
-chmod +x "$BIN/$APP" "$DEST/cargodeck-scanner.py"
-# Name der Desktop Datei = App ID, damit das System die Tastenkürzel und die Screenshot Erlaubnis zuordnen kann
-rm -f "$HOME/.local/share/applications/$APP.desktop"
-cat > "$HOME/.local/share/applications/$APPID.desktop" <<EOF
+chmod 0755 "$BIN/$APP" "$DEST/cargodeck-scanner.py"
+[ -f "$DEST/uninstall.sh" ] && chmod 0755 "$DEST/uninstall.sh"
+
+# Desktop-Eintrag: App-ID als Dateiname (Portal-Zuordnung), Keywords für KDE/GNOME-Suche, korrekte StartupWMClass
+cat > "$APPS_DIR/$APPID.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Cargo Deck Price Capture
-Comment=Star Citizen Handelsterminal lesen und an Cargo Deck senden
-Exec=$BIN/$APP
-Icon=$APP
+GenericName=Star Citizen Trade Scanner
+GenericName[de]=Star Citizen Handels-Scanner
+Comment=Read Star Citizen trade terminals and send prices to Cargo Deck
+Comment[de]=Star Citizen Handelsterminal lesen und Preise an Cargo Deck senden
+Comment[fr]=Lire les terminaux commerciaux Star Citizen et envoyer les prix sur Cargo Deck
+Keywords=cargodeck;cargo deck;star citizen;uex;scanner;price capture;trade;ocr;
+Exec="$BIN/$APP"
+Icon=$ICON_PATH
 Terminal=false
 Categories=Game;Utility;
-StartupWMClass=Cargodeck-scanner
+StartupWMClass=cargodeck-scanner
 EOF
-update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+chmod 0644 "$APPS_DIR/$APPID.desktop"
 
-say "Fertig. Starten über das Menü (Cargo Deck Price Capture) oder mit: $APP"
-case ":$PATH:" in *":$BIN:"*) ;; *) warn "Hinweis: $BIN ist nicht im PATH, sonst mit $BIN/$APP starten" ;; esac
-if [ -n "$WAYLAND_DISPLAY" ]; then
-  say "Wayland: Beim ersten Start fragt das System nach den Tastenkürzeln, dort bestätigen."
-  say "Geht das nicht (älteres GNOME), in den Systemeinstellungen ein Tastenkürzel anlegen mit dem Befehl  $BIN/$APP --scan"
+# Falls Autostart aktiv war, Exec-Pfad sauber aktualisieren
+if [ -f "$CONFIG_HOME/autostart/$APP.desktop" ]; then
+  cat > "$CONFIG_HOME/autostart/$APP.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Cargo Deck Price Capture
+Comment=Read Star Citizen trade terminals and send prices to Cargo Deck
+Comment[de]=Star Citizen Handelsterminal lesen und Preise an Cargo Deck senden
+Exec="$BIN/$APP" --minimized
+Icon=$ICON_PATH
+X-GNOME-Autostart-enabled=true
+EOF
+  chmod 0644 "$CONFIG_HOME/autostart/$APP.desktop"
+fi
+
+# Dateieigentümer sicherstellen, falls mit sudo gestartet
+if [ "$AS_ROOT" -eq 1 ] && [ "$TARGET_USER" != "root" ]; then
+  chown -R "$TARGET_UID:$TARGET_GID" "$DEST" "$BIN/$APP" "$APPS_DIR/$APPID.desktop" "$ICON_PATH" 2>/dev/null || true
+  [ -f "$CONFIG_HOME/autostart/$APP.desktop" ] && chown "$TARGET_UID:$TARGET_GID" "$CONFIG_HOME/autostart/$APP.desktop" 2>/dev/null || true
+fi
+
+# Menü- & Icon-Caches aktualisieren (KDE Plasma 6/5, GNOME, XFCE)
+run_as_user update-desktop-database "$APPS_DIR" 2>/dev/null || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && run_as_user gtk-update-icon-cache -f -t "$ICONS_BASE" 2>/dev/null || true
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  run_as_user kbuildsycoca6 --noincremental 2>/dev/null || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+  run_as_user kbuildsycoca5 --noincremental 2>/dev/null || true
+fi
+
+say "Fertig. Starten über das Menü (Suche: cargodeck oder Cargo Deck) oder im Terminal mit: $APP"
+USER_PATH="$(run_as_user sh -c 'printf "%s" "$PATH"' 2>/dev/null || printf "%s" "$PATH")"
+case ":$USER_PATH:" in *":$BIN:"*) ;; *) warn "Hinweis: $BIN ist nicht im PATH, sonst direkt starten mit: $BIN/$APP" ;; esac
+if [ -n "$DETECT_WAYLAND" ]; then
+  say "Wayland: Beim ersten Start fragt das System einmal nach den Tastenkürzeln, dort bestätigen."
+  say "Alternativ in den Systemeinstellungen ein Tastenkürzel anlegen mit dem Befehl: $BIN/$APP --scan"
 fi

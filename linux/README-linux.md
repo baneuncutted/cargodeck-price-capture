@@ -1,40 +1,40 @@
 # Cargo Deck Price Capture für Linux
 
-Liest das Handelsterminal in Star Citizen und schickt Preise und Bestand an [Cargo Deck](https://sccargodeck.com). Die Texterkennung läuft lokal mit PaddleOCR, der gleichen Technik wie auf der Website. Fehlt die, liest Tesseract. An die Seite gehen nur der erkannte Text und ein verkleinertes Bild.
+Liest Handelsterminals in Star Citizen lokal per Texterkennung (PaddleOCR, Fallback Tesseract) und schickt Preise und Bestand an [SC CargoDeck](https://sccargodeck.com). An die Seite gehen nur der erkannte Text und ein verkleinertes Nachweisbild.
 
 ## Installieren
 
-```
+```bash
 tar xzf CargoDeckPriceCapture-linux.tar.gz
 cd cargodeck-price-capture-linux
 ./install.sh
 ```
 
-Das Skript installiert Python mit Tk, Pillow, numpy, onnxruntime, Tesseract und bei Bedarf ein Screenshot Werkzeug über deine Paketverwaltung (apt, dnf, pacman, zypper). Die App selbst landet nur in deinem Benutzerordner.
+Starte `./install.sh` als normaler Benutzer (ohne `sudo`, das Skript fragt bei Bedarf selbst danach). Falls du es doch mit `sudo ./install.sh` startest, erkennt das Skript deinen Benutzer über `SUDO_USER` und installiert trotzdem sauber in dein Home-Verzeichnis.
+
+Das Skript richtet Python mit Qt 6 (`PySide6`), `Pillow`, `numpy`, `onnxruntime`, `Tesseract` und unter Wayland das passende Screenshot-Werkzeug ein, aktualisiert die Menü- und Icon-Caches (inkl. KDE Plasma 6 `kbuildsycoca6`) und legt die App unter `~/.local` ab. Im Startmenü findest du sie sofort unter `cargodeck` oder `Cargo Deck Price Capture`.
 
 ## Benutzen
 
-1. Auf der Website unter Einstellungen den Code kopieren und in der App eintragen.
-2. Start drücken.
-3. Im Spiel am Terminal **Strg + Ö** drücken. Ein kurzer Ton sagt dir, dass das Bild gemacht ist.
-4. Mehr Waren weiter unten? Im Terminal runterscrollen und nochmal **Strg + Ö** drücken, so oft du willst. Auf der Website kommen alle Bilder in denselben Scan Check, am Ende einmal prüfen und übernehmen.
+1. Auf [sccargodeck.com](https://sccargodeck.com) unter Einstellungen den 12-stelligen Code kopieren und in der App eintragen.
+2. Starten drücken.
+3. Im Spiel am Terminal **Strg + Ö** (auf US/UK/FR-Tastaturen automatisch **Strg + F9**) drücken. Ein kurzer Ton bestätigt die Aufnahme.
+4. Weitere Waren weiter unten einfach runterscrollen und erneut drücken. Alle Bilder einer Serie landen zusammen im selben Scan-Check auf Cargo Deck.
 
-**X11 und die meisten Spiele unter Proton oder Wine** nutzen die Tastenkürzel direkt.
-
-**Wayland (Fedora, KDE Plasma, GNOME 48 oder neuer, Hyprland):** Beim ersten Start fragt das System in einem Fenster nach den Tastenkürzeln, dort bestätigen. Ändern kannst du sie später in den Systemeinstellungen unter Tastenkürzel.
-
-**Älteres GNOME oder wenn kein Fenster kommt:** In den Systemeinstellungen ein eigenes Tastenkürzel anlegen mit dem Befehl `cargodeck-scanner --scan`.
-
-Screenshots gehen unter X11 direkt, unter Wayland über grim (Sway, Hyprland), spectacle (KDE) oder das System Portal (GNOME, fragt einmal nach der Erlaubnis). Mit "Screenshot testen" siehst du, was funktioniert.
+- **Anpinnen (Nadel-Symbol)**: Fixiert das Fenster im Vordergrund (bleibt in voller Größe offen). Unter KDE Plasma 6 Wayland über KWin und unter X11 direkt.
+- **Kompakt-Modus (Symbol neben der Nadel)**: Verkleinert die App optional auf eine kompakte Karte immer im Vordergrund.
+- **Wayland (KDE Plasma, GNOME 48+, Hyprland)**: Beim ersten Start fragt dein Desktop einmal nach der Freigabe für das globale Tastenkürzel. Alternativ ein System-Tastenkürzel mit dem Befehl `cargodeck-scanner --scan` anlegen.
 
 ## Entfernen
 
-`./uninstall.sh`
+```bash
+./uninstall.sh
+```
 
 ---
 
 # Cargo Deck Price Capture for Linux
 
-Reads the Star Citizen trade terminal and sends prices and stock to Cargo Deck. Text recognition runs locally with Tesseract.
+Reads Star Citizen trade terminals locally using PaddleOCR (with Tesseract fallback) and sends prices and stock to [SC CargoDeck](https://sccargodeck.com). Only recognized text and a downscaled proof image are uploaded.
 
-Install with `./install.sh`, enter the code from the website settings, press Start, then press **Ctrl + Ö** at the terminal in game. A short sound tells you the screenshot is taken. More goods further down? Scroll down in the terminal and press **Ctrl + Ö** again. All screenshots go into the same scan check on the website, accept once at the end. On Wayland (KDE, GNOME 48+, Hyprland) the system asks once to confirm the shortcuts. On older GNOME, create a system keyboard shortcut with the command `cargodeck-scanner --scan`.
+Run `./install.sh` as your normal user (even if started with `sudo ./install.sh`, the script resolves `SUDO_USER` and installs into your user home, adds desktop search keywords including `cargodeck`, and refreshes KDE/GNOME caches). Paste the 12-character pairing code from website Settings, press Start, and press **Ctrl + Ö** (or **Ctrl + F9** on non-DE keyboards) at any trade terminal in game. Scroll down and repeat for more rows. Use the **Pin** button to keep the window fixed on top in full size, or the **Compact** toggle next to it for the small always-on-top card.

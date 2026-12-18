@@ -20,7 +20,15 @@ static class Ocr
         if (_engine != null) return _engine;
         var en = new Windows.Globalization.Language("en-US");
         _engine = OcrEngine.IsLanguageSupported(en) ? OcrEngine.TryCreateFromLanguage(en) : OcrEngine.TryCreateFromUserProfileLanguages();
-        if (_engine == null) throw new Exception("Keine Windows Texterkennung gefunden. In Windows unter Sprache eine Sprache mit Texterkennung installieren, zum Beispiel Englisch.");
+        if (_engine == null)
+        {
+            var msg = Lang.Code == "fr"
+                ? "Reconnaissance de texte Windows introuvable. Installe une langue avec OCR dans Windows (par exemple Anglais)."
+                : Lang.Code == "en"
+                    ? "Windows OCR engine not found. Install a language with OCR in Windows Settings (for example English)."
+                    : "Keine Windows Texterkennung gefunden. In Windows unter Sprache eine Sprache mit Texterkennung installieren, zum Beispiel Englisch.";
+            throw new Exception(msg);
+        }
         return _engine;
     }
 
@@ -52,15 +60,20 @@ static class Ocr
     // Zuerst PaddleOCR (gleiche Technik wie die Website), nur wenn das nicht geht die Windows Texterkennung
     public static async Task<JsonObject> Run(IList<Bitmap> shots)
     {
+        if (shots == null || shots.Count == 0 || shots[0] == null || shots[0].Width < 2 || shots[0].Height < 2)
+            return new JsonObject { ["ok"] = true, ["passes"] = new JsonArray(), ["shots"] = 0 };
         var p = PaddleOcr.Get();
         if (p != null)
         {
             try
             {
                 var r = p.Read(ToPaddle(shots[0]));
-                if (r["passes"].AsArray().Any(x => x["lines"].AsArray().Count > 0)) return r;
+                if (r["passes"] is JsonArray pa && pa.Any(x => x?["lines"] is JsonArray la && la.Count > 0)) return r;
             }
-            catch (Exception ex) { PaddleOcr.LoadError ??= ex.Message; }
+            catch
+            {
+                // Einmaliger Lesefehler vergiftet PaddleOcr.LoadError nicht dauerhaft; Fallback auf Windows OCR für diesen Scan.
+            }
         }
         return await RunWindows(shots);
     }
@@ -68,6 +81,8 @@ static class Ocr
     // Bild als BGR Bytes für PaddleOCR
     public static PaddleImage ToPaddle(Bitmap src)
     {
+        if (src == null || src.Width < 2 || src.Height < 2)
+            throw new ArgumentException("Image too small for OCR");
         var data = src.LockBits(new Rectangle(0, 0, src.Width, src.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
         try
         {
@@ -82,6 +97,8 @@ static class Ocr
     // shots[0] ist das Hauptbild, weitere Bilder kurz danach helfen gegen Flimmern im Spiel
     public static async Task<JsonObject> RunWindows(IList<Bitmap> shots)
     {
+        if (shots == null || shots.Count == 0 || shots[0] == null || shots[0].Width < 2 || shots[0].Height < 2)
+            return new JsonObject { ["ok"] = true, ["passes"] = new JsonArray(), ["shots"] = 0 };
         var engine = Engine();
         var src = shots[0];
         var passes = new JsonArray();
@@ -90,8 +107,8 @@ static class Ocr
         // 1) Die bewährten Durchgänge über das ganze Bild
         foreach (var p in Plan)
         {
-            int sx = (int)(src.Width * p.Cx), sw = (int)(src.Width * p.Cw);
-            double maxDim = OcrEngine.MaxImageDimension, longest = Math.Max(sw, src.Height), scale = p.Zoom;
+            int sx = (int)(src.Width * p.Cx), sw = Math.Max(1, (int)(src.Width * p.Cw));
+            double maxDim = OcrEngine.MaxImageDimension, longest = Math.Max(1, Math.Max(sw, src.Height)), scale = p.Zoom;
             if (p.Zoom == 1 && longest < 2000) scale = Math.Min(1.6, maxDim / longest);
             var lines = await Read(engine, src, new Rectangle(sx, 0, sw, src.Height), scale, p.Invert, p.Contrast, false, p.Max);
             all.Add((p.Name, lines));
@@ -102,10 +119,10 @@ static class Ocr
         if (term.HasValue)
         {
             var t = term.Value;
-            int half = t.Width / 2;
-            foreach (var (name, r) in new[] { ("terminal-l", new Rectangle(t.X, t.Y, half, t.Height)), ("terminal-r", new Rectangle(t.X + half, t.Y, t.Width - half, t.Height)) })
+            int half = Math.Max(1, t.Width / 2);
+            foreach (var (name, r) in new[] { ("terminal-l", new Rectangle(t.X, t.Y, half, t.Height)), ("terminal-r", new Rectangle(t.X + half, t.Y, Math.Max(1, t.Width - half), t.Height)) })
             {
-                double scale = Math.Min(3, OcrEngine.MaxImageDimension / (double)Math.Max(r.Width, r.Height));
+                double scale = Math.Min(3, OcrEngine.MaxImageDimension / (double)Math.Max(1, Math.Max(r.Width, r.Height)));
                 all.Add((name, await Read(engine, src, r, scale, true, 1.6f, false, true)));
             }
         }
@@ -115,12 +132,13 @@ static class Ocr
         if (regions.Count > 0)
         {
             // Vorlage ist der ganze Durchgang mit den meisten Zeilen, darin ersetzen wir die Preise
-            var tpl = all.Where(a => a.name == "invert" || a.name == "normal" || a.name.StartsWith("terminal")).OrderByDescending(a => a.lines.Count).First().lines;
+            var tplEntry = all.Where(a => a.name == "invert" || a.name == "normal" || a.name.StartsWith("terminal")).OrderByDescending(a => a.lines.Count).FirstOrDefault();
+            var tpl = tplEntry.lines ?? new List<Line>();
             if (term.HasValue) tpl = all.Where(a => a.name.StartsWith("terminal")).SelectMany(a => a.lines).ToList();
             for (int i = 0; i < shots.Count; i++)
             {
                 var img = shots[i];
-                if (img.Width != src.Width || img.Height != src.Height) continue;
+                if (img == null || img.Width != src.Width || img.Height != src.Height) continue;
                 var fresh = new List<Line>();
                 foreach (var r in regions)
                 {
@@ -181,8 +199,11 @@ static class Ocr
     // Ausschnitt vergrössern, einfärben und lesen. Koordinaten kommen zurück ins Originalbild.
     static async Task<List<Line>> Read(OcrEngine engine, Bitmap src, Rectangle r, double scale, bool invert, float k, bool binar, bool maxCh = false)
     {
+        if (r.Width < 1 || r.Height < 1) return new List<Line>();
         double maxDim = OcrEngine.MaxImageDimension;
-        if (Math.Max(r.Width, r.Height) * scale > maxDim) scale = maxDim / Math.Max(r.Width, r.Height);
+        int maxSide = Math.Max(1, Math.Max(r.Width, r.Height));
+        if (maxSide * scale > maxDim) scale = maxDim / maxSide;
+        if (scale <= 0) scale = 1.0;
         int w = Math.Max(1, (int)(r.Width * scale)), h = Math.Max(1, (int)(r.Height * scale));
         int pad = binar ? Math.Max(8, h / 4) : 0;
 
@@ -219,6 +240,7 @@ static class Ocr
         var lines = new List<Line>();
         foreach (var l in res.Lines)
         {
+            if (l.Words.Count == 0) continue;
             double x1 = 1e9, y1 = 1e9, x2 = 0, y2 = 0;
             foreach (var wd in l.Words)
             {

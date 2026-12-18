@@ -13,28 +13,37 @@ namespace CargoDeckScanner;
 
 class MainForm : Form
 {
-    // Flight Deck Farben wie auf sccargodeck.com (Obsidian & Gold)
-    static readonly Color cBg = Color.FromArgb(0x09, 0x0a, 0x0c), cBgIn = Color.FromArgb(0x0d, 0x0f, 0x13),
-        cPanel = Color.FromArgb(0x13, 0x16, 0x1b), cPanel2 = Color.FromArgb(0x19, 0x1d, 0x24),
-        cPanel3 = Color.FromArgb(0x20, 0x25, 0x2e), cLine = Color.FromArgb(0x23, 0x28, 0x33), cLine2 = Color.FromArgb(0x32, 0x39, 0x47),
-        cText = Color.FromArgb(0xf2, 0xf4, 0xf7), cMuted = Color.FromArgb(0x98, 0xa0, 0xb0), cDim = Color.FromArgb(0x66, 0x70, 0x85),
+    // LOCKED Flight Deck Obsidian & Gold Palette (identisch zu sccargodeck.com & Linux Qt 6 — NIE ÄNDERN)
+    static readonly Color cBg = Color.FromArgb(0x07, 0x07, 0x08), cBgIn = Color.FromArgb(0x0c, 0x0c, 0x0d),
+        cPanel = Color.FromArgb(0x10, 0x10, 0x12), cPanel2 = Color.FromArgb(0x16, 0x16, 0x19),
+        cPanel3 = Color.FromArgb(0x1e, 0x1e, 0x22), cLine = Color.FromArgb(0x20, 0x20, 0x24), cLine2 = Color.FromArgb(0x2e, 0x2e, 0x34),
+        cText = Color.FromArgb(0xf3, 0xf3, 0xf4), cMuted = Color.FromArgb(0xb2, 0xb2, 0xba), cDim = Color.FromArgb(0x86, 0x86, 0x8f),
         cAccent = Color.FromArgb(0xe2, 0xa8, 0x4b), cGood = Color.FromArgb(0x38, 0xc9, 0x7a), cBad = Color.FromArgb(0xe0, 0x5a, 0x5a),
-        cWarn = Color.FromArgb(0xe2, 0xa8, 0x4b), cDark = Color.FromArgb(0x09, 0x0a, 0x0c);
+        cWarn = Color.FromArgb(0xfb, 0xbf, 0x24);
+
+    static readonly Color cGoodBg = Color.FromArgb(0x10, 0x24, 0x18), cGoodBd = Color.FromArgb(0x22, 0x54, 0x38),
+        cWarnBg = Color.FromArgb(0x26, 0x1d, 0x0f), cWarnBd = Color.FromArgb(0x5c, 0x45, 0x20),
+        cBadBg = Color.FromArgb(0x26, 0x12, 0x15), cBadBd = Color.FromArgb(0x5c, 0x22, 0x29);
 
     static readonly Regex TerminalWords = new("COMMODIT|SHOP INVENTOR|LOCAL MARKET|IN DEMAND|YOUR INVENTOR|SHOP QUANTIT", RegexOptions.IgnoreCase);
     static readonly Regex CodeRe = new("^[A-Z2-9]{12}$");
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
 
-    // Größe in logischen Pixeln (identisch zur Linux-Qt6-Version): großes Fenster hochkant, kleines Mini-Fenster immer im Vordergrund
-    const int FW = 468, FH = 760, CW = 428, MW = 324, MH = 174;
-    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.11.0";
+    // Größe in logischen Pixeln (identisch zur Linux-Qt6-Version)
+    const int FW = 468, FH = 760, CW = 428, MW = 336, MH = 176;
+    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.0";
 
     readonly Config cfg = Config.Load();
     readonly bool startInTray;
+    readonly bool startRun;
+    readonly Dictionary<(string fam, float size, FontStyle style), Font> fontCache = new();
+    Image logoImg;
+    bool excludeCaptureOk;
+
     bool running, busy, wasScan, wasAuto;
     string lastPrint = "";
     DateTime nextAuto = DateTime.MinValue, lastPing = DateTime.MinValue;
-    // Scans, die gewartet haben, weil die Website nicht offen war. Werden gesendet, sobald sie offen ist.
+    // Scans, die gewartet haben, weil die Website nicht offen war oder kurz nicht erreichbar war.
     readonly List<JsonObject> queue = new();
     bool flushing, popped;
     DateTime lastWebCheck = DateTime.MinValue;
@@ -43,17 +52,17 @@ class MainForm : Form
     Color stateCol = cDim;
     int page;
 
-    // Bedienelemente, werden beim Sprachwechsel neu gebaut
+    // Bedienelemente, werden beim Sprach- oder DPI-Wechsel neu gebaut
     Panel full, mini, pgScan, pgSet, pgHelp;
     Seg nav, langSeg;
-    RButton bPin, bUnpin, bStart, bNow, bSave, bMiniScan, bMiniAuto;
+    RButton bPin, bCompact, bMiniPin, bUnpin, bStart, bNow, bSave, bMiniScan, bMiniAuto, bMiniStart;
     TextBox tUrl, tCode;
     KeyBox kScan, kAuto;
     NumericUpDown nInt;
     Toggle cAutoMode, cSound, cNotify, cAutostart, cTop;
-    Label lState, lStateSub, lLast, lLastSub, lEngine, lMiniState, lMiniSub, lMiniLast, lQueue;
+    Label lState, lStateSub, lLast, lLastSub, lEngine, lMiniState, lMiniSub, lMiniLast, lQueue, setSpacer;
     RButton bQueueOpen;
-    CardPanel heroCard, miniCard, updBanner, newsCard, logCard, logWrap;
+    CardPanel heroCard, miniCard, updBanner, newsCard, logCard;
     PillBadge stBadge, kbdBadge, engBadge, updBadge;
     Label lUpdTitle, lUpdSub, lUpdVer;
     RButton bUpdBanner, bUpdSet;
@@ -63,10 +72,12 @@ class MainForm : Form
     Panel dot, miniDot;
     ListBox log;
     NotifyIcon tray;
-    ToolStripMenuItem miAuto;
+    ToolStripMenuItem miAuto, miPin, miCompact;
     ToolTip tips;
     System.Windows.Forms.Timer timer;
     bool loading;
+    int setBottomNoOvl, setBottomWithOvl;
+
     // Overlay über dem Spiel (Beta). Erscheint nur, wenn der Server es für dieses Konto erlaubt.
     OverlayForm ovl;
     bool ovlAllowed, ovlBusy;
@@ -77,6 +88,7 @@ class MainForm : Form
     Toggle cOvl, cGlog;
     Label lGlog;
     GameLogWatcher glog;
+    bool glogSearching;
     DateTime nextGlog = DateTime.MinValue;
     bool glogBusy;
     string ovlNote; long ovlNoteRev = -1; DateTime ovlNoteUntil;
@@ -84,10 +96,17 @@ class MainForm : Form
     float k;
     int S(float v) => (int)Math.Round(v * k);
 
-    readonly bool startRun;
-    public MainForm(bool tray, bool run = false, bool updated = false)
+    Font F(string fam, float size, FontStyle style = FontStyle.Regular)
     {
-        startInTray = tray; startRun = run;
+        var key = (fam, size, style);
+        if (!fontCache.TryGetValue(key, out var f))
+            fontCache[key] = f = new Font(fam, size, style);
+        return f;
+    }
+
+    public MainForm(bool trayStart, bool run = false, bool updated = false)
+    {
+        startInTray = trayStart; startRun = run;
         Lang.Code = cfg.Lang;
         showNews = updated || (Config.ConfigExisted && !string.Equals(cfg.LastSeenVersion, Ver, StringComparison.OrdinalIgnoreCase));
         if (!Config.ConfigExisted && string.IsNullOrEmpty(cfg.LastSeenVersion))
@@ -99,7 +118,7 @@ class MainForm : Form
         k = DeviceDpi / 96f;
         Text = "Cargo Deck Price Capture";
         BackColor = cBg; ForeColor = cText;
-        Font = new Font("Segoe UI", 9.75f);
+        Font = F("Segoe UI", 9.75f);
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         using (var s = typeof(MainForm).Assembly.GetManifestResourceStream("CargoDeckScanner.app.ico"))
@@ -109,7 +128,8 @@ class MainForm : Form
         Build();
         LoadForm();
         SetupTray();
-        ApplyPin(false);
+        ApplyCompact(cfg.Compact, false);
+        ApplyTopMost(cfg.TopMost, false);
         ovl = new OverlayForm();
         ovl.Command += (c, id) => _ = OvlCmd(c, id);
         ovl.Moved2 += () => { cfg.OvlX = ovl.Left; cfg.OvlY = ovl.Top; cfg.Save(); };
@@ -119,12 +139,39 @@ class MainForm : Form
     }
 
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT val, int size);
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        int on = 1; try { DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }   // dunkle Titelleiste
-        try { int c = 0x000C0A09; DwmSetWindowAttribute(Handle, 35, ref c, 4); } catch { }   // Titelleiste in Obsidian (Windows 11)
-        try { int r = 2; DwmSetWindowAttribute(Handle, 33, ref r, 4); } catch { }   // runde Ecken (Windows 11)
+        int on = 1; try { DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }       // dunkle Titelleiste
+        try { int c = 0x00080707; DwmSetWindowAttribute(Handle, 35, ref c, 4); } catch { } // Titelleiste #070708 (BGR)
+        try { int r = 2; DwmSetWindowAttribute(Handle, 33, ref r, 4); } catch { }          // runde Ecken (Windows 11)
+        try { excludeCaptureOk = SetWindowDisplayAffinity(Handle, 0x00000011); } catch { excludeCaptureOk = false; } // WDA_EXCLUDEFROMCAPTURE
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (Program.WM_SHOWME != 0 && m.Msg == Program.WM_SHOWME)
+        {
+            ShowWindow();
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        float nk = DeviceDpi / 96f;
+        if (Math.Abs(nk - k) < 0.01f) return;
+        ReadForm();
+        k = nk;
+        Build();
+        LoadForm();
+        ApplyCompact(cfg.Compact, false);
+        ApplyTopMost(cfg.TopMost, false);
     }
 
     // Dunkle Scrollleisten wie im Windows Explorer im Dunkelmodus
@@ -135,14 +182,13 @@ class MainForm : Form
     static Color FillOf(Control p) => p is CardPanel cp ? cp.Fill : p.BackColor;
     Label L(Control parent, string text, int x, int y, Color? col = null, float size = 9.75f, bool bold = false, int w = 0, int h = 0)
     {
-        var l = new Label { Text = text, Left = S(x), Top = S(y), AutoSize = w == 0, ForeColor = col ?? cText, BackColor = FillOf(parent), Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular), UseMnemonic = false };
+        var l = new Label { Text = text, Left = S(x), Top = S(y), AutoSize = w == 0, ForeColor = col ?? cText, BackColor = FillOf(parent), Font = F("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular), UseMnemonic = false };
         if (w > 0) { l.Width = S(w); l.Height = S(h > 0 ? h : 22); }
         parent.Controls.Add(l); return l;
     }
-    // Text mit Zeilenumbruch, Höhe passt sich an. Gibt die Unterkante zurück.
-    int Wrap(Control parent, string text, int x, int y, int w, Color col, float size = 9.5f, bool bold = false)
+    int Wrap(Control parent, string text, int x, int y, int w, Color col, float size = 9f, bool bold = false)
     {
-        var f = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
+        var f = F("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
         var sz = TextRenderer.MeasureText(text, f, new Size(S(w), int.MaxValue), TextFormatFlags.WordBreak);
         var l = new Label { Text = text, Left = S(x), Top = S(y), Width = S(w), Height = sz.Height + S(2), ForeColor = col, BackColor = FillOf(parent), Font = f, UseMnemonic = false };
         parent.Controls.Add(l);
@@ -150,37 +196,37 @@ class MainForm : Form
     }
     TextBox Tb(Control parent, int x, int y, int w, bool mono = false)
     {
-        var t = new TextBox { Left = S(x), Top = S(y), Width = S(w), BackColor = cBgIn, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = mono ? new Font("Consolas", 13f, FontStyle.Bold) : new Font("Segoe UI", 10.5f) };
+        var t = new TextBox { Left = S(x), Top = S(y), Width = S(w), BackColor = cBgIn, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = mono ? F("Consolas", 13f, FontStyle.Bold) : F("Segoe UI", 10.5f) };
         parent.Controls.Add(t); return t;
     }
-    RButton Btn(Control parent, string text, int x, int y, int w, int h, bool primary, string icon = null, float size = 10.5f)
+    RButton Btn(Control parent, string text, int x, int y, int w, int h, bool primary, string iconKind = null, float size = 10f, bool iconRight = false)
     {
-        var b = new RButton { Text = text, Left = S(x), Top = S(y), Width = S(w), Height = S(h), Primary = primary, Icon = icon, ForeColor = cText, Font = new Font("Segoe UI", size, FontStyle.Bold), Accent = cAccent, Fill = cPanel2, Line = cLine2 };
+        var b = new RButton { Text = text, Left = S(x), Top = S(y), Width = S(w), Height = S(h), Primary = primary, IconKind = iconKind, IconRight = iconRight, ForeColor = cText, Font = F("Segoe UI", size, FontStyle.Bold), Accent = cAccent, Fill = cPanel2, Line = cLine2 };
         parent.Controls.Add(b); return b;
     }
     Toggle Tg(Control parent, string text, int x, int y)
     {
-        var t = new Toggle { Text = text, Left = S(x), Top = S(y), BackColor = FillOf(parent), ForeColor = cText, OnColor = cAccent, OffColor = cLine2, Font = new Font("Segoe UI", 10f) };
-        t.Size = t.Measure();
+        var t = new Toggle { Text = text, Left = S(x), Top = S(y), BackColor = FillOf(parent), ForeColor = cText, OnColor = cAccent, OffColor = cLine2, Font = F("Segoe UI", 9.75f) };
+        t.Size = t.Measure(k);
         parent.Controls.Add(t); return t;
     }
     KeyBox KB(Control parent, int x, int y)
     {
-        var kb = new KeyBox { Left = S(x), Top = S(y), Width = S(96), Height = S(30), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Cursor = Cursors.Hand, UseVisualStyleBackColor = false, BackColor = cPanel2, ForeColor = cAccent, TabStop = true };
+        var kb = new KeyBox { Left = S(x), Top = S(y), Width = S(96), Height = S(30), FlatStyle = FlatStyle.Flat, Font = F("Segoe UI", 10f, FontStyle.Bold), Cursor = Cursors.Hand, UseVisualStyleBackColor = false, BackColor = cPanel2, ForeColor = cAccent, TabStop = true };
         kb.FlatAppearance.BorderColor = cLine2; kb.FlatAppearance.MouseOverBackColor = cPanel3;
-        kb.Changed += (s, e) => { bSave.Primary = true; bSave.Invalidate(); Log(T("new_key", KeyNames.Name(kb.Vk))); };
+        kb.Changed += (s, e) => OnKeyChanged(kb);
         parent.Controls.Add(kb); return kb;
     }
-    CardPanel Card(Control parent, int y, int h, string title, int x = 0, int w = CW, bool glow = false, Color? leftAccent = null)
+    CardPanel Card(Control parent, int y, int h, string title, int x = 0, int w = CW)
     {
-        var p = new CardPanel { Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = cPanel, LineColor = cLine, GlowColor = cAccent, Glow = glow, LeftAccent = leftAccent, BackColor = cPanel };
+        var p = new CardPanel { Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = cPanel, LineColor = cLine, BackColor = cPanel };
         parent.Controls.Add(p);
-        if (title != null) L(p, title.ToUpperInvariant(), 16, 12, cMuted, 8.25f, true);
+        if (title != null) L(p, title, 16, 12, cMuted, 9f, true);
         return p;
     }
-    PillBadge Badge(Control parent, string text, int x, int y, int w, int h, Color fill, Color border, Color fg, bool mono = false, float size = 8.5f, int radius = 10)
+    PillBadge Badge(Control parent, string text, int x, int y, int w, int h, Color fill, Color border, Color fg, bool mono = false, float size = 8.5f, int radius = 6)
     {
-        var b = new PillBadge { Text = text, Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = fill, Border = border, ForeColor = fg, Radius = radius, Font = new Font(mono ? "Consolas" : "Segoe UI", size, FontStyle.Bold) };
+        var b = new PillBadge { Text = text, Left = S(x), Top = S(y), Width = S(w), Height = S(h), Fill = fill, Border = border, ForeColor = fg, Radius = radius, Font = F(mono ? "Consolas" : "Segoe UI", size, FontStyle.Bold) };
         parent.Controls.Add(b); return b;
     }
     Panel Dot(Control parent, int x, int y, int size)
@@ -189,12 +235,37 @@ class MainForm : Form
         d.Paint += (s, e) =>
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var col = stateCol;
-            using (var glow = new SolidBrush(Color.FromArgb(50, col))) e.Graphics.FillEllipse(glow, 0, 0, d.Width - 1, d.Height - 1);
-            float m = d.Width * 0.22f;
-            using var b = new SolidBrush(col); e.Graphics.FillEllipse(b, m, m, d.Width - 1 - 2 * m, d.Height - 1 - 2 * m);
+            using var b = new SolidBrush(stateCol);
+            e.Graphics.FillEllipse(b, 0.5f, 0.5f, d.Width - 1.5f, d.Height - 1.5f);
         };
         parent.Controls.Add(d); return d;
+    }
+    Panel HLine(Control parent, int x, int y, int w)
+    {
+        var ln = new Panel { Left = S(x), Top = S(y), Width = S(w), Height = 1, BackColor = cLine };
+        parent.Controls.Add(ln); return ln;
+    }
+
+    void OnKeyChanged(KeyBox kb)
+    {
+        if (kb == kScan && kAuto != null && kb.Vk == kAuto.Vk)
+        {
+            kb.Vk = cfg.ScanVk;
+            Log(T("same_key"));
+            Beep(Sound.Error);
+            return;
+        }
+        if (kb == kAuto && kScan != null && kb.Vk == kScan.Vk)
+        {
+            kb.Vk = cfg.AutoVk;
+            Log(T("same_key"));
+            Beep(Sound.Error);
+            return;
+        }
+        ReadForm();
+        if (running) ShowRunning();
+        if (bSave != null) { bSave.Primary = true; bSave.Invalidate(); }
+        Log(T("new_key", KeyNames.Name(kb.Vk)));
     }
 
     // ---------------- Aufbau ----------------
@@ -202,35 +273,42 @@ class MainForm : Form
     {
         SuspendLayout();
         while (Controls.Count > 0) { var c0 = Controls[0]; Controls.RemoveAt(0); c0.Dispose(); }
+        logoImg?.Dispose(); logoImg = null;
         tips?.Dispose(); tips = new ToolTip();
         full = new Panel { Left = 0, Top = 0, Width = S(FW), Height = S(FH), BackColor = cBg };
         mini = new Panel { Left = 0, Top = 0, Width = S(MW), Height = S(MH), BackColor = cBg, Visible = false };
         Controls.Add(full); Controls.Add(mini);
 
-        // Kopf (identisch zur Linux-App: Logo + Cargo Deck + Price Capture · v1.11.0 | DE EN FR + Pin)
-        var logo = new PictureBox { Left = S(20), Top = S(16), Width = S(36), Height = S(36), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
-        if (Icon != null) { using var tmpIco = new Icon(Icon, 64, 64); logo.Image = tmpIco.ToBitmap(); }
+        // Kopf: LOCKED Cargo Deck Wortmarke + Price Capture · v1.12.0 | DE EN FR + Pin (Vollgröße) + Kompakt (optional)
+        var logo = new PictureBox { Left = S(20), Top = S(17), Width = S(34), Height = S(34), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
+        if (Icon != null) { using var tmpIco = new Icon(Icon, 64, 64); logoImg = tmpIco.ToBitmap(); logo.Image = logoImg; }
         full.Controls.Add(logo);
-        var t1 = L(full, "Cargo", 66, 13, cText, 13.5f, true);
-        L(full, "Deck", 66 + (int)(t1.PreferredWidth / k), 13, cAccent, 13.5f, true);
-        L(full, $"{T("subtitle")} · v{Ver}", 67, 36, cMuted, 8.5f);
-        langSeg = new Seg { Left = S(298), Top = S(18), Width = S(108), Height = S(32), SolidActive = true, Items = new[] { "DE", "EN", "FR" }, Font = new Font("Segoe UI", 8.75f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
-        langSeg.Selected = Lang.Code == "fr" ? 2 : Lang.Code == "en" ? 1 : 0;
-        langSeg.Changed += (s, e) => SwitchLang(langSeg.Selected == 2 ? "fr" : langSeg.Selected == 1 ? "en" : "de");
-        full.Controls.Add(langSeg);
-        bPin = Btn(full, "", 414, 18, 34, 32, false, "", 10.5f);
-        tips.SetToolTip(bPin, T("pin"));
-        bPin.Click += (s, e) => ApplyPin(true, true);
+        var t1 = L(full, "Cargo", 62, 13, cText, 13.5f, true);
+        L(full, "Deck", 62 + (int)(t1.PreferredWidth / k), 13, cAccent, 13.5f, true);
+        L(full, $"{T("subtitle")} · v{Ver}", 63, 36, cDim, 8.25f);
 
-        // Reiter (3 Segmente mit großzügigem Abstand)
-        nav = new Seg { Left = S(20), Top = S(66), Width = S(CW), Height = S(42), Items = new[] { T("nav_scan"), T("nav_set"), T("nav_help") }, Font = new Font("Segoe UI", 9.75f), ForeColor = cText, Fill = cPanel, Line = cLine, Accent = cAccent, Muted = cMuted };
+        langSeg = new Seg { Left = S(274), Top = S(19), Width = S(96), Height = S(30), Items = new[] { "DE", "EN", "FR" }, Font = F("Segoe UI", 8.5f), ForeColor = cText, Fill = cBgIn, Line = cLine, Accent = cAccent, Muted = cDim };
+        langSeg.Selected = Lang.Code == "fr" ? 2 : Lang.Code == "en" ? 1 : 0;
+        langSeg.Changed += (s, e) => { var code = langSeg.Selected == 2 ? "fr" : langSeg.Selected == 1 ? "en" : "de"; if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(() => SwitchLang(code))); else SwitchLang(code); };
+        full.Controls.Add(langSeg);
+
+        bPin = Btn(full, "", 378, 19, 32, 30, false, "pin", 9.5f);
+        bPin.Click += (s, e) => ApplyTopMost(!cfg.TopMost, true);
+
+        bCompact = Btn(full, "", 416, 19, 32, 30, false, "compact", 9.5f);
+        tips.SetToolTip(bCompact, T("compact_on"));
+        bCompact.Click += (s, e) => ApplyCompact(true, true);
+
+        // Reiter (ruhiger neutraler Umschalter)
+        nav = new Seg { Left = S(20), Top = S(64), Width = S(CW), Height = S(38), Items = new[] { T("nav_scan"), T("nav_set"), T("nav_help") }, Font = F("Segoe UI", 9.5f), ForeColor = cText, Fill = cBgIn, Line = cLine, Accent = cAccent, Muted = cDim };
         full.Controls.Add(nav);
 
-        // Kompaktes 1-Klick-Update-Banner (nur sichtbar wenn neue Version da ist)
-        updBanner = Card(full, 118, 60, null, 20, CW, false, cAccent);
-        lUpdTitle = L(updBanner, "", 16, 10, cText, 9.75f, true, 266, 20);
-        lUpdSub = L(updBanner, "", 16, 31, cMuted, 8.25f, false, 266, 20);
-        bUpdBanner = Btn(updBanner, T("upd_btn"), CW - 134, 14, 120, 32, true, null, 9f);
+        // Kompaktes 1-Klick-Update-Banner (nur für Standalone-Builds, nicht Store)
+        updBanner = Card(full, 112, 58, null, 20, CW);
+        updBanner.LineColor = cWarnBd;
+        lUpdTitle = L(updBanner, "", 16, 9, cText, 9.5f, true, 266, 20);
+        lUpdSub = L(updBanner, "", 16, 30, cMuted, 8.25f, false, 266, 20);
+        bUpdBanner = Btn(updBanner, T("upd_btn"), CW - 134, 13, 120, 32, true, null, 8.75f);
         bUpdBanner.Click += (s, e) => _ = StartUpdateAsync();
         updBanner.Visible = false;
 
@@ -238,14 +316,15 @@ class MainForm : Form
         newsCard = BuildNewsCard();
         full.Controls.Add(newsCard);
 
-        pgScan = new Panel { Left = S(20), Top = S(122), Width = S(CW), Height = S(FH - 122 - 16), BackColor = cBg };
-        pgSet = new Panel { Left = S(20), Top = S(122), Width = S(CW + 14), Height = S(FH - 122 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
-        pgHelp = new Panel { Left = S(20), Top = S(122), Width = S(CW + 14), Height = S(FH - 122 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
+        pgScan = new Panel { Left = S(20), Top = S(114), Width = S(CW), Height = S(FH - 114 - 16), BackColor = cBg };
+        pgSet = new Panel { Left = S(20), Top = S(114), Width = S(CW + 14), Height = S(FH - 114 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
+        pgHelp = new Panel { Left = S(20), Top = S(114), Width = S(CW + 14), Height = S(FH - 114 - 16), BackColor = cBg, AutoScroll = true, Visible = false };
         full.Controls.Add(pgScan); full.Controls.Add(pgSet); full.Controls.Add(pgHelp);
         Dark(pgSet); Dark(pgHelp); Dark(pgScan);
         nav.Changed += (s, e) => ShowPage(nav.Selected);
 
         BuildScan(); BuildSettings(); BuildHelp(); BuildMini();
+        SyncPinControls();
         RenderUpdateUi();
         ShowPage(page);
         ShowQueue();
@@ -265,14 +344,16 @@ class MainForm : Form
 
     CardPanel BuildNewsCard()
     {
-        var nc = new CardPanel { Left = S(20), Top = S(118), Width = S(CW), Height = S(100), Fill = cPanel, LineColor = cLine, GlowColor = cGood, LeftAccent = cGood, BackColor = cPanel, Visible = false };
-        L(nc, T("news_title", Ver), 16, 11, cGood, 9.75f, true, 286, 22);
+        var nc = new CardPanel { Left = S(20), Top = S(112), Width = S(CW), Height = S(100), Fill = cPanel, LineColor = cGoodBd, BackColor = cPanel, Visible = false };
+        L(nc, T("news_title", Ver), 16, 11, cGood, 9.5f, true, 286, 20);
         var bOk = Btn(nc, T("news_ok"), CW - 108, 8, 94, 26, false, null, 8.5f);
         bOk.Click += (s, e) => DismissNews();
         int ny = 38;
         foreach (var pt in CurrentNotes())
         {
-            L(nc, "•", 16, ny - 1, cAccent, 10.5f, true);
+            var bl = new Panel { Left = S(17), Top = S(ny + 5), Width = S(5), Height = S(5), BackColor = cPanel };
+            bl.Paint += (s, e) => { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; using var b = new SolidBrush(cAccent); e.Graphics.FillEllipse(b, 0, 0, bl.Width - 1, bl.Height - 1); };
+            nc.Controls.Add(bl);
             ny = Wrap(nc, pt, 30, ny, CW - 46, cText, 8.75f) + 4;
         }
         nc.Height = S(ny + 8);
@@ -281,8 +362,8 @@ class MainForm : Form
 
     void LayoutTopBanner()
     {
-        if (pgScan == null || pgScan.IsDisposed) return;
-        int topPx = S(122);
+        if (IsDisposed || pgScan == null || pgScan.IsDisposed) return;
+        int topPx = S(114);
         if (updBanner != null && updBanner.Visible) topPx = updBanner.Bottom + S(10);
         else if (newsCard != null && newsCard.Visible) topPx = newsCard.Bottom + S(10);
         int hPx = Math.Max(S(260), S(FH - 16) - topPx);
@@ -291,12 +372,12 @@ class MainForm : Form
         pgHelp.Top = topPx; pgHelp.Height = hPx;
         if (logCard != null && !logCard.IsDisposed)
         {
-            int rem = hPx - S(402);
-            if (rem < S(112))
+            int rem = hPx - S(382);
+            if (rem < S(124))
             {
                 pgScan.AutoScroll = true;
                 pgScan.Width = S(CW + 14);
-                logCard.Height = S(132);
+                logCard.Height = S(148);
             }
             else
             {
@@ -304,61 +385,64 @@ class MainForm : Form
                 pgScan.Width = S(CW);
                 logCard.Height = rem;
             }
-            if (logWrap != null && !logWrap.IsDisposed)
-            {
-                logWrap.Height = Math.Max(S(48), logCard.Height - S(48));
-                if (log != null && !log.IsDisposed) log.Height = Math.Max(S(32), logWrap.Height - S(12));
-            }
+            if (log != null && !log.IsDisposed)
+                log.Height = Math.Max(S(56), logCard.Height - S(52));
         }
     }
 
     void ApplyStatusBadge(Color col)
     {
         if (stBadge == null || stBadge.IsDisposed) return;
-        if (col == cGood) { stBadge.Text = T("badge_live"); stBadge.Fill = Color.FromArgb(0x11, 0x28, 0x1d); stBadge.Border = Color.FromArgb(0x22, 0x5a, 0x3c); stBadge.ForeColor = cGood; }
-        else if (col == cWarn) { stBadge.Text = T("badge_busy"); stBadge.Fill = Color.FromArgb(0x2b, 0x21, 0x12); stBadge.Border = Color.FromArgb(0x5e, 0x49, 0x24); stBadge.ForeColor = cWarn; }
-        else if (col == cBad) { stBadge.Text = T("badge_err"); stBadge.Fill = Color.FromArgb(0x2a, 0x14, 0x17); stBadge.Border = Color.FromArgb(0x5e, 0x25, 0x2c); stBadge.ForeColor = cBad; }
-        else { stBadge.Text = T("badge_idle"); stBadge.Fill = Color.FromArgb(0x18, 0x1c, 0x23); stBadge.Border = Color.FromArgb(0x2a, 0x30, 0x3d); stBadge.ForeColor = cMuted; }
+        if (col == cGood) { stBadge.Text = T("badge_live"); stBadge.Fill = cGoodBg; stBadge.Border = cGoodBd; stBadge.ForeColor = cGood; }
+        else if (col == cWarn) { stBadge.Text = T("badge_busy"); stBadge.Fill = cWarnBg; stBadge.Border = cWarnBd; stBadge.ForeColor = cWarn; }
+        else if (col == cBad) { stBadge.Text = T("badge_err"); stBadge.Fill = cBadBg; stBadge.Border = cBadBd; stBadge.ForeColor = cBad; }
+        else { stBadge.Text = T("badge_idle"); stBadge.Fill = cPanel2; stBadge.Border = cLine2; stBadge.ForeColor = cMuted; }
         stBadge.Invalidate();
     }
 
     void BuildScan()
     {
         var p = pgScan;
-        heroCard = Card(p, 0, 114, null, 0, CW, false, stateCol);
-        dot = Dot(heroCard, 18, 17, 18);
-        lState = L(heroCard, stateTitle, 44, 13, cText, 13f, true, 276, 26);
-        stBadge = Badge(heroCard, T("badge_idle"), CW - 92, 15, 76, 22, Color.FromArgb(0x18, 0x1c, 0x23), Color.FromArgb(0x2a, 0x30, 0x3d), cMuted);
+        heroCard = Card(p, 0, 112, null, 0, CW);
+        dot = Dot(heroCard, 16, 20, 9);
+        lState = L(heroCard, stateTitle, 32, 13, cText, 12.5f, true, 294, 24);
+        stBadge = Badge(heroCard, T("badge_idle"), CW - 94, 14, 78, 22, cPanel2, cLine2, cMuted);
         ApplyStatusBadge(stateCol);
-        lStateSub = L(heroCard, stateSub, 18, 45, cMuted, 9f, false, CW - 36, 32);
-        L(heroCard, T("key_scan"), 18, 82, cDim, 8.5f);
-        kbdBadge = Badge(heroCard, $"{T("ctrl")} {KeyNames.Name(cfg.ScanVk)}", 104, 78, 104, 24, cPanel2, cLine2, cAccent, true, 9f, 6);
+        lStateSub = L(heroCard, stateSub, 16, 44, cMuted, 9f, false, CW - 32, 30);
+        var lKey = L(heroCard, T("key_scan"), 16, 81, cDim, 8.5f);
+        int kbdX = Math.Max(98, 16 + (int)Math.Ceiling(lKey.PreferredWidth / k) + 10);
+        kbdBadge = Badge(heroCard, $"{T("ctrl")} {KeyNames.Name(cfg.ScanVk)}", kbdX, 77, 108, 24, cPanel2, cLine2, cAccent, true, 8.75f, 6);
 
-        bStart = Btn(p, running ? T("stop") : T("start"), 0, 126, CW, 48, !running, running ? "  " : "  ", 11.5f);
-        bNow = Btn(p, T("scan_now"), 0, 184, CW, 42, false, "  ", 10f);
+        bStart = Btn(p, running ? T("stop") : T("start"), 0, 122, CW, 44, !running, running ? "stop" : "play", 10.5f);
+        bNow = Btn(p, T("scan_now"), 0, 174, CW, 40, false, "scan", 9.75f);
 
-        var am = Card(p, 238, 52, null, 0, CW);
-        cAutoMode = Tg(am, T("auto"), 16, 13);
-        L(am, T("every"), 226, 16, cMuted, 9.25f);
-        nInt = new NumericUpDown { Left = S(296), Top = S(13), Width = S(52), Minimum = 3, Maximum = 60, Value = 5, BackColor = cBgIn, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Segoe UI", 9.5f) };
+        var am = Card(p, 224, 50, null, 0, CW);
+        cAutoMode = Tg(am, T("auto"), 14, 12);
+        var lSec = L(am, T("seconds"), 0, 15, cMuted, 9f);
+        int secW = (int)Math.Ceiling(lSec.PreferredWidth / k);
+        int secX = CW - 14 - secW;
+        lSec.Left = S(secX);
+        int nIntX = secX - 8 - 50;
+        nInt = new NumericUpDown { Left = S(nIntX), Top = S(13), Width = S(50), Minimum = 3, Maximum = 60, Value = 5, BackColor = cBgIn, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = F("Segoe UI", 9.25f) };
         am.Controls.Add(nInt);
-        L(am, T("seconds"), 356, 16, cMuted, 9.25f);
+        var lEv = L(am, T("every"), 0, 15, cMuted, 9f);
+        int evW = (int)Math.Ceiling(lEv.PreferredWidth / k);
+        lEv.Left = S(Math.Max(160, nIntX - 8 - evW));
 
-        var ls = Card(p, 302, 88, T("last_title"), 0, CW);
-        lLast = L(ls, lastTitle, 16, 34, cText, 11f, true, CW - 32, 24);
-        lLastSub = L(ls, lastSub, 16, 58, cMuted, 8.75f, false, CW - 32, 24);
-        bQueueOpen = Btn(ls, T("q_open"), CW - 144, 7, 130, 24, false, null, 8.5f);
+        var ls = Card(p, 284, 88, T("last_title"), 0, CW);
+        lLast = L(ls, lastTitle, 16, 36, cText, 10.5f, true, CW - 32, 22);
+        lLastSub = L(ls, lastSub, 16, 60, cMuted, 8.5f, false, CW - 32, 20);
+        bQueueOpen = Btn(ls, T("q_open"), CW - 146, 8, 132, 26, false, "arrow_r", 8.5f, true);
         bQueueOpen.Click += (s, e) => OpenSite();
 
-        int lgTop = 402;
-        logCard = Card(p, lgTop, FH - 122 - 16 - lgTop, T("log_title"), 0, CW);
-        engBadge = Badge(logCard, T("engine_load"), CW - 118, 8, 102, 22, Color.FromArgb(0x18, 0x1c, 0x23), Color.FromArgb(0x2a, 0x30, 0x3d), cMuted);
-        logWrap = new CardPanel { Left = S(14), Top = S(36), Width = S(CW - 28), Height = logCard.Height - S(48), Fill = cBgIn, LineColor = Color.FromArgb(0x1e, 0x23, 0x2d), Radius = 8, BackColor = cBgIn };
-        log = new ListBox { Left = S(8), Top = S(6), Width = logWrap.Width - S(16), Height = logWrap.Height - S(12), BackColor = cBgIn, ForeColor = cMuted, BorderStyle = BorderStyle.None, IntegralHeight = false, Font = new Font("Consolas", 8.5f), SelectionMode = SelectionMode.None };
+        int lgTop = 382;
+        logCard = Card(p, lgTop, Math.Max(148, FH - 114 - 16 - lgTop), T("log_title"), 0, CW);
+        engBadge = Badge(logCard, T("engine_load"), CW - 112, 9, 96, 22, cPanel2, cLine2, cMuted);
+        HLine(logCard, 14, 38, CW - 28);
+        log = new ListBox { Left = S(14), Top = S(44), Width = S(CW - 28), Height = Math.Max(S(56), logCard.Height - S(52)), BackColor = cPanel, ForeColor = cMuted, BorderStyle = BorderStyle.None, IntegralHeight = false, Font = F("Consolas", 8.5f), SelectionMode = SelectionMode.None };
         foreach (var l in logLines) log.Items.Add(l);
         Dark(log);
-        logWrap.Controls.Add(log);
-        logCard.Controls.Add(logWrap);
+        logCard.Controls.Add(log);
         ShowEngine();
 
         bStart.Click += (s, e) => { if (running) StopScanner(); else StartScanner(); };
@@ -366,75 +450,86 @@ class MainForm : Form
         {
             if (!running) StartScanner();
             if (!running) return;
-            if (!cfg.Pinned) WindowState = FormWindowState.Minimized;
-            await Task.Delay(700);
+            if (!cfg.Compact && !cfg.TopMost && !excludeCaptureOk) WindowState = FormWindowState.Minimized;
+            await Task.Delay(excludeCaptureOk ? 120 : 700);
             await Scan(false);
         };
         cAutoMode.CheckedChanged += (s, e) => { if (loading) return; ReadForm(); if (running) ShowRunning(); SyncAuto(); };
-        nInt.ValueChanged += (s, e) => { if (!loading) ReadForm(); if (running) ShowRunning(); };
+        nInt.ValueChanged += (s, e) => { if (loading) return; ReadForm(); if (running) ShowRunning(); };
     }
 
     void BuildSettings()
     {
         var p = pgSet;
-        int sw = CW - 12;
-        var pv = Card(p, 0, 194, T("conn_title"), 0, sw);
-        L(pv, T("url"), 16, 36, cMuted, 9f);
+        int sw = CW - 12, sy = 0;
+        var pv = Card(p, sy, 194, T("conn_title"), 0, sw);
+        L(pv, T("url"), 16, 36, cMuted, 8.75f);
         tUrl = Tb(pv, 16, 56, sw - 32);
-        L(pv, T("code"), 16, 98, cMuted, 9f);
+        L(pv, T("code"), 16, 98, cMuted, 8.75f);
         tCode = Tb(pv, 16, 118, sw - 32, true); tCode.CharacterCasing = CharacterCasing.Upper; tCode.MaxLength = 12;
-        Wrap(pv, T("code_hint"), 16, 150, sw - 32, cDim, 8.25f);
-        lQueue = L(pv, "", 16, 170, cWarn, 8.75f, true, sw - 32, 20);
+        int hy = Wrap(pv, T("code_hint"), 16, 150, sw - 32, cDim, 8.25f);
+        lQueue = L(pv, "", 16, hy + 6, cWarn, 8.5f, true, sw - 32, 20);
+        int pvH = Math.Max(194, hy + 30);
+        pv.Height = S(pvH);
+        sy += pvH + 12;
 
-        var pk = Card(p, 206, 194, T("keys_title"), 0, sw);
-        L(pk, T("keys_hint"), 16, 32, cDim, 8.5f);
-        L(pk, T("key_scan"), 16, 64, cText, 9.75f, false, 180, 22);
-        L(pk, T("ctrl"), 238, 64, cMuted, 9.5f);
-        kScan = KB(pk, sw - 112, 58);
-        L(pk, T("key_auto"), 16, 102, cText, 9.75f, false, 200, 22);
-        L(pk, T("ctrl"), 238, 102, cMuted, 9.5f);
-        kAuto = KB(pk, sw - 112, 96);
-        bSave = Btn(pk, T("save_restart"), 16, 142, sw - 32, 38, false, "  ", 9.75f);
+        var pk = Card(p, sy, 194, T("keys_title"), 0, sw);
+        L(pk, T("keys_hint"), 16, 34, cDim, 8.5f);
+        L(pk, T("key_scan"), 16, 65, cText, 9.5f, false, 180, 22);
+        L(pk, T("ctrl"), sw - 166, 65, cMuted, 9.25f);
+        kScan = KB(pk, sw - 112, 59);
+        L(pk, T("key_auto"), 16, 103, cText, 9.5f, false, 200, 22);
+        L(pk, T("ctrl"), sw - 166, 103, cMuted, 9.25f);
+        kAuto = KB(pk, sw - 112, 97);
+        bSave = Btn(pk, T("save_restart"), 16, 142, sw - 32, 38, false, "save", 9.5f);
         bSave.Click += (s, e) => SaveAndRestart();
+        sy += 194 + 12;
 
-        var po = Card(p, 412, 180, T("opt_title"), 0, sw);
+        var po = Card(p, sy, 180, T("opt_title"), 0, sw);
         cSound = Tg(po, T("opt_sound"), 16, 38);
         cNotify = Tg(po, T("opt_notify"), 16, 72);
         cAutostart = Tg(po, T("opt_autostart"), 16, 106);
         cTop = Tg(po, T("opt_top"), 16, 140);
+        sy += 180 + 12;
 
-        var pe = Card(p, 604, 76, T("engine_title"), 0, sw);
-        lEngine = L(pe, T("engine_load"), 16, 36, cMuted, 9f, false, sw - 32, 34);
+        var pe = Card(p, sy, 78, T("engine_title"), 0, sw);
+        lEngine = L(pe, T("engine_load"), 16, 36, cMuted, 8.75f, false, sw - 32, 34);
         ShowEngine();
+        sy += 78 + 12;
 
-        var pu = Card(p, 692, 110, T("upd_title"), 0, sw);
-        updBadge = Badge(pu, T("upd_current"), sw - 112, 9, 96, 22, Color.FromArgb(0x11, 0x28, 0x1d), Color.FromArgb(0x22, 0x5a, 0x3c), cGood);
-        lUpdVer = L(pu, $"Cargo Deck Price Capture · v{Ver}", 16, 36, cText, 9.25f, false, sw - 32, 22);
-        bUpdSet = Btn(pu, T("upd_check"), 16, 64, sw - 146, 34, false, null, 9f);
+        var pu = Card(p, sy, 110, T("upd_title"), 0, sw);
+        updBadge = Badge(pu, T("upd_current"), sw - 112, 9, 96, 22, cGoodBg, cGoodBd, cGood);
+        lUpdVer = L(pu, Packaged.IsPackaged ? T("upd_store") : $"Cargo Deck Price Capture · v{Ver}", 16, 36, cText, 9f, false, sw - 32, 22);
+        bUpdSet = Btn(pu, T("upd_check"), 16, 64, sw - 146, 34, false, null, 8.75f);
+        bUpdSet.Visible = !Packaged.IsPackaged;
         bUpdSet.Click += (s, e) => { if (updInfo != null && Updater.VerGt(updInfo.Ver, Ver)) _ = StartUpdateAsync(); else _ = CheckUpdatesAsync(true); };
-        var bNews = Btn(pu, T("news_btn"), sw - 122, 64, 106, 34, false, null, 9f);
+        var bNews = Btn(pu, T("news_btn"), Packaged.IsPackaged ? 16 : sw - 122, 64, Packaged.IsPackaged ? sw - 32 : 106, 34, false, null, 8.75f);
         bNews.Click += (s, e) => { showNews = true; RenderUpdateUi(); };
+        sy += 110 + 12;
 
-        pOvl = Card(p, 814, 10, T("ov_title"), 0, sw);
+        setBottomNoOvl = sy;
+        pOvl = Card(p, sy, 10, T("ov_title"), 0, sw);
         cOvl = Tg(pOvl, T("ov_show"), 16, 38);
         int oy = Wrap(pOvl, T("ov_hint"), 16, 72, sw - 32, cMuted, 8.5f);
         pOvl.Height = S(oy + 14);
         pOvl.Visible = ovlAllowed;
-        int gy0 = 814 + oy + 26;
+        int gy0 = sy + oy + 26;
         pGlog = Card(p, gy0, 10, T("gl_title"), 0, sw);
         cGlog = Tg(pGlog, T("gl_on"), 16, 38);
         lGlog = L(pGlog, "", 16, 72, cMuted, 8.5f, false, sw - 152, 20);
-        var bPick = Btn(pGlog, T("gl_pick"), sw - 128, 66, 112, 28, false, null, 8.75f);
+        var bPick = Btn(pGlog, T("gl_pick"), sw - 128, 66, 112, 28, false, null, 8.5f);
         int gy = Wrap(pGlog, T("gl_hint"), 16, 102, sw - 32, cMuted, 8.5f);
         pGlog.Height = S(gy + 14);
         pGlog.Visible = ovlAllowed;
-        L(p, " ", 0, gy0 + gy + 20, cBg, 6f);   // Platz unten beim Scrollen
+        setBottomWithOvl = gy0 + gy + 22;
+        setSpacer = L(p, " ", 0, ovlAllowed ? setBottomWithOvl : setBottomNoOvl, cBg, 6f);
         ShowGlog();
+
         cGlog.CheckedChanged += (s, e) => { if (loading) return; cfg.GameLog = cGlog.Checked; cfg.Save(); glog = null; ShowGlog(); };
         bPick.Click += (s, e) =>
         {
             using var d = new OpenFileDialog { Filter = "Game.log|Game.log|Log|*.log", FileName = "Game.log" };
-            try { var f = GameLogWatcher.Find(cfg.GameLogPath); if (f != null) d.InitialDirectory = System.IO.Path.GetDirectoryName(f); } catch { }
+            try { var f = glog?.Path ?? GameLogWatcher.Find(cfg.GameLogPath); if (f != null) d.InitialDirectory = System.IO.Path.GetDirectoryName(f); } catch { }
             if (d.ShowDialog(this) == DialogResult.OK) { cfg.GameLogPath = d.FileName; cfg.Save(); glog = null; ShowGlog(); }
         };
         cOvl.CheckedChanged += (s, e) => { if (loading) return; cfg.Overlay = cOvl.Checked; cfg.Save(); ApplyOvl(); };
@@ -442,7 +537,7 @@ class MainForm : Form
         cSound.CheckedChanged += (s, e) => { if (loading) return; ReadForm(); if (cfg.Sounds) Sound.Play(Sound.On); };
         cNotify.CheckedChanged += (s, e) => { if (!loading) ReadForm(); };
         cAutostart.CheckedChanged += (s, e) => { if (!loading) ReadForm(); };
-        cTop.CheckedChanged += (s, e) => { if (loading) return; ReadForm(); if (!cfg.Pinned) TopMost = cfg.TopMost; };
+        cTop.CheckedChanged += (s, e) => { if (loading) return; ApplyTopMost(cTop.Checked, true); };
         tUrl.Leave += (s, e) => { if (!loading) ReadForm(); };
         tCode.TextChanged += (s, e) =>
         {
@@ -452,62 +547,89 @@ class MainForm : Form
         tCode.Leave += (s, e) => { if (!loading) ReadForm(); };
     }
 
+    // Überarbeitete 4-Schritte-Anleitung im redaktionellen CargoDeck-Guide-Stil (identisch zur Linux-App)
     void BuildHelp()
     {
         var p = pgHelp;
         int y = 0, x = 0, w = CW - 12;
-        L(p, T("help_title"), x, y, cText, 12.5f, true); y += 32;
-        var steps = new[] { ("h1_t", T("h1")), ("h2_t", T("h2")), ("h3_t", T("h3")), ("h4_t", T("h4", KeyNames.Name(cfg.ScanVk))), ("h5_t", T("h5")) };
+        L(p, T("help_title"), x, y, cText, 12.5f, true); y += 26;
+        y = Wrap(p, T("help_lead"), x, y, w, cMuted, 8.75f) + 12;
+
+        // 3-Spalten-Kurzübersicht (flach, ohne Box-in-Box)
+        var st = Card(p, y, 56, null, x, w);
+        int colW = w / 3;
+        var stats = new[] { ("stat1_v", "stat1_l"), ("stat2_v", "stat2_l"), ("stat3_v", "stat3_l") };
+        for (int i = 0; i < 3; i++)
+        {
+            int cx = i * colW;
+            if (i > 0)
+            {
+                var vl = new Panel { Left = S(cx), Top = S(12), Width = 1, Height = S(32), BackColor = cLine };
+                st.Controls.Add(vl);
+            }
+            L(st, T(stats[i].Item1), cx + 12, 10, cText, 9.25f, true, colW - 18, 18);
+            L(st, T(stats[i].Item2), cx + 12, 30, cDim, 8f, false, colW - 18, 16);
+        }
+        y += 68;
+
+        // Eine ruhige Schritt-Karte mit 1px-Trennlinien und LOCKED 24x24 Schritt-Kreisen
+        var sc = Card(p, y, 10, null, x, w);
+        var steps = new[] { ("h1_t", T("h1")), ("h2_t", T("h2")), ("h3_t", T("h3", KeyNames.Name(cfg.ScanVk))), ("h4_t", T("h4")) };
+        int sy = 14;
         for (int i = 0; i < steps.Length; i++)
         {
-            var c = Card(p, y, 10, null, x, w);
-            var num = new Label { Text = (i + 1).ToString(), Left = S(14), Top = S(14), Width = S(28), Height = S(28), TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), ForeColor = cDark, BackColor = cPanel };
-            num.Paint += (s, e) =>
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; e.Graphics.Clear(cPanel);
-                using var b = new SolidBrush(cAccent); e.Graphics.FillEllipse(b, 0, 0, num.Width - 1, num.Height - 1);
-                TextRenderer.DrawText(e.Graphics, num.Text, num.Font, new Rectangle(0, 0, num.Width, num.Height), cDark, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            };
-            c.Controls.Add(num);
-            int yy = Wrap(c, T(steps[i].Item1), 54, 14, w - 70, cText, 10f, true);
-            yy = Wrap(c, steps[i].Item2, 54, yy + 3, w - 70, cMuted, 9f);
-            c.Height = S(Math.Max(yy + 14, 62));
-            y += (int)Math.Ceiling(c.Height / k) + 10;
+            if (i > 0) { HLine(sc, 16, sy - 6, w - 32); sy += 6; }
+            var num = new StepBadge { Text = (i + 1).ToString(), Left = S(16), Top = S(sy + 1), Width = S(24), Height = S(24), ForeColor = cAccent, Fill = cPanel, Border = cLine2, Font = F("Segoe UI", 9.25f, FontStyle.Bold) };
+            sc.Controls.Add(num);
+            int ty0 = Wrap(sc, T(steps[i].Item1), 50, sy, w - 66, cText, 9.5f, true);
+            sy = Wrap(sc, steps[i].Item2, 50, ty0 + 3, w - 66, cMuted, 8.75f) + 14;
         }
-        y += 4;
+        sc.Height = S(sy + 2);
+        y += (int)Math.Ceiling(sc.Height / k) + 12;
+
+        // Wichtige Hinweise
         var tc = Card(p, y, 10, T("tips_title"), x, w);
         int ty = 36;
         foreach (var tk in new[] { "tip1", "tip2", "tip3", "tip4" })
         {
-            L(tc, "•", 16, ty - 1, cAccent, 11f, true);
-            ty = Wrap(tc, T(tk), 32, ty, w - 48, cMuted, 9f) + 8;
+            var bl = new Panel { Left = S(17), Top = S(ty + 6), Width = S(5), Height = S(5), BackColor = cPanel };
+            bl.Paint += (s, e) => { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; using var b = new SolidBrush(cAccent); e.Graphics.FillEllipse(b, 0, 0, bl.Width - 1, bl.Height - 1); };
+            tc.Controls.Add(bl);
+            ty = Wrap(tc, T(tk), 30, ty, w - 46, cMuted, 8.75f) + 8;
         }
-        tc.Height = S(ty + 8);
+        tc.Height = S(ty + 6);
         y += (int)Math.Ceiling(tc.Height / k) + 12;
-        var bo = Btn(p, T("open_site"), x, y, w, 44, true, "  ", 10.5f);
+
+        var bo = Btn(p, T("open_site"), x, y, w, 42, true, "arrow_r", 10f, true);
         bo.Click += (s, e) => OpenSite();
-        L(p, " ", x, y + 54, cBg, 6f);   // Platz unten beim Scrollen
+        L(p, " ", x, y + 52, cBg, 6f);
     }
 
-    // Kleines Fenster, bleibt im Vordergrund (identisch zur Linux-Mini-Karte)
+    // Optionaler Kompakt-Modus (kleine schwebende Karte immer im Vordergrund, separat neben der Nadel)
     void BuildMini()
     {
         var p = mini;
-        miniCard = Card(p, 10, MH - 20, null, 10, MW - 20, false, stateCol);
-        miniDot = Dot(miniCard, 14, 14, 16);
-        lMiniState = L(miniCard, stateTitle, 38, 11, cText, 11f, true, 206, 22);
-        bUnpin = Btn(miniCard, "", MW - 20 - 44, 9, 32, 30, false, "", 10.5f);
+        int cw = MW - 20, ch = MH - 20;
+        miniCard = Card(p, 10, ch, null, 10, cw);
+        miniDot = Dot(miniCard, 14, 17, 9);
+        lMiniState = L(miniCard, stateTitle, 29, 11, cText, 10.5f, true, 198, 22);
+        bMiniPin = Btn(miniCard, "", cw - 78, 9, 30, 28, false, "pin", 9f);
+        bMiniPin.Click += (s, e) => ApplyTopMost(!cfg.TopMost, true);
+        bUnpin = Btn(miniCard, "", cw - 42, 9, 30, 28, false, "expand", 9f);
         tips.SetToolTip(bUnpin, T("unpin"));
-        bUnpin.Click += (s, e) => ApplyPin(false, true);
-        lMiniSub = L(miniCard, stateSub, 38, 34, cMuted, 8.25f, false, 208, 30);
-        bMiniScan = Btn(miniCard, T("scan_short"), 14, 70, 174, 40, true, "  ", 10f);
-        bMiniAuto = Btn(miniCard, T("auto_short"), 196, 70, 94, 40, false, "  ", 9.5f);
-        lMiniLast = L(miniCard, lastTitle, 14, 120, cDim, 8.25f, false, MW - 48, 22);
+        bUnpin.Click += (s, e) => ApplyCompact(false, true);
+        lMiniSub = L(miniCard, stateSub, 14, 38, cMuted, 8.25f, false, cw - 28, 28);
+        bMiniScan = Btn(miniCard, T("scan_short"), 14, 72, 134, 38, true, "scan", 9.5f);
+        bMiniAuto = Btn(miniCard, T("auto_short"), 154, 72, 86, 38, false, "auto", 9f);
+        bMiniStart = Btn(miniCard, "", 246, 72, 56, 38, false, running ? "stop" : "play", 9.5f);
+        tips.SetToolTip(bMiniStart, running ? T("stop") : T("start"));
+        lMiniLast = L(miniCard, lastTitle, 14, 122, cDim, 8.25f, false, cw - 28, 22);
         bMiniScan.Click += async (s, e) => { if (!running) StartScanner(); if (running) await Scan(false); };
         bMiniAuto.Click += (s, e) => { if (!running) StartScanner(); if (!running) return; cAutoMode.Checked = !cAutoMode.Checked; };
+        bMiniStart.Click += (s, e) => { if (running) StopScanner(); else StartScanner(); };
     }
 
-    public void DebugPage(int i) { if (i == 9) ApplyPin(true, true); else ShowPage(i); }
+    public void DebugPage(int i) { if (i == 9) ApplyCompact(true, false); else ShowPage(i); }
     void ShowPage(int i)
     {
         page = i;
@@ -517,6 +639,7 @@ class MainForm : Form
 
     void ShowEngine()
     {
+        if (IsDisposed) return;
         bool ok = PaddleOcr.IsAvailable;
         if (lEngine != null && !lEngine.IsDisposed)
         {
@@ -525,9 +648,9 @@ class MainForm : Form
         }
         if (engBadge != null && !engBadge.IsDisposed)
         {
-            if (ok) { engBadge.Text = "● PaddleOCR"; engBadge.Fill = Color.FromArgb(0x11, 0x28, 0x1d); engBadge.Border = Color.FromArgb(0x22, 0x5a, 0x3c); engBadge.ForeColor = cGood; }
-            else if (PaddleOcr.LoadError != null) { engBadge.Text = "● WinOCR"; engBadge.Fill = Color.FromArgb(0x2b, 0x21, 0x12); engBadge.Border = Color.FromArgb(0x5e, 0x49, 0x24); engBadge.ForeColor = cWarn; }
-            else { engBadge.Text = T("engine_load"); engBadge.Fill = Color.FromArgb(0x18, 0x1c, 0x23); engBadge.Border = Color.FromArgb(0x2a, 0x30, 0x3d); engBadge.ForeColor = cMuted; }
+            if (ok) { engBadge.Text = T("engine_paddle_short"); engBadge.Fill = cGoodBg; engBadge.Border = cGoodBd; engBadge.ForeColor = cGood; }
+            else if (PaddleOcr.LoadError != null) { engBadge.Text = T("engine_win_short"); engBadge.Fill = cWarnBg; engBadge.Border = cWarnBd; engBadge.ForeColor = cWarn; }
+            else { engBadge.Text = T("engine_load"); engBadge.Fill = cPanel2; engBadge.Border = cLine2; engBadge.ForeColor = cMuted; }
             engBadge.Invalidate();
         }
     }
@@ -535,49 +658,94 @@ class MainForm : Form
     void SyncAuto()
     {
         if (miAuto != null) miAuto.Checked = cAutoMode.Checked;
-        if (bMiniAuto != null) { bMiniAuto.Primary = cAutoMode.Checked; bMiniAuto.Invalidate(); }
+        if (bMiniAuto != null && !bMiniAuto.IsDisposed) { bMiniAuto.Active = cAutoMode.Checked; bMiniAuto.Invalidate(); }
+    }
+
+    void SyncPinControls()
+    {
+        string tip = T(cfg.TopMost ? "pin_off" : "pin");
+        if (bPin != null && !bPin.IsDisposed) { bPin.Active = cfg.TopMost; tips?.SetToolTip(bPin, tip); }
+        if (bMiniPin != null && !bMiniPin.IsDisposed) { bMiniPin.Active = cfg.TopMost; tips?.SetToolTip(bMiniPin, tip); }
+        if (cTop != null && !cTop.IsDisposed && cTop.Checked != cfg.TopMost) { loading = true; cTop.Checked = cfg.TopMost; loading = false; }
+        if (miPin != null) miPin.Checked = cfg.TopMost;
+        if (miCompact != null) miCompact.Checked = cfg.Compact;
     }
 
     // Sprache umschalten (DE / EN / FR): alles neu aufbauen, Einstellungen und Verlauf bleiben
     void SwitchLang(string code)
     {
-        if (Lang.Code == code) return;
+        if (IsDisposed || Lang.Code == code) return;
         ReadForm();
         Lang.Code = code; cfg.Lang = code; cfg.Save();
         if (running) { var (t, s) = RunningText(); stateTitle = t; stateSub = s; }
         else { stateTitle = T("stopped"); stateSub = T("stopped_sub"); }
         if (Lang.IsLastNone(lastTitle)) lastTitle = T("last_none");
         Build(); LoadForm(); SetupTray();
-        ApplyPin(false);
+        ApplyCompact(cfg.Compact, false);
+        ApplyTopMost(cfg.TopMost, false);
+        ovl?.RefreshLang();
     }
 
-    // Kleines Fenster im Vordergrund an oder aus
-    void ApplyPin(bool toggle, bool fromUser = false)
+    // Nadel: Fenster immer im Vordergrund fixieren OHNE es zu verkleinern (synchron mit Einstellungen & Tray)
+    void ApplyTopMost(bool on, bool fromUser = false)
     {
-        if (toggle || fromUser) { if (fromUser) cfg.Pinned = !cfg.Pinned; }
-        if (cfg.Pinned)
+        cfg.TopMost = on;
+        cfg.Pinned = on;
+        bool wantTop = cfg.TopMost || cfg.Compact;
+        if (TopMost != wantTop) TopMost = wantTop;
+        SyncPinControls();
+        if (fromUser) cfg.Save();
+    }
+
+    // Optionaler Kompakt-Modus: umschaltbar direkt neben der Nadel
+    void ApplyCompact(bool compact, bool fromUser = false)
+    {
+        cfg.Compact = compact;
+        if (cfg.Compact)
         {
             full.Visible = false; mini.Visible = true;
             ClientSize = new Size(S(MW), S(MH));
             TopMost = true;
             var wa = Screen.FromControl(this).WorkingArea;
-            if (cfg.PinX >= 0 && cfg.PinY >= 0 && Screen.AllScreens.Any(sc => sc.WorkingArea.Contains(cfg.PinX + 20, cfg.PinY + 20))) Location = new Point(cfg.PinX, cfg.PinY);
-            else if (fromUser) Location = new Point(wa.Right - Width - S(16), wa.Bottom - Height - S(16));
+            if (Config.HasPos(cfg.PinX, cfg.PinY) && Screen.AllScreens.Any(sc => sc.WorkingArea.Contains(cfg.PinX + 20, cfg.PinY + 20)))
+            {
+                StartPosition = FormStartPosition.Manual;
+                Location = new Point(cfg.PinX, cfg.PinY);
+            }
+            else if (fromUser)
+            {
+                Location = new Point(wa.Right - Width - S(16), wa.Bottom - Height - S(16));
+            }
         }
         else
         {
             mini.Visible = false; full.Visible = true;
             ClientSize = new Size(S(FW), S(FH));
             TopMost = cfg.TopMost;
-            if (fromUser) { var wa = Screen.FromControl(this).WorkingArea; Location = new Point(Math.Max(wa.Left, Math.Min(Left, wa.Right - Width)), Math.Max(wa.Top, Math.Min(Top, wa.Bottom - Height))); }
+            if (fromUser)
+            {
+                var wa = Screen.FromControl(this).WorkingArea;
+                Location = new Point(Math.Max(wa.Left, Math.Min(Left, wa.Right - Width)), Math.Max(wa.Top, Math.Min(Top, wa.Bottom - Height)));
+            }
         }
+        SyncPinControls();
         if (fromUser) cfg.Save();
     }
 
     protected override void OnMove(EventArgs e)
     {
         base.OnMove(e);
-        if (cfg != null && cfg.Pinned && WindowState == FormWindowState.Normal && Visible) { cfg.PinX = Left; cfg.PinY = Top; }
+        if (cfg != null && cfg.Compact && WindowState == FormWindowState.Normal && Visible) { cfg.PinX = Left; cfg.PinY = Top; }
+    }
+
+    protected override void OnResizeEnd(EventArgs e)
+    {
+        base.OnResizeEnd(e);
+        if (cfg != null && cfg.Compact && WindowState == FormWindowState.Normal && Visible)
+        {
+            cfg.PinX = Left; cfg.PinY = Top;
+            cfg.Save();
+        }
     }
 
     void LoadForm()
@@ -593,28 +761,34 @@ class MainForm : Form
         if (running) foreach (var t in new[] { tUrl, tCode }) { t.ReadOnly = true; t.ForeColor = cMuted; t.BackColor = cPanel; }
         loading = false;
         SyncAuto();
+        SyncPinControls();
     }
 
     void ReadForm()
     {
+        if (tUrl == null || tUrl.IsDisposed) return;
         cfg.Url = tUrl.Text.Trim().TrimEnd('/');
         cfg.Code = tCode.Text.Trim().ToUpperInvariant();
         cfg.Mode = cAutoMode.Checked ? "auto" : "hotkey";
         cfg.Interval = (int)nInt.Value;
-        if (kScan.Vk > 0) { cfg.ScanVk = kScan.Vk; cfg.ScanKey = KeyNames.Name(kScan.Vk); if (kbdBadge != null) kbdBadge.Text = $"{T("ctrl")} {cfg.ScanKey}"; }
+        if (kScan.Vk > 0) { cfg.ScanVk = kScan.Vk; cfg.ScanKey = KeyNames.Name(kScan.Vk); if (kbdBadge != null && !kbdBadge.IsDisposed) kbdBadge.Text = $"{T("ctrl")} {cfg.ScanKey}"; }
         if (kAuto.Vk > 0) { cfg.AutoVk = kAuto.Vk; cfg.AutoKey = KeyNames.Name(kAuto.Vk); }
-        cfg.Sounds = cSound.Checked; cfg.Notify = cNotify.Checked; cfg.Autostart = cAutostart.Checked; cfg.TopMost = cTop.Checked;
+        cfg.Sounds = cSound.Checked; cfg.Notify = cNotify.Checked; cfg.Autostart = cAutostart.Checked; cfg.TopMost = cTop.Checked; cfg.Pinned = cfg.TopMost;
         cfg.Save();
     }
 
     // ---------------- Tray ----------------
     void SetupTray()
     {
-        var menu = new ContextMenuStrip();
+        var menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), ShowImageMargin = true };
         menu.Items.Add(T("tray_open"), null, (s, e) => ShowWindow());
         menu.Items.Add(T("scan_now"), null, async (s, e) => { if (!running) StartScanner(); if (running) await Scan(false); });
         miAuto = new ToolStripMenuItem(T("auto"), null, (s, e) => { cAutoMode.Checked = !cAutoMode.Checked; }) { Checked = cAutoMode.Checked };
         menu.Items.Add(miAuto);
+        miPin = new ToolStripMenuItem(T("tray_pin"), null, (s, e) => ApplyTopMost(!cfg.TopMost, true)) { Checked = cfg.TopMost };
+        menu.Items.Add(miPin);
+        miCompact = new ToolStripMenuItem(T("tray_compact"), null, (s, e) => { ShowWindow(); ApplyCompact(!cfg.Compact, true); }) { Checked = cfg.Compact };
+        menu.Items.Add(miCompact);
         if (ovlAllowed) menu.Items.Add(new ToolStripMenuItem(T("ov_tray"), null, (s, e) => { cfg.Overlay = !cfg.Overlay; cfg.Save(); ApplyOvl(); }) { Checked = cfg.Overlay });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(T("tray_quit"), null, (s, e) => Close());
@@ -622,12 +796,18 @@ class MainForm : Form
         var old = tray.ContextMenuStrip; tray.ContextMenuStrip = menu; old?.Dispose();
     }
 
-    void ShowWindow() { Show(); WindowState = FormWindowState.Normal; ShowInTaskbar = true; Activate(); }
+    void ShowWindow()
+    {
+        if (IsDisposed) return;
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+    }
 
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (WindowState == FormWindowState.Minimized && running) { Hide(); ShowInTaskbar = false; }
+        if (WindowState == FormWindowState.Minimized && running) Hide();
     }
 
     protected override void OnShown(EventArgs e)
@@ -639,9 +819,9 @@ class MainForm : Form
         if ((startInTray || startRun || cfg.Autostart) && CodeRe.IsMatch(cfg.Code) && cfg.Url.StartsWith("http"))
         {
             StartScanner();
-            if (startInTray && !cfg.Pinned) { WindowState = FormWindowState.Minimized; }
+            if (startInTray && !cfg.Compact && !cfg.TopMost) WindowState = FormWindowState.Minimized;
         }
-        else if (!CodeRe.IsMatch(cfg.Code)) ShowPage(2);   // noch nicht eingerichtet, dann gleich die Anleitung
+        else if (!CodeRe.IsMatch(cfg.Code)) ShowPage(2);
         _ = InitMaintenanceAsync();
     }
 
@@ -650,9 +830,10 @@ class MainForm : Form
         try
         {
             int removed = await Task.Run(() => Updater.CleanupOldVersions(Ver));
-            if (removed > 0 && !IsDisposed) Log(T("upd_cleaned", removed));
+            if (removed > 0 && !IsDisposed) Log(removed == 1 ? T("upd_cleaned1") : T("upd_cleaned", removed));
         }
         catch { }
+        if (Packaged.IsPackaged) return;
         await Task.Delay(1500);
         if (!IsDisposed) await CheckUpdatesAsync(false);
     }
@@ -668,7 +849,8 @@ class MainForm : Form
 
     void RenderUpdateUi()
     {
-        bool has = updInfo != null && Updater.VerGt(updInfo.Ver, Ver);
+        if (IsDisposed) return;
+        bool has = !Packaged.IsPackaged && updInfo != null && Updater.VerGt(updInfo.Ver, Ver);
         if (updBanner != null && !updBanner.IsDisposed)
         {
             updBanner.Visible = has;
@@ -694,28 +876,28 @@ class MainForm : Form
             if (has)
             {
                 updBadge.Text = T("upd_badge_new", updInfo.Ver);
-                updBadge.Fill = Color.FromArgb(0x2b, 0x21, 0x12); updBadge.Border = Color.FromArgb(0x5e, 0x49, 0x24); updBadge.ForeColor = cWarn;
+                updBadge.Fill = cWarnBg; updBadge.Border = cWarnBd; updBadge.ForeColor = cWarn;
                 bUpdSet.Text = updBusy ? T("upd_checking") : T("upd_btn"); bUpdSet.Primary = true;
             }
             else
             {
                 updBadge.Text = updChecking ? T("upd_checking") : T("upd_current");
-                updBadge.Fill = updChecking ? Color.FromArgb(0x18, 0x1c, 0x23) : Color.FromArgb(0x11, 0x28, 0x1d);
-                updBadge.Border = updChecking ? Color.FromArgb(0x2a, 0x30, 0x3d) : Color.FromArgb(0x22, 0x5a, 0x3c);
+                updBadge.Fill = updChecking ? cPanel2 : cGoodBg;
+                updBadge.Border = updChecking ? cLine2 : cGoodBd;
                 updBadge.ForeColor = updChecking ? cMuted : cGood;
                 bUpdSet.Text = updChecking ? T("upd_checking") : T("upd_check"); bUpdSet.Primary = false;
             }
             bUpdSet.Enabled = !updBusy && !updChecking;
             updBadge.Invalidate(); bUpdSet.Invalidate();
             if (lUpdVer != null && !lUpdVer.IsDisposed)
-                lUpdVer.Text = !string.IsNullOrEmpty(updMsg) ? updMsg : $"Cargo Deck Price Capture · v{Ver}";
+                lUpdVer.Text = !string.IsNullOrEmpty(updMsg) ? updMsg : Packaged.IsPackaged ? T("upd_store") : $"Cargo Deck Price Capture · v{Ver}";
         }
         LayoutTopBanner();
     }
 
     async Task CheckUpdatesAsync(bool manual)
     {
-        if (updBusy || updChecking) return;
+        if (Packaged.IsPackaged || updBusy || updChecking) return;
         updChecking = true;
         if (manual) RenderUpdateUi();
         try
@@ -725,14 +907,14 @@ class MainForm : Form
             {
                 updInfo = rel; updMsg = "";
             }
-            else if (manual)
+            else if (manual && !IsDisposed)
             {
                 Log(T("upd_none", Ver));
             }
         }
         catch
         {
-            if (manual) Log(T("upd_err"));
+            if (manual && !IsDisposed) Log(T("upd_err"));
         }
         finally
         {
@@ -743,12 +925,7 @@ class MainForm : Form
 
     async Task StartUpdateAsync()
     {
-        if (updBusy || updInfo == null) return;
-        if (Packaged.IsPackaged)
-        {
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-windows-store://pdp/?productid=9NBLSBNSKGFL") { UseShellExecute = true }); } catch { }
-            return;
-        }
+        if (updBusy || updInfo == null || Packaged.IsPackaged) return;
         var rel = updInfo;
         updBusy = true;
         updMsg = T("upd_dl", rel.Ver, 0);
@@ -759,11 +936,12 @@ class MainForm : Form
             ReadForm();
             await Updater.DownloadAndLaunchUpdateAsync(rel, Ver, cfg, running, (stage, pct) =>
             {
-                if (IsDisposed) return;
+                if (IsDisposed || !IsHandleCreated) return;
                 try
                 {
                     BeginInvoke(new Action(() =>
                     {
+                        if (IsDisposed) return;
                         updMsg = stage == "dl" ? T("upd_dl", rel.Ver, pct) : T("upd_inst");
                         RenderUpdateUi();
                     }));
@@ -771,7 +949,7 @@ class MainForm : Form
                 catch { }
             });
             Log(T("upd_done", rel.Ver));
-            tray.Visible = false;
+            if (tray != null) tray.Visible = false;
             Application.Exit();
         }
         catch (Exception ex)
@@ -785,9 +963,23 @@ class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         ReadForm();
+        if (timer != null) { timer.Stop(); timer.Dispose(); timer = null; }
         while (backlog.Count > 0) { try { backlog.Dequeue().Dispose(); } catch { } }
-        tray.Visible = false; tray.Dispose();
+        if (ovl != null && !ovl.IsDisposed) { try { ovl.Close(); ovl.Dispose(); } catch { } ovl = null; }
+        if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
+        tips?.Dispose(); tips = null;
         base.OnFormClosing(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            logoImg?.Dispose(); logoImg = null;
+            foreach (var f in fontCache.Values) { try { f.Dispose(); } catch { } }
+            fontCache.Clear();
+        }
     }
 
     void SaveAndRestart()
@@ -797,10 +989,9 @@ class MainForm : Form
             ReadForm(); cfg.Save();
             Log(T("saved_restart"));
             var args = running ? "--restart --run" : "--restart";
-            // Aus dem Store über den App Alias neu starten, sonst direkt die exe
             if (Packaged.IsPackaged) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Packaged.Alias, args) { UseShellExecute = true });
             else System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath, args) { UseShellExecute = false });
-            tray.Visible = false;
+            if (tray != null) tray.Visible = false;
             Application.Exit();
         }
         catch (Exception ex) { Log(T("save_fail", ex.Message)); }
@@ -809,32 +1000,33 @@ class MainForm : Form
     // ---------------- Zustand ----------------
     void SetState(string title, string sub, Color col)
     {
+        if (IsDisposed) return;
         stateTitle = title; stateSub = sub ?? ""; stateCol = col;
-        foreach (var l in new[] { lState, lMiniState }) if (l != null) l.Text = title;
-        foreach (var l in new[] { lStateSub, lMiniSub }) if (l != null) l.Text = stateSub;
-        if (heroCard != null) { heroCard.LeftAccent = col; heroCard.Invalidate(); }
-        if (miniCard != null) { miniCard.LeftAccent = col; miniCard.Invalidate(); }
+        foreach (var l in new[] { lState, lMiniState }) if (l != null && !l.IsDisposed) l.Text = title;
+        foreach (var l in new[] { lStateSub, lMiniSub }) if (l != null && !l.IsDisposed) l.Text = stateSub;
         ApplyStatusBadge(col);
-        dot?.Invalidate(); miniDot?.Invalidate();
+        if (dot != null && !dot.IsDisposed) dot.Invalidate();
+        if (miniDot != null && !miniDot.IsDisposed) miniDot.Invalidate();
     }
     void SetLast(string title, string sub)
     {
+        if (IsDisposed) return;
         lastTitle = title; lastSub = sub ?? "";
-        if (lLast != null) lLast.Text = title;
-        if (lLastSub != null) lLastSub.Text = lastSub;
-        if (lMiniLast != null) lMiniLast.Text = title;
+        if (lLast != null && !lLast.IsDisposed) lLast.Text = title;
+        if (lLastSub != null && !lLastSub.IsDisposed) lLastSub.Text = lastSub;
+        if (lMiniLast != null && !lMiniLast.IsDisposed) lMiniLast.Text = title;
     }
     void Log(string text)
     {
         var line = DateTime.Now.ToString("HH:mm:ss") + "   " + text;
         logLines.Insert(0, line); while (logLines.Count > 60) logLines.RemoveAt(logLines.Count - 1);
-        if (log == null || log.IsDisposed) return;
+        if (IsDisposed || log == null || log.IsDisposed) return;
         log.Items.Insert(0, line);
         while (log.Items.Count > 60) log.Items.RemoveAt(log.Items.Count - 1);
     }
     void Notify(string text)
     {
-        if (!cfg.Notify) return;
+        if (!cfg.Notify || IsDisposed || tray == null) return;
         try { tray.ShowBalloonTip(2500, "Cargo Deck", text, ToolTipIcon.None); } catch { }
     }
     void Beep(Sound.Kind kind)
@@ -850,36 +1042,38 @@ class MainForm : Form
         if (!Regex.IsMatch(cfg.Url, "^https?://[^/]+")) { ShowPage(1); MessageBox.Show(this, T("bad_url"), "Cargo Deck Price Capture"); return; }
         if (!CodeRe.IsMatch(cfg.Code)) { ShowPage(1); MessageBox.Show(this, T("bad_code"), "Cargo Deck Price Capture"); tCode.Focus(); return; }
         running = true; lastPrint = ""; nextAuto = DateTime.Now; lastPing = DateTime.MinValue;
-        bStart.Text = T("stop"); bStart.Icon = "  "; bStart.Primary = false; bStart.Invalidate();
-        foreach (var t in new[] { tUrl, tCode }) { t.ReadOnly = true; t.ForeColor = cMuted; t.BackColor = cPanel; }
+        if (bStart != null && !bStart.IsDisposed) { bStart.Text = T("stop"); bStart.IconKind = "stop"; bStart.Primary = false; bStart.Invalidate(); }
+        if (bMiniStart != null && !bMiniStart.IsDisposed) { bMiniStart.IconKind = "stop"; bMiniStart.Invalidate(); tips?.SetToolTip(bMiniStart, T("stop")); }
+        foreach (var t in new[] { tUrl, tCode }) if (t != null && !t.IsDisposed) { t.ReadOnly = true; t.ForeColor = cMuted; t.BackColor = cPanel; }
         ShowRunning(); Log(T("started", cfg.ScanKey)); Beep(Sound.On);
     }
 
     void StopScanner()
     {
         running = false;
-        bStart.Text = T("start"); bStart.Icon = "  "; bStart.Primary = true; bStart.Invalidate();
-        foreach (var t in new[] { tUrl, tCode }) { t.ReadOnly = false; t.ForeColor = cText; t.BackColor = cPanel2; }
-        SetState(T("stopped"), T("stopped_sub"), cDim); Log(T("stopped_log"));
+        if (bStart != null && !bStart.IsDisposed) { bStart.Text = T("start"); bStart.IconKind = "play"; bStart.Primary = true; bStart.Invalidate(); }
+        if (bMiniStart != null && !bMiniStart.IsDisposed) { bMiniStart.IconKind = "play"; bMiniStart.Invalidate(); tips?.SetToolTip(bMiniStart, T("start")); }
+        foreach (var t in new[] { tUrl, tCode }) if (t != null && !t.IsDisposed) { t.ReadOnly = false; t.ForeColor = cText; t.BackColor = cBgIn; }
+        SetState(T("stopped"), T("stopped_sub"), cDim); Log(T("stopped_log")); Beep(Sound.Off);
     }
 
     // ---------------- Tasten und Takt ----------------
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char ch);
     static bool Down(int vk) => vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
-
 
     void Tick(object sender, EventArgs e)
     {
-        // Im Leerlauf (gestoppt & kein Overlay) Timer auf 500ms drosseln -> spart ~90% Idle-Wakeups neben Star Citizen
+        if (IsDisposed) return;
         int wantMs = (running || ovlAllowed) ? 50 : 500;
         if (timer != null && timer.Interval != wantMs) timer.Interval = wantMs;
         if (!busy && PaddleOcr.NeedsUnload) _ = Task.Run(PaddleOcr.MaybeUnload);
         try { OverlayTick(); } catch (Exception ex) { Log(T("err", ex.Message)); }
         if (!running) return;
+        if (KeyBox.IsCapturing) { wasScan = wasAuto = false; return; }
         try
         {
-            bool ctrl = Down(0xA2);
+            // Linke Strg ohne rechtes Alt (verhindert Fehltrigger bei AltGr wie @, €, {, [)
+            bool ctrl = Down(0xA2) && !Down(0xA5);
             bool scan = ctrl && Down(cfg.ScanVk), auto = ctrl && Down(cfg.AutoVk);
             bool scanEdge = scan && !wasScan, autoEdge = auto && !wasAuto;
             wasScan = scan; wasAuto = auto;
@@ -904,9 +1098,9 @@ class MainForm : Form
     }
     void OverlayTick()
     {
-        if (ovlAllowed)
+        if (ovlAllowed && !KeyBox.IsCapturing && ovl != null && !ovl.IsDisposed)
         {
-            bool combo = Down(0x11) && Down(0x12);   // Strg und Alt
+            bool combo = Down(0xA2) && Down(0xA4) && !Down(0xA5);   // Linke Strg + Linkes Alt (nie AltGr)
             bool kO = Edge(0x4F, combo), kR = Edge(0x52, combo), kL = Edge(0x25, combo), kRt = Edge(0x27, combo), kU = Edge(0x26, combo), kD = Edge(0x28, combo), kE = Edge(0x0D, combo), kN = Edge(0x4E, combo);
             if (kO) { cfg.Overlay = !cfg.Overlay; cfg.Save(); ApplyOvl(); Log(T(cfg.Overlay ? "ov_on" : "ov_off")); }
             if (ovl.Visible)
@@ -916,14 +1110,45 @@ class MainForm : Form
                 else { if (kRt) _ = OvlCmd("next", null); if (kL) _ = OvlCmd("prev", null); if (kN) _ = OvlCmd("replan", null); }
             }
         }
-        // Game.log jede Sekunde auf neue Käufe prüfen
+        // Game.log jede Sekunde auf neue Käufe prüfen (Suche über Laufwerke asynchron, nie UI blockieren)
         if (ovlAllowed && cfg.GameLog && DateTime.Now >= nextGlog)
         {
             nextGlog = DateTime.Now.AddSeconds(1);
-            if (glog == null) { var f = GameLogWatcher.Find(cfg.GameLogPath); if (f != null) glog = new GameLogWatcher(f); else nextGlog = DateTime.Now.AddSeconds(30); ShowGlog(); }
-            if (glog != null) { glog.Poll(); if (!glogBusy) { var list = glog.Take(); if (list != null) _ = SendTrades(list); } }
+            if (glog == null)
+            {
+                if (!glogSearching)
+                {
+                    glogSearching = true;
+                    var customPath = cfg.GameLogPath;
+                    Task.Run(() => GameLogWatcher.Find(customPath)).ContinueWith(t =>
+                    {
+                        if (IsDisposed || !IsHandleCreated) { glogSearching = false; return; }
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                glogSearching = false;
+                                if (IsDisposed) return;
+                                var f = t.IsCompletedSuccessfully ? t.Result : null;
+                                if (cfg.GameLog && glog == null && cfg.GameLogPath == customPath)
+                                {
+                                    if (f != null) glog = new GameLogWatcher(f);
+                                    else nextGlog = DateTime.Now.AddSeconds(30);
+                                }
+                                ShowGlog();
+                            }));
+                        }
+                        catch { glogSearching = false; }
+                    });
+                }
+            }
+            else
+            {
+                glog.Poll();
+                if (!glogBusy) { var list = glog.Take(); if (list != null) _ = SendTrades(list); }
+            }
         }
-        if (DateTime.Now >= nextOvl && !ovlBusy)
+        if (DateTime.Now >= nextOvl && !ovlBusy && ovl != null && !ovl.IsDisposed)
         {
             nextOvl = DateTime.Now.AddSeconds(ovl.Visible ? 3 : ovlAllowed ? 20 : 60);
             _ = OvlFetch();
@@ -932,36 +1157,46 @@ class MainForm : Form
     string OvlUrl => cfg.Url.TrimEnd('/') + "/api/pair/" + cfg.Code + "/overlay";
     async Task OvlFetch()
     {
-        if (ovlBusy || !CodeRe.IsMatch(cfg.Code) || !cfg.Url.StartsWith("http")) return;
+        if (ovlBusy || IsDisposed || !CodeRe.IsMatch(cfg.Code) || !cfg.Url.StartsWith("http")) return;
         ovlBusy = true;
         try
         {
             using var r = await Http.GetAsync(OvlUrl);
+            if (IsDisposed || ovl == null || ovl.IsDisposed) return;
             if ((int)r.StatusCode == 404 || (int)r.StatusCode == 403) SetOvlAllowed(false);
             else if (r.IsSuccessStatusCode)
             {
-                ovlData = JsonNode.Parse(await r.Content.ReadAsStringAsync());
+                var body = await r.Content.ReadAsStringAsync();
+                if (IsDisposed || ovl == null || ovl.IsDisposed) return;
+                ovlData = JsonNode.Parse(body);
                 SetOvlAllowed(true);
-                long rev = ovlData?["rev"]?.GetValue<long>() ?? 0;
+                long rev = 0; try { rev = ovlData?["rev"]?.GetValue<long>() ?? 0; } catch { }
                 ovl.SetData(ovlData, ovlNote != null && rev == ovlNoteRev && DateTime.Now < ovlNoteUntil ? ovlNote : null);
             }
         }
-        catch { if (ovl.Visible) ovl.SetData(ovlData, T("ov_offline")); }
+        catch { if (!IsDisposed && ovl != null && !ovl.IsDisposed && ovl.Visible) ovl.SetData(ovlData, T("ov_offline")); }
         finally { ovlBusy = false; }
     }
     async Task OvlCmd(string cmd, string id)
     {
-        if (!CodeRe.IsMatch(cfg.Code)) return;
-        if (cmd == "pick") ovl.ClosePicker();
+        if (IsDisposed || !CodeRe.IsMatch(cfg.Code)) return;
+        if (cmd == "pick" && ovl != null && !ovl.IsDisposed) ovl.ClosePicker();
         try
         {
             using var c = new StringContent(JsonSerializer.Serialize(new { cmd, id }), Encoding.UTF8, "application/json");
             using var r = await Http.PostAsync(OvlUrl, c);
             var txt = await r.Content.ReadAsStringAsync();
+            if (IsDisposed || ovl == null || ovl.IsDisposed) return;
             if (r.IsSuccessStatusCode)
             {
                 ovlData = JsonNode.Parse(txt); Beep(Sound.On);
-                if (cmd == "replan") { bool web = (bool?)ovlData?["web"] ?? false; ovlNote = web ? T("ov_replan_wait") : T("ov_replan_web"); ovlNoteRev = ovlData?["rev"]?.GetValue<long>() ?? 0; ovlNoteUntil = DateTime.Now.AddSeconds(web ? 20 : 8); }
+                if (cmd == "replan")
+                {
+                    bool web = (bool?)ovlData?["web"] ?? false;
+                    ovlNote = web ? T("ov_replan_wait") : T("ov_replan_web");
+                    long rev = 0; try { rev = ovlData?["rev"]?.GetValue<long>() ?? 0; } catch { }
+                    ovlNoteRev = rev; ovlNoteUntil = DateTime.Now.AddSeconds(web ? 20 : 8);
+                }
                 ovl.SetData(ovlData, cmd == "replan" ? ovlNote : null);
             }
             else
@@ -976,8 +1211,10 @@ class MainForm : Form
     }
     void ShowGlog()
     {
-        if (lGlog == null || lGlog.IsDisposed) return;
-        var f = glog?.Path ?? (cfg.GameLog ? GameLogWatcher.Find(cfg.GameLogPath) : null);
+        if (IsDisposed || lGlog == null || lGlog.IsDisposed) return;
+        var f = glog?.Path;
+        if (f == null && cfg.GameLog && !string.IsNullOrWhiteSpace(cfg.GameLogPath) && File.Exists(cfg.GameLogPath))
+            f = cfg.GameLogPath;
         lGlog.Text = f != null ? T("gl_found", f.Length > 34 ? "…" + f[^33..] : f) : cfg.GameLog ? T("gl_none") : "";
         lGlog.ForeColor = f != null ? cMuted : cWarn;
     }
@@ -986,7 +1223,6 @@ class MainForm : Form
         glogBusy = true;
         try
         {
-            // Genau das, was gesendet wird, steht im Verlauf der App
             foreach (var t in list) Log(T("gl_out", T((string)t["kind"] == "buy" ? "gl_buy" : "gl_sell"), (double)t["qty"], Math.Round((double)t["price"]), (string)t["loc"]));
             var arr = new JsonArray(); foreach (var t in list) arr.Add(t.DeepClone());
             var body = new JsonObject { ["pair"] = cfg.Code, ["trades"] = arr };
@@ -1008,20 +1244,22 @@ class MainForm : Form
     }
     void SetOvlAllowed(bool a)
     {
-        if (ovlAllowed == a) return;
+        if (ovlAllowed == a || IsDisposed) return;
         ovlAllowed = a;
-        if (pOvl != null) pOvl.Visible = a;
-        if (pGlog != null) pGlog.Visible = a;
+        if (pOvl != null && !pOvl.IsDisposed) pOvl.Visible = a;
+        if (pGlog != null && !pGlog.IsDisposed) pGlog.Visible = a;
+        if (setSpacer != null && !setSpacer.IsDisposed) setSpacer.Top = S(a ? setBottomWithOvl : setBottomNoOvl);
         ApplyOvl(); SetupTray();
     }
     void ApplyOvl()
     {
+        if (IsDisposed || ovl == null || ovl.IsDisposed) return;
         bool show = ovlAllowed && cfg.Overlay;
-        if (cOvl != null && cOvl.Checked != cfg.Overlay) { loading = true; cOvl.Checked = cfg.Overlay; loading = false; }
+        if (cOvl != null && !cOvl.IsDisposed && cOvl.Checked != cfg.Overlay) { loading = true; cOvl.Checked = cfg.Overlay; loading = false; }
         if (show && !ovl.Visible)
         {
             var sc = Screen.PrimaryScreen.Bounds;
-            bool ok = cfg.OvlX >= 0 && cfg.OvlY >= 0 && Screen.AllScreens.Any(s => s.Bounds.Contains(cfg.OvlX + 20, cfg.OvlY + 20));
+            bool ok = Config.HasPos(cfg.OvlX, cfg.OvlY) && Screen.AllScreens.Any(s => s.Bounds.Contains(cfg.OvlX + 20, cfg.OvlY + 20));
             ovl.Location = ok ? new Point(cfg.OvlX, cfg.OvlY) : new Point(sc.Right - ovl.Width - S(24), sc.Top + S(24));
             ovl.Show();
             ovl.SetData(ovlData);
@@ -1038,7 +1276,7 @@ class MainForm : Form
         try
         {
             using var c = new StringContent(JsonSerializer.Serialize(new { pair = cfg.Code, ver = Ver }), Encoding.UTF8, "application/json");
-            using var r = await Http.PostAsync(cfg.Url + "/api/pair/ping", c);
+            using var r = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/ping", c);
             var j = JsonNode.Parse(await r.Content.ReadAsStringAsync());
             return r.IsSuccessStatusCode && ((bool?)j?["web"] ?? false);
         }
@@ -1050,7 +1288,7 @@ class MainForm : Form
         try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(string.IsNullOrWhiteSpace(cfg.Url) ? "https://sccargodeck.com" : cfg.Url) { UseShellExecute = true }); } catch { }
     }
 
-    // Website nicht offen: Scan merken, leiser Ton, Fenster zeigt sich ohne dem Spiel den Fokus zu nehmen
+    // Website nicht offen oder kurz nicht erreichbar: Scan merken, leiser Ton, Fenster zeigt sich ohne dem Spiel Fokus zu nehmen
     void Enqueue(JsonObject body)
     {
         body["auto"] = false;
@@ -1062,9 +1300,10 @@ class MainForm : Form
 
     void ShowQueue()
     {
+        if (IsDisposed) return;
         int n = queue.Count;
-        if (lQueue != null) lQueue.Text = n > 0 ? T("q_code", n) : "";
-        if (bQueueOpen != null) { bQueueOpen.Primary = n > 0; bQueueOpen.Invalidate(); }
+        if (lQueue != null && !lQueue.IsDisposed) lQueue.Text = n > 0 ? T("q_code", n) : "";
+        if (bQueueOpen != null && !bQueueOpen.IsDisposed) { bQueueOpen.Primary = n > 0; bQueueOpen.Invalidate(); }
         if (n > 0)
         {
             SetState(n == 1 ? T("q_title1") : T("q_title", n), T("q_sub"), cWarn);
@@ -1078,13 +1317,14 @@ class MainForm : Form
     protected override bool ShowWithoutActivation => noActivate || base.ShowWithoutActivation;
     void PopUp()
     {
+        if (IsDisposed) return;
         try
         {
             noActivate = true;
             if (!Visible) Show();
             if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 4);   // wiederherstellen ohne Fokus
-            if (!cfg.Pinned) ShowPage(0);
-            SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);   // kurz ganz nach vorne, ohne Fokus
+            if (!cfg.Compact) ShowPage(0);
+            SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);   // kurz nach vorne, ohne Fokus
             popped = true;
         }
         catch { }
@@ -1094,20 +1334,20 @@ class MainForm : Form
     // Sobald die Website offen ist, alles Gespeicherte der Reihe nach senden
     async Task Flush()
     {
-        if (flushing || queue.Count == 0) return;
+        if (flushing || queue.Count == 0 || IsDisposed) return;
         flushing = true;
         try
         {
             if (!await Ping()) return;
             int sent = 0;
-            while (queue.Count > 0)
+            while (queue.Count > 0 && !IsDisposed)
             {
                 var body = queue[0];
                 bool ok = false;
                 try
                 {
                     using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-                    using var resp = await Http.PostAsync(cfg.Url + "/api/pair/scan", content);
+                    using var resp = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/scan", content);
                     int code = (int)resp.StatusCode;
                     if (code == 429 || code >= 500) break;
                     ok = resp.IsSuccessStatusCode;
@@ -1116,6 +1356,7 @@ class MainForm : Form
                 queue.Remove(body);
                 if (ok) sent++;
             }
+            if (IsDisposed) return;
             if (sent > 0)
             {
                 Log(T("q_sent", sent)); Beep(Sound.Success); Notify(T("q_sent", sent));
@@ -1125,7 +1366,13 @@ class MainForm : Form
             if (queue.Count == 0)
             {
                 if (running) ShowRunning();
-                if (popped) { popped = false; if (!cfg.Pinned && !cfg.TopMost) SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); }
+                if (popped)
+                {
+                    popped = false;
+                    bool wantTop = cfg.Compact || cfg.TopMost;
+                    if (!wantTop) SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                    TopMost = wantTop;
+                }
             }
         }
         finally { flushing = false; }
@@ -1134,12 +1381,13 @@ class MainForm : Form
     // ---------------- Scannen ----------------
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
-    // Schneller 0-CPU-Check fuer Auto-Modus: prueft Fensterklasse "CryENGINE" (kein Fehltreffer bei Browser-Tabs/Desktop!)
+    // Schneller 0-CPU-Check für Auto-Modus: prüft Fensterklasse "CryENGINE"
     static bool IsStarCitizenForeground()
     {
         try
@@ -1160,16 +1408,25 @@ class MainForm : Form
     Bitmap TakeShot()
     {
         var fg = GetForegroundWindow();
-        // Klick auf "Scannen" im Mini-Fenster darf bei >=150% DPI nie das eigene Fenster fotografieren!
-        if (fg == Handle || fg == IntPtr.Zero)
+        if (fg == Handle || fg == IntPtr.Zero || (ovl != null && !ovl.IsDisposed && ovl.IsHandleCreated && fg == ovl.Handle))
         {
             var sc = FindWindow("CryENGINE", null);
             fg = sc != IntPtr.Zero ? sc : IntPtr.Zero;
         }
         RECT r = default;
         int w = 0, h = 0;
-        if (fg != IntPtr.Zero && GetWindowRect(fg, out r)) { w = r.Right - r.Left; h = r.Bottom - r.Top; }
-        if (w < 400 || h < 300) { var b = Screen.PrimaryScreen.Bounds; r.Left = b.X; r.Top = b.Y; w = b.Width; h = b.Height; }
+        if (fg != IntPtr.Zero && !IsIconic(fg))
+        {
+            bool got = false;
+            try { got = DwmGetWindowAttribute(fg, 9, out r, Marshal.SizeOf<RECT>()) == 0; } catch { }
+            if (!got) got = GetWindowRect(fg, out r);
+            if (got) { w = r.Right - r.Left; h = r.Bottom - r.Top; }
+        }
+        if (w < 400 || h < 300)
+        {
+            var b = Screen.FromPoint(Cursor.Position).Bounds;
+            r.Left = b.X; r.Top = b.Y; w = b.Width; h = b.Height;
+        }
         var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         try
         {
@@ -1184,7 +1441,7 @@ class MainForm : Form
         }
     }
 
-    // Kleiner Fingerabdruck, damit ein unverändertes Bild im Automatik Modus nicht erneut gelesen wird
+    // Kleiner Fingerabdruck, damit ein unverändertes Bild im Automatik-Modus nicht erneut gelesen wird
     static string Print(Bitmap bmp)
     {
         using var small = new Bitmap(40, 24);
@@ -1198,12 +1455,13 @@ class MainForm : Form
     static string Jpeg64(Bitmap bmp)
     {
         double scale = Math.Min(1.0, 1920.0 / bmp.Width);
-        int w = (int)(bmp.Width * scale), h = (int)(bmp.Height * scale);
+        int w = Math.Max(1, (int)(bmp.Width * scale)), h = Math.Max(1, (int)(bmp.Height * scale));
         using var outB = new Bitmap(w, h);
         using (var g = Graphics.FromImage(outB)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(bmp, 0, 0, w, h); }
         var enc = ImageCodecInfo.GetImageEncoders().First(c => c.MimeType == "image/jpeg");
         using var ep = new EncoderParameters(1);
-        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 78L);
+        using var qp = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 78L);
+        ep.Param[0] = qp;
         using var ms = new MemoryStream();
         outB.Save(ms, enc, ep);
         return Convert.ToBase64String(ms.ToArray());
@@ -1214,12 +1472,11 @@ class MainForm : Form
 
     async Task Scan(bool auto, Bitmap pre = null)
     {
+        if (IsDisposed) { pre?.Dispose(); return; }
         if (auto && pre == null && !IsStarCitizenForeground()) return;
         if (busy && pre == null)
         {
             if (auto || backlog.Count >= 6) return;
-            // Noch am Lesen: das neue Bild trotzdem sofort machen, Ton, und danach lesen.
-            // So kann man im Terminal runterscrollen und direkt nochmal drücken, ohne zu warten
             try { backlog.Enqueue(TakeShot()); } catch (Exception ex) { Log(ex.Message); return; }
             Beep(Sound.Shot); Log(T("held", backlog.Count));
             return;
@@ -1228,17 +1485,14 @@ class MainForm : Form
         try
         {
             using var bmp = pre ?? TakeShot();
-            // Bild ist gemacht: gleich der Ton, dann darf man weiterscrollen
             if (!auto && pre == null) Beep(Sound.Shot);
             if (auto)
             {
-                var pr = Print(bmp);
+                var pr = await Task.Run(() => Print(bmp));
                 if (pr == lastPrint) return;
                 lastPrint = pr;
             }
             if (!auto) SetState(T("reading"), stateSub, cWarn);
-            // Zwei weitere Bilder kurz danach braucht nur die Windows Texterkennung, das Terminal flimmert im Spiel leicht.
-            // PaddleOCR liest nur das erste, dann keine weiteren Bilder, sonst wäre schon runtergescrollt
             var shots = new List<Bitmap> { bmp };
             var fg = GetForegroundWindow();
             for (int i = 0; i < (pre == null && PaddleOcr.LoadError != null ? (auto ? 1 : 2) : 0); i++)
@@ -1247,7 +1501,6 @@ class MainForm : Form
                 if (GetForegroundWindow() != fg) break;
                 try { shots.Add(TakeShot()); } catch { break; }
             }
-            var img = Jpeg64(bmp);
             JsonObject ocr;
             try { ocr = await Task.Run(() => { var oldP = System.Threading.Thread.CurrentThread.Priority; try { System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.BelowNormal; return Ocr.Run(shots); } finally { System.Threading.Thread.CurrentThread.Priority = oldP; } }); }
             catch (Exception ex) { Log(T("ocr_err", ex.Message)); if (!auto) SetState(T("ocr_fail"), ex.Message, cBad); return; }
@@ -1259,8 +1512,10 @@ class MainForm : Form
                 if (!TerminalWords.IsMatch(txt)) return;
             }
 
+            // JPEG-Verkleinerung erst nach erfolgreichem Terminal-Match und im Hintergrund
+            var img = await Task.Run(() => Jpeg64(bmp));
+
             var body = new JsonObject { ["pair"] = cfg.Code, ["ver"] = Ver, ["auto"] = auto, ["ocr"] = ocr, ["image"] = img, ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
-            // Nur senden, wenn die Website offen ist. Sonst in der App stapeln, bis sie offen ist.
             if (queue.Count > 0 || !await Ping())
             {
                 Enqueue(body);
@@ -1272,15 +1527,22 @@ class MainForm : Form
             try
             {
                 using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-                using var resp = await Http.PostAsync(cfg.Url + "/api/pair/scan", content);
+                using var resp = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/scan", content);
                 respOk = resp.IsSuccessStatusCode;
                 respCode = (int)resp.StatusCode;
                 raw = await resp.Content.ReadAsStringAsync();
             }
             catch (Exception ex)
             {
-                Log(T("send_fail", ex.Message)); SetState(T("unreach"), cfg.Url, cBad);
-                if (!auto) { Beep(Sound.Error); Notify(T("send_fail_n")); }
+                Log(T("send_fail", ex.Message));
+                if (!auto) Enqueue(body);
+                else SetState(T("unreach"), cfg.Url, cBad);
+                return;
+            }
+
+            if ((respCode == 429 || respCode >= 500) && !auto)
+            {
+                Enqueue(body);
                 return;
             }
 
@@ -1309,9 +1571,11 @@ class MainForm : Form
         finally
         {
             busy = false;
-            if (running && !auto && stateTitle == T("reading")) ShowRunning();
-            // gemerkte Bilder der Reihe nach lesen
-            if (backlog.Count > 0) { var nx = backlog.Dequeue(); _ = Scan(false, nx); }
+            if (!IsDisposed)
+            {
+                if (running && !auto && stateTitle == T("reading")) ShowRunning();
+                if (backlog.Count > 0) { var nx = backlog.Dequeue(); _ = Scan(false, nx); }
+            }
         }
     }
 }

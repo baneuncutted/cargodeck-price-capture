@@ -8,6 +8,7 @@ static class Sound
     public enum Kind { On, Off, Success, Error, Queued, Shot }
     public const Kind On = Kind.On, Off = Kind.Off, Success = Kind.Success, Error = Kind.Error, Queued = Kind.Queued, Shot = Kind.Shot;
 
+    static readonly object Sync = new();
     static readonly Dictionary<Kind, byte[]> Cache = new();
     static SoundPlayer _player;
     static MemoryStream _stream;
@@ -16,25 +17,28 @@ static class Sound
     {
         try
         {
-            if (!Cache.TryGetValue(kind, out var wav))
+            lock (Sync)
             {
-                wav = kind switch
+                if (!Cache.TryGetValue(kind, out var wav))
                 {
-                    Kind.On => Make((660, 0, 0.09), (880, 0.07, 0.14)),
-                    Kind.Off => Make((740, 0, 0.09), (554, 0.07, 0.14)),
-                    Kind.Success => Make((784, 0, 0.08), (988, 0.06, 0.08), (1319, 0.12, 0.18)),
-                    Kind.Queued => Make((698, 0, 0.12)),   // ein einzelner, kurzer, leiser Ton
-                    Kind.Shot => Make((1175, 0, 0.05), (1568, 0.04, 0.06)),   // Bild ist gemacht, man darf weiterscrollen
-                    _ => Make((330, 0, 0.16)),
-                };
-                Cache[kind] = wav;
+                    wav = kind switch
+                    {
+                        Kind.On => Make((660, 0, 0.09), (880, 0.07, 0.14)),
+                        Kind.Off => Make((740, 0, 0.09), (554, 0.07, 0.14)),
+                        Kind.Success => Make((784, 0, 0.08), (988, 0.06, 0.08), (1319, 0.12, 0.18)),
+                        Kind.Queued => Make((698, 0, 0.12)),   // ein einzelner, kurzer, leiser Ton
+                        Kind.Shot => Make((1175, 0, 0.05), (1568, 0.04, 0.06)),   // Bild ist gemacht, man darf weiterscrollen
+                        _ => Make((330, 0, 0.16)),
+                    };
+                    Cache[kind] = wav;
+                }
+                _player?.Stop();
+                _player?.Dispose();
+                _stream?.Dispose();
+                _stream = new MemoryStream(wav, false);
+                _player = new SoundPlayer(_stream);
+                _player.Play();
             }
-            _player?.Stop();
-            _player?.Dispose();
-            _stream?.Dispose();
-            _stream = new MemoryStream(wav);
-            _player = new SoundPlayer(_stream);
-            _player.Play();
         }
         catch { }
     }

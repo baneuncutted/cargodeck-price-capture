@@ -14,6 +14,7 @@ class GameLogWatcher
     long pos = -1;
     string rest = "";
     string loc;
+    Decoder utf8 = Encoding.UTF8.GetDecoder();
     readonly Dictionary<string, HashSet<string>> inv = new();
     // Kauf wartet auf die Bestätigung im Log (AddPlayerCommodityItem am selben Shop)
     readonly List<(JsonObject t, string shopId, DateTime at)> waitBuy = new();
@@ -34,14 +35,24 @@ class GameLogWatcher
             if (Directory.Exists(c)) c = System.IO.Path.Combine(c, "Game.log");
             if (File.Exists(c)) return c;
         }
-        foreach (var d in DriveInfo.GetDrives().Where(x => x.DriveType == DriveType.Fixed).Select(x => x.Name))
+        string best = null;
+        DateTime bestTime = DateTime.MinValue;
+        DriveInfo[] drives;
+        try { drives = DriveInfo.GetDrives(); } catch { return null; }
+        foreach (var d in drives.Where(x => x.DriveType == DriveType.Fixed).Select(x => x.Name))
             foreach (var sub in new[] { @"Program Files\Roberts Space Industries\StarCitizen", @"Roberts Space Industries\StarCitizen", @"Games\Roberts Space Industries\StarCitizen", @"StarCitizen" })
                 foreach (var ch in new[] { "LIVE", "PTU", "EPTU", "HOTFIX" })
                 {
                     var f = System.IO.Path.Combine(d, sub, ch, "Game.log");
-                    try { if (File.Exists(f)) return f; } catch { }
+                    try
+                    {
+                        if (!File.Exists(f)) continue;
+                        var wt = File.GetLastWriteTimeUtc(f);
+                        if (best == null || wt > bestTime) { best = f; bestTime = wt; }
+                    }
+                    catch { }
                 }
-        return null;
+        return best;
     }
 
     public GameLogWatcher(string path) { Path = path; }
@@ -72,7 +83,7 @@ class GameLogWatcher
             pos = len;
             return;
         }
-        if (len < pos) { pos = 0; rest = ""; loc = null; inv.Clear(); waitBuy.Clear(); }   // neues Spiel, neue Datei
+        if (len < pos) { pos = 0; rest = ""; loc = null; utf8 = Encoding.UTF8.GetDecoder(); inv.Clear(); waitBuy.Clear(); }   // neues Spiel, neue Datei
         if (len == pos) { Expire(); return; }
         try
         {
@@ -81,7 +92,9 @@ class GameLogWatcher
             var buf = new byte[Math.Min(len - pos, 8 * 1024 * 1024)];
             int n = fs.Read(buf, 0, buf.Length);
             pos += n;
-            var text = rest + Encoding.UTF8.GetString(buf, 0, n);
+            var chars = new char[Encoding.UTF8.GetMaxCharCount(n)];
+            int cn = utf8.GetChars(buf, 0, n, chars, 0, false);
+            var text = rest + new string(chars, 0, cn);
             int cut = text.LastIndexOf('\n');
             if (cut < 0) { rest = text; return; }
             rest = text[(cut + 1)..];
@@ -93,11 +106,17 @@ class GameLogWatcher
 
     static long TimeOf(string line)
     {
-        if (line.Length > 26 && line[0] == '<' && DateTime.TryParse(line.Substring(1, 24), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var t))
-            return new DateTimeOffset(t, TimeSpan.Zero).ToUnixTimeMilliseconds();
+        if (line.Length > 10 && line[0] == '<')
+        {
+            int end = line.IndexOf('>', 1);
+            if (end > 10 && DateTime.TryParse(line.Substring(1, end - 1), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var t))
+                return new DateTimeOffset(t, TimeSpan.Zero).ToUnixTimeMilliseconds();
+        }
         return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     }
-    static double D(string s) => double.Parse(s, CultureInfo.InvariantCulture);
+
+    static bool TryD(string s, out double v) =>
+        double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v) && !double.IsNaN(v) && !double.IsInfinity(v);
 
     void Line(string l)
     {
@@ -106,7 +125,8 @@ class GameLogWatcher
         if (l.Contains("SendCommodityBuyRequest"))
         {
             var m = ReBuy.Match(l); if (!m.Success || loc == null) return;
-            var t = Trade("buy", m.Groups[2].Value, m.Groups[4].Value, D(m.Groups[3].Value) * 100, D(m.Groups[5].Value) / 100, TimeOf(l), m.Groups[1].Value);
+            if (!TryD(m.Groups[3].Value, out var pc) || !TryD(m.Groups[5].Value, out var qc) || qc <= 0) return;
+            var t = Trade("buy", m.Groups[2].Value, m.Groups[4].Value, pc * 100, qc / 100, TimeOf(l), m.Groups[1].Value);
             waitBuy.Add((t, m.Groups[1].Value, DateTime.Now)); lastEvent = DateTime.Now; return;
         }
         if (l.Contains("AddPlayerCommodityItem"))
@@ -119,8 +139,8 @@ class GameLogWatcher
         if (l.Contains("SendCommoditySellRequest"))
         {
             var m = ReSell.Match(l); if (!m.Success || loc == null) return;
-            double q = D(m.Groups[5].Value); if (q <= 0) return;
-            ready.Add(Trade("sell", m.Groups[2].Value, m.Groups[4].Value, D(m.Groups[3].Value) / q, q, TimeOf(l), m.Groups[1].Value)); lastEvent = DateTime.Now;
+            if (!TryD(m.Groups[3].Value, out var amt) || !TryD(m.Groups[5].Value, out var q) || q <= 0) return;
+            ready.Add(Trade("sell", m.Groups[2].Value, m.Groups[4].Value, amt / q, q, TimeOf(l), m.Groups[1].Value)); lastEvent = DateTime.Now;
         }
     }
 

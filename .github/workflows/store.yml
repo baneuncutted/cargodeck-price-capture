@@ -6,7 +6,7 @@ on:
       version:
         description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 1.2.0.0"
         required: true
-        default: "1.6.0.0"
+        default: "1.12.0.0"
       name:
         description: "Name im Store, muss im Partner Center reserviert sein"
         required: true
@@ -31,7 +31,7 @@ jobs:
           if ("${{ inputs.version }}" -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 1.2.0.0, die letzte Zahl 0"; exit 1 }
 
       - name: App bauen
-        run: dotnet publish CargoDeckScanner.csproj -c Release -o pkg -p:PublishSingleFile=false -p:SelfContained=true -p:RuntimeIdentifier=win-x64
+        run: dotnet publish CargoDeckScanner.csproj -c Release -o pkg -p:PublishSingleFile=false -p:SelfContained=true -p:RuntimeIdentifier=win-x64 -p:Version=${{ inputs.version }}
 
       - name: Paket vorbereiten
         shell: pwsh

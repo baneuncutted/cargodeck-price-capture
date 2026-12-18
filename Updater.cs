@@ -27,34 +27,46 @@ static class Updater
     public const string GithubRepo = "baneuncutted/cargodeck-price-capture";
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
     static readonly Regex ExeNameRe = new(@"^CargoDeck(PriceCapture|Scanner).*\.exe$", RegexOptions.IgnoreCase);
+    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.0";
 
     static Updater()
     {
-        try { Http.DefaultRequestHeaders.UserAgent.ParseAdd("CargoDeckPriceCapture/1.11.0"); } catch { }
+        try { Http.DefaultRequestHeaders.UserAgent.ParseAdd($"CargoDeckPriceCapture/{AsmVer}"); } catch { }
+    }
+
+    public static bool IsTrustedDownloadUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+        var host = (uri.Host ?? "").ToLowerInvariant();
+        return host == "github.com"
+            || host.EndsWith(".githubusercontent.com")
+            || host == "sccargodeck.com"
+            || host.EndsWith(".sccargodeck.com");
     }
 
     public static List<string> DefaultWhatsNew(string lang) => lang switch
     {
         "fr" => new()
         {
-            "Nouvelle interface Flight Deck unifiée (Windows & Linux Qt 6) avec français complet",
-            "Mise à jour en un clic dans l'app avec nettoyage automatique des anciennes versions",
-            "OCR 2 à 3× plus rapide et 62 % moins de RAM, même sur terminaux 3D, courbés ou sombres (Pyro)",
-            "Corrections de stabilité pour la file de scans, le DPI Windows et les raccourcis Wayland",
+            "L'épingle garde désormais la fenêtre complète toujours au premier plan",
+            "Nouveau bouton compact à côté de l'épingle pour une mini-carte flottante",
+            "Design Flight Deck aligné sur sccargodeck.com et guide repensé en 4 étapes",
+            "Correctifs pour AltGr, claviers US/FR, exclusion de capture et mise à l'échelle DPI",
         },
         "en" => new()
         {
-            "Unified Flight Deck UI for Windows and Linux (Qt 6) plus full French support",
-            "One-click in-app updates with automatic cleanup of older versions",
-            "2 to 3× faster OCR with 62% less RAM, even on angled 3D, curved and dark Pyro terminals",
-            "Stability fixes for scan queue retries, Windows high-DPI capture and Wayland shortcuts",
+            "Pin button now keeps the full window fixed always on top",
+            "Optional compact mode button next to Pin for a floating mini card",
+            "Refined Flight Deck design matching sccargodeck.com plus a cleaner 4-step guide",
+            "Fixes for AltGr hotkeys, US/FR keyboards, capture exclusion and high-DPI overlay scaling",
         },
         _ => new()
         {
-            "Neue einheitliche Flight-Deck-Oberfläche für Windows und Linux (Qt 6) inkl. Französisch",
-            "1-Klick-Update direkt in der App mit automatischem Entfernen alter Versionen",
-            "2 bis 3× schnellere Texterkennung bei 62 % weniger RAM, auch bei schrägen 3D- und Pyro-Terminals",
-            "Stabilitätsfixes für Scan-Warteschlange, Windows-Skalierung und Linux-Hotkeys",
+            "Nadel-Anpinnen hält das Fenster jetzt in voller Größe im Vordergrund",
+            "Neuer optionaler Kompakt-Modus direkt neben der Nadel für eine schwebende Mini-Karte",
+            "Ruhiges Flight-Deck-Design wie auf sccargodeck.com und überarbeitete 4-Schritte-Anleitung",
+            "Wichtige Fixes für AltGr-Tasten, US/FR-Tastaturen, Screenshot-Schutz und Overlay-Skalierung",
         },
     };
 
@@ -125,7 +137,7 @@ static class Updater
     {
         var urls = new List<(string url, bool isGh)>();
         var baseUrl = (siteUrl ?? "https://sccargodeck.com").Trim().TrimEnd('/');
-        if (baseUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        if (baseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             urls.Add((baseUrl + "/api/scanner-latest", false));
         urls.Add(($"https://api.github.com/repos/{GithubRepo}/releases/latest", true));
 
@@ -283,9 +295,13 @@ static class Updater
         var exeAsset = rel.Assets.FirstOrDefault(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
         var shaAsset = rel.Assets.FirstOrDefault(a => a.Name.Contains("sha256", StringComparison.OrdinalIgnoreCase) && !a.Name.Contains("linux", StringComparison.OrdinalIgnoreCase));
         if (exeAsset == null) throw new InvalidOperationException("Windows executable not found in release");
+        if (shaAsset == null) throw new InvalidOperationException("SHA-256 checksum missing in release");
+        if (!IsTrustedDownloadUrl(exeAsset.Url) || !IsTrustedDownloadUrl(shaAsset.Url))
+            throw new InvalidOperationException("Untrusted release download URL");
 
         var self = Path.GetFullPath(Environment.ProcessPath ?? throw new InvalidOperationException("Process path unknown"));
-        var dir = Path.GetDirectoryName(self)!;
+        var dir = Path.GetDirectoryName(self);
+        if (string.IsNullOrEmpty(dir)) throw new InvalidOperationException("Install directory unknown");
         var tmpExe = Path.Combine(dir, "CargoDeckPriceCapture.new.exe");
         if (File.Exists(tmpExe)) try { File.Delete(tmpExe); } catch { }
 
@@ -297,6 +313,8 @@ static class Updater
                 dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"CargoDeckPriceCapture/{currentVer}");
                 using var res = await dlClient.GetAsync(exeAsset.Url, HttpCompletionOption.ResponseHeadersRead);
                 res.EnsureSuccessStatusCode();
+                if (res.RequestMessage?.RequestUri != null && !IsTrustedDownloadUrl(res.RequestMessage.RequestUri.ToString()))
+                    throw new InvalidOperationException("Untrusted redirect URL");
                 long total = res.Content.Headers.ContentLength ?? exeAsset.Size;
                 long got = 0;
                 int lastPct = -1;
@@ -319,7 +337,7 @@ static class Updater
                     }
                     sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
                 }
-                actualHash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+                actualHash = Convert.ToHexString(sha.Hash).ToLowerInvariant();
             }
         }
         catch
@@ -331,21 +349,22 @@ static class Updater
         onProgress?.Invoke("inst", 100);
 
         // SHA-256 verbindlich gegen Release-Prüfsumme verifizieren (kein stiller Bypass!)
-        if (shaAsset != null)
+        try
         {
-            try
-            {
-                var stxt = await Http.GetStringAsync(shaAsset.Url);
-                var m = Regex.Match(stxt ?? "", @"\b([0-9a-fA-F]{64})\b");
-                if (!m.Success) throw new InvalidOperationException("SHA-256 checksum invalid");
-                if (!string.Equals(m.Groups[1].Value, actualHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("SHA-256 mismatch");
-            }
-            catch
-            {
-                try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
-                throw;
-            }
+            using var shaRes = await Http.GetAsync(shaAsset.Url);
+            shaRes.EnsureSuccessStatusCode();
+            if (shaRes.RequestMessage?.RequestUri != null && !IsTrustedDownloadUrl(shaRes.RequestMessage.RequestUri.ToString()))
+                throw new InvalidOperationException("Untrusted checksum redirect URL");
+            var stxt = await shaRes.Content.ReadAsStringAsync();
+            var m = Regex.Match(stxt ?? "", @"\b([0-9a-fA-F]{64})\b");
+            if (!m.Success) throw new InvalidOperationException("SHA-256 checksum invalid");
+            if (!string.Equals(m.Groups[1].Value, actualHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("SHA-256 mismatch");
+        }
+        catch
+        {
+            try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+            throw;
         }
 
         // Release-Notes für "Was ist neu" nach dem Neustart sichern

@@ -1,15 +1,42 @@
 name: App bauen
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '*.cs'
+      - 'CargoDeckScanner.csproj'
+      - 'Package/AppxManifest.xml'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - '*.cs'
+      - 'CargoDeckScanner.csproj'
+      - 'Package/AppxManifest.xml'
+      - '.github/workflows/build.yml'
   release:
     types: [published]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Kompilieren prüfen
+        run: dotnet build CargoDeckScanner.csproj -c Release --no-self-contained -p:PublishSingleFile=false -p:EnableCompressionInSingleFile=false
+
   build:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +44,16 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: Bauen
-        run: dotnet publish CargoDeckScanner.csproj -c Release -o out
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.release.tag_name }}"
+          if ($tag -match '(\d+\.\d+\.\d+)') {
+            $ver = $Matches[1]
+            dotnet publish CargoDeckScanner.csproj -c Release -o out -p:Version=$ver
+          } else {
+            dotnet publish CargoDeckScanner.csproj -c Release -o out
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prüfsumme
         shell: pwsh
         run: (Get-FileHash out/CargoDeckPriceCapture.exe -Algorithm SHA256).Hash | Out-File out/SHA256.txt -Encoding ascii
