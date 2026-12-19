@@ -1,50 +1,54 @@
-# Cargo Deck Price Capture
+# SC CargoDeck Price Capture
 
-App für Windows und Linux für [Cargo Deck](https://sccargodeck.com). Sie liest Preise und Bestand vom Handelsterminal in Star Citizen und schickt sie an deine Cargo Deck Seite.
+Kleine App für Windows und Linux zu [SC CargoDeck](https://sccargodeck.com). Sie liest Preise und Bestand direkt vom Handelsterminal in Star Citizen und schickt die Zeilen an deine offene Browser-Seite.
+
+Die Texterkennung läuft komplett auf deinem PC. Es geht nichts an UEX.
 
 ## Herunterladen
 
-Rechts unter **Releases** die neueste Version öffnen.
+Rechts unter **Releases** findest du die aktuelle Version.
 
-**Windows** `CargoDeckPriceCapture.exe` laden. Keine Installation nötig, einfach starten.
+- Windows, `CargoDeckPriceCapture.exe` laden und direkt starten. Eine Installation braucht es nicht.
+- Linux, `CargoDeckPriceCapture-linux.tar.gz` laden, entpacken und `./install.sh` ausführen. Die Details stehen in `linux/README-linux.md`.
 
-**Linux** `CargoDeckPriceCapture-linux.tar.gz` laden, entpacken und `./install.sh` ausführen. Mehr dazu in `linux/README-linux.md`.
+Windows zeigt beim ersten Start oft eine SmartScreen-Warnung, weil die Datei kein teures Zertifikat hat. Dort auf **Weitere Informationen** und **Trotzdem ausführen** klicken. Die exe wird direkt von GitHub aus genau diesem Code gebaut, die Prüfsumme steht beim Release in `SHA256.txt`.
 
-Windows zeigt beim ersten Start eventuell "Der Computer wurde durch Windows geschützt", weil die App nicht signiert ist. Dann auf **Weitere Informationen** und **Trotzdem ausführen**.
+## So funktioniert es
 
-## So gehts
+1. Auf SC CargoDeck unter **Einstellungen** den Kopplungscode kopieren.
+2. Code in Price Capture einfügen und auf **Starten** klicken.
+3. Im Spiel am Handelsterminal **Linke Strg + Ö** drücken (auf US- oder FR-Tastaturen **Strg + F9**).
 
-1. Auf Cargo Deck unter **Einstellungen, Price Capture** den Kopplungscode kopieren
-2. In der App einfügen und **Starten** drücken
-3. Im Spiel am Terminal **Linke Strg + ö** drücken, oder die Automatik einschalten
+Ein kurzer Ton sagt dir, dass das Bild gemacht wurde. Hat das Terminal weiter unten noch mehr Waren, einfach runterscrollen und nochmal drücken. Alle Scans landen zusammen im selben Scan-Check auf der Seite.
 
-Mit der Nadel oben rechts wird die App zu einem kleinen Fenster, das immer im Vordergrund bleibt. Oben rechts lässt sich auch die Sprache umstellen, Deutsch oder Englisch.
+Alternativ kannst du die Automatik einschalten (**Linke Strg + Ä** bzw. **Strg + F10**). Sie schaut alle paar Sekunden kurz aufs Bild und scannt nur, wenn wirklich ein Handelsterminal offen ist.
 
-Die Automatik schaut alle paar Sekunden aufs Bild und sendet nur, wenn wirklich ein Handelsterminal zu sehen ist. Mit **Linke Strg + ä** schaltest du sie im Spiel an und aus.
+Star Citizen sollte im Modus **Rahmenloses Fenster** laufen. Im echten Vollbild bleibt der Screenshot schwarz.
 
-Star Citizen am besten im Modus **Rahmenloses Fenster** spielen, im echten Vollbild bleibt der Screenshot schwarz.
+## Fenster anpinnen und Kompakt-Modus
 
-Gibt es weiter unten im Terminal mehr Waren, nach dem kurzen Ton runterscrollen und nochmal drücken. Alle Bilder landen im selben Scan Check.
+Oben rechts kannst du die Sprache zwischen Deutsch, Englisch und Französisch umschalten.
 
-## Overlay im Spiel (Beta, Windows)
+Mit der Nadel bleibt das Fenster in normaler Grösse im Vordergrund. Direkt daneben liegt der Knopf für den kleinen Kompakt-Modus, falls die App nur eine kleine Karte über dem Spiel sein soll.
 
-Die aktive Route von Cargo Deck liegt als kleines Fenster über dem Spiel. Jeder Stopp zeigt Kauf und Verkauf, Ware und SCU, ein Klick darauf die Preise. Über **Routen** wählst du eine angepinnte Route, klappst sie auf und startest sie. Ohne Maus geht es mit Strg+Alt und den Pfeiltasten, Strg+Alt+O schaltet es ein und aus. Das Overlay nimmt dem Spiel nie den Fokus.
+## Overlay im Spiel (Windows, Beta)
+
+Das Overlay zeigt deine aktive Route von SC CargoDeck klein über dem Spiel. Ein Klick auf einen Stopp zeigt Ware, SCU und Preise. Über **Routen** kannst du auch angepinnte Routen direkt starten.
+
+Mit **Strg + Alt + O** schaltest du das Overlay ein und aus. Mit **Strg + Alt** und den Pfeiltasten bedienst du es ohne Maus. Das Spiel verliert dabei nie den Fokus.
 
 ## Was die App macht und was nicht
 
-- Macht einen Screenshot vom aktiven Fenster, nur wenn du die Taste drückst oder die Automatik läuft
-- Liest den Text mit PaddleOCR, der gleichen Texterkennung wie auf der Website, alles auf deinem PC. Die Modelle liegen im Ordner `ocr`
-- Geht das mal nicht, liest unter Windows die eingebaute Texterkennung und unter Linux Tesseract
-- Schickt den erkannten Text und ein verkleinertes Bild an die Adresse, die du einträgst
-- Liest keine Spieldateien, außer du schaltest Käufe aus der Game.log ein. Dann gehen nur Ort, Shop, Ware, Preis pro SCU, Menge und Uhrzeit von Käufen und Verkäufen raus
-- Greift nicht ins Spiel ein und drückt keine Tasten
-- Speichert ihre Einstellungen in `%APPDATA%\CargoDeck\scanner.json`
+- Macht nur einen Screenshot vom aktiven Fenster, wenn du die Taste drückst oder die Automatik läuft.
+- Liest den Text lokal auf deinem PC mit PaddleOCR (die Modelle liegen im Ordner `ocr`). Klappt das mal nicht, springt unter Windows die eingebaute OCR ein und unter Linux Tesseract.
+- Schickt nur den erkannten Text und ein verkleinertes Kontrollbild an deinen Browser. Dauerhaft gespeichert wird kein Screenshot.
+- Greift nicht ins Spiel ein, drückt keine Tasten und liest keinen Spielspeicher aus.
+- Liest keine Spieldateien, ausser du schaltest das Einlesen von Käufen aus der `Game.log` selbst ein. Dann gehen nur Ort, Shop, Ware, Preis, Menge und Uhrzeit raus.
+- Speichert deine Einstellungen lokal in `%APPDATA%\CargoDeck\scanner.json` (Windows) bzw. `~/.config/cargodeck-scanner/config.json` (Linux).
 
-Der ganze Quellcode liegt hier im Repo. Die exe wird von GitHub selbst aus genau diesem Code gebaut, siehe `.github/workflows/build.yml`, das Linux Paket mit `.github/workflows/linux.yml`. Die Prüfsumme steht beim Release in `SHA256.txt`.
+## Selbst bauen (Windows)
 
-## Selbst bauen
-
-.NET 8 SDK installieren, dann
+.NET 8 SDK installieren und folgenden Befehl ausführen.
 
 ```
 dotnet publish CargoDeckScanner.csproj -c Release -o out
@@ -52,4 +56,4 @@ dotnet publish CargoDeckScanner.csproj -c Release -o out
 
 ## Hinweis
 
-Inoffizielles Fanprojekt, nicht mit Cloud Imperium Games verbunden.
+Privates Fanprojekt, nicht mit Cloud Imperium Games verbunden.

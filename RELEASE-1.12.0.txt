@@ -1,20 +1,20 @@
 ## Deutsch
-- Neues Flight-Deck-Design im exakt gleichen Obsidian- und Gold-Stil wie die Website, inklusive sauberer 4-Schritte-Anleitung und einheitlicher Vektor-Icons
-- Anpinnen (Nadel) hält das Fenster jetzt in voller Größe dauerhaft im Vordergrund, der kompakte Mini-Modus ist separat umschaltbar
-- Linux-Installer komplett überarbeitet, installiert jetzt auch bei Start mit sudo sauber im echten Benutzerkonto, ergänzt KDE-Suchbegriffe (cargodeck) und aktualisiert den Startmenü-Cache automatisch
-- Linux-App mit funktionierendem KWin-Wayland- und X11-Anpinnen, System-Tray-Symbol, Einzelinstanz-Sperre, sicherem Konfigurations-Speichern und Pflicht-SHA-256-Prüfung beim Update
-- Große Windows-Stabilitätsfixes für AltGr-Hotkeys, US- und FR-Tastaturlayouts, DPI-Wechsel, Multi-Monitor-Screenshots, saubere Overlay-Aufnahmen ohne Selbst-Capture, Scan-Warteschlange bei Serverfehlern und Pflicht-SHA-256-Prüfung
+- Neues Design passend zur Website, mit einer kurzen 4-Schritte-Anleitung direkt in der App
+- Die Nadel oben rechts hält das Fenster jetzt normal gross im Vordergrund. Der kleine Kompakt-Modus hat einen eigenen Knopf daneben
+- Der Linux-Installer funktioniert jetzt auch, wenn man ihn mit sudo startet. Die App landet im richtigen Benutzerordner und taucht direkt im KDE-Startmenü unter cargodeck auf
+- Unter Linux geht das Anpinnen jetzt sauber auf KDE Wayland und X11. Dazu gibt es ein Tray-Icon und eine SHA-256-Prüfung bei Updates
+- Mehrere Windows-Fehler behoben, unter anderem bei AltGr, US- und FR-Tastaturen, DPI-Wechsel, mehreren Monitoren und dem Overlay
 
 ## English
-- Refined Flight Deck UI matching the website's exact obsidian and gold design system, including a clear 4-step guide and crisp centered vector icons
-- Pinning now keeps the window always on top at full size, while Compact mode is controlled independently
-- Rebuilt Linux installer safely installs into the real user account even when run with sudo, adds KDE search keywords (cargodeck) and refreshes the desktop menu cache automatically
-- Linux app adds reliable KWin Wayland and X11 always-on-top pinning, system tray icon, single-instance lock, atomic config saving and mandatory SHA-256 update verification
-- Major Windows stability fixes for AltGr shortcuts, US and FR keyboard layouts, live DPI scaling, multi-monitor captures, overlay capture exclusion, offline queueing on server errors and mandatory SHA-256 update verification
+- Updated UI matching the website, with a short 4-step guide right inside the app
+- The pin button now keeps the full window on top. Compact mode has its own button next to it
+- Fixed the Linux installer when run with sudo. It installs into the real user folder and shows up right away in KDE search under cargodeck
+- Linux pinning now works on KDE Wayland and X11, plus a system tray icon and SHA-256 checks for updates
+- Fixed several Windows bugs around AltGr shortcuts, US and FR keyboards, DPI changes, multi-monitor capture and the overlay
 
 ## Français
-- Interface Flight Deck harmonisée avec la palette obsidienne et or du site, avec guide clair en 4 étapes et icônes vectorielles centrées
-- L'épingle garde désormais la fenêtre au premier plan en taille normale, avec un bouton séparé pour le mode compact
-- Installateur Linux corrigé pour installer proprement dans le vrai compte utilisateur même avec sudo, avec mots-clés KDE (cargodeck) et mise à jour automatique du menu
-- Application Linux enrichie avec épinglage KWin Wayland et X11 fiable, icône dans la barre système, verrou d'instance unique, sauvegarde atomique et vérification SHA-256 obligatoire
-- Corrections majeures sous Windows pour les raccourcis AltGr, claviers US et FR, changement de DPI, captures multi-écrans, exclusion de l'overlay lors des captures, file d'attente hors ligne et vérification SHA-256 obligatoire
+- Interface mise à jour dans le style du site, avec un petit guide en 4 étapes directement dans l'application
+- L'épingle garde maintenant la fenêtre en taille normale au premier plan. Le mode compact a son propre bouton juste à côté
+- L'installateur Linux fonctionne aussi quand on le lance avec sudo. L'app s'installe dans le bon dossier utilisateur et apparaît dans la recherche KDE sous cargodeck
+- Sous Linux, l'épinglage marche sur KDE Wayland et X11, avec icône dans la barre système et vérification SHA-256 lors des mises à jour
+- Plusieurs bugs Windows corrigés pour AltGr, les claviers US et FR, le changement de DPI, le multi-écrans et l'overlay
