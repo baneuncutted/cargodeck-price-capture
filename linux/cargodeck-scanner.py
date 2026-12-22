@@ -69,6 +69,7 @@ TEXT = {
     "badge_live": ("Aktiv", "Active", "Actif"),
     "badge_busy": ("Liest…", "Reading…", "Lecture…"),
     "badge_err": ("Prüfen", "Check", "Vérifier"),
+    "badge_wait": ("Wartet", "Waiting", "En attente"),
     "pin_on_tip": ("Immer im Vordergrund anpinnen (Fenstergröße bleibt)", "Pin always on top (keeps window size)", "Épingler au premier plan (garde la taille)"),
     "pin_off_tip": ("Vordergrund-Fixierung lösen", "Unpin from top", "Détacher du premier plan"),
     "compact_tip": ("Kompakt-Modus (kleine schwebende Karte)", "Compact mode (small floating card)", "Mode compact (mini-carte flottante)"),
@@ -3206,7 +3207,7 @@ class App:
         t, kind = self.cur_state
         sub = self.sub_text(kind)
         col = C["text"] if kind in ("muted", "good") else C.get(kind, C["text"])
-        badge_txt = T("badge_live" if kind == "good" else "badge_busy" if kind == "warn" else "badge_err" if kind == "bad" else "badge_idle")
+        badge_txt = T("badge_live" if kind == "good" else ("badge_busy" if t == T("reading") else "badge_wait" if sub == T("q_sub") else "badge_err") if kind == "warn" else "badge_err" if kind == "bad" else "badge_idle")
 
         self.st_title.setText(t); self.st_title.setStyleSheet(f"font-size: 16px; font-weight: 600; color: {col};")
         self.st_sub.setText(sub); self.st_sub.setVisible(bool(sub))

@@ -58,7 +58,7 @@ class MainForm : Form
     RButton bPin, bCompact, bMiniPin, bUnpin, bStart, bNow, bSave, bMiniScan, bMiniAuto, bMiniStart;
     TextBox tUrl, tCode;
     KeyBox kScan, kAuto;
-    NumericUpDown nInt;
+    NumBox nInt;
     Toggle cAutoMode, cSound, cNotify, cAutostart, cTop;
     Label lState, lStateSub, lLast, lLastSub, lEngine, lMiniState, lMiniSub, lMiniLast, lQueue, setSpacer;
     RButton bQueueOpen;
@@ -279,12 +279,13 @@ class MainForm : Form
         mini = new Panel { Left = 0, Top = 0, Width = S(MW), Height = S(MH), BackColor = cBg, Visible = false };
         Controls.Add(full); Controls.Add(mini);
 
-        // Kopf: LOCKED Cargo Deck Wortmarke + CargoDeck Capture · v1.12.0 | DE EN FR + Pin (Vollgröße) + Kompakt (optional)
+        // Kopf: LOCKED Cargo Deck Wortmarke + Capture · Version | DE EN FR + Pin (Vollgröße) + Kompakt (optional)
         var logo = new PictureBox { Left = S(20), Top = S(17), Width = S(34), Height = S(34), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
         if (Icon != null) { using var tmpIco = new Icon(Icon, 64, 64); logoImg = tmpIco.ToBitmap(); logo.Image = logoImg; }
         full.Controls.Add(logo);
-        var t1 = L(full, "Cargo", 62, 13, cText, 13.5f, true);
-        L(full, "Deck", 62 + (int)(t1.PreferredWidth / k), 13, cAccent, 13.5f, true);
+        var brand = new Wordmark { Left = S(65), Top = S(13), BackColor = cBg, ForeColor = cText, Accent = cAccent, UiScale = k, Font = F("Segoe UI", 13.5f, FontStyle.Bold) };
+        brand.Size = brand.Measure(k);
+        full.Controls.Add(brand);
         L(full, $"{T("subtitle")} · v{Ver}", 63, 36, cDim, 8.25f);
 
         langSeg = new Seg { Left = S(274), Top = S(19), Width = S(96), Height = S(30), Items = new[] { "DE", "EN", "FR" }, Font = F("Segoe UI", 8.5f), ForeColor = cText, Fill = cBgIn, Line = cLine, Accent = cAccent, Muted = cDim };
@@ -394,7 +395,7 @@ class MainForm : Form
     {
         if (stBadge == null || stBadge.IsDisposed) return;
         if (col == cGood) { stBadge.Text = T("badge_live"); stBadge.Fill = cGoodBg; stBadge.Border = cGoodBd; stBadge.ForeColor = cGood; }
-        else if (col == cWarn) { stBadge.Text = T("badge_busy"); stBadge.Fill = cWarnBg; stBadge.Border = cWarnBd; stBadge.ForeColor = cWarn; }
+        else if (col == cWarn) { stBadge.Text = T(stateTitle == T("reading") ? "badge_busy" : queue.Count > 0 ? "badge_wait" : "badge_err"); stBadge.Fill = cWarnBg; stBadge.Border = cWarnBd; stBadge.ForeColor = cWarn; }
         else if (col == cBad) { stBadge.Text = T("badge_err"); stBadge.Fill = cBadBg; stBadge.Border = cBadBd; stBadge.ForeColor = cBad; }
         else { stBadge.Text = T("badge_idle"); stBadge.Fill = cPanel2; stBadge.Border = cLine2; stBadge.ForeColor = cMuted; }
         stBadge.Invalidate();
@@ -422,12 +423,13 @@ class MainForm : Form
         int secW = (int)Math.Ceiling(lSec.PreferredWidth / k);
         int secX = CW - 14 - secW;
         lSec.Left = S(secX);
-        int nIntX = secX - 8 - 50;
-        nInt = new NumericUpDown { Left = S(nIntX), Top = S(13), Width = S(50), Minimum = 3, Maximum = 60, Value = 5, BackColor = cBgIn, ForeColor = cText, BorderStyle = BorderStyle.FixedSingle, Font = F("Segoe UI", 9.25f) };
+        int nIntX = secX - 8 - 54;
+        nInt = new NumBox { Left = S(nIntX), Top = S(11), Width = S(54), Height = S(28), Minimum = 3, Maximum = 60, Value = 5, Fill = cBgIn, Line = cLine2, Accent = cAccent, Muted = cMuted, ForeColor = cText, Font = F("Segoe UI", 9.25f), AccessibleName = $"{T("auto")}, {T("seconds")}" };
         am.Controls.Add(nInt);
         var lEv = L(am, T("every"), 0, 15, cMuted, 9f);
         int evW = (int)Math.Ceiling(lEv.PreferredWidth / k);
         lEv.Left = S(Math.Max(160, nIntX - 8 - evW));
+        foreach (Control ac in am.Controls) ac.Top = (am.Height - ac.Height) / 2;
 
         var ls = Card(p, 284, 88, T("last_title"), 0, CW);
         lLast = L(ls, lastTitle, 16, 36, cText, 10.5f, true, CW - 32, 22);
@@ -575,11 +577,11 @@ class MainForm : Form
         // Eine ruhige Schritt-Karte mit 1px-Trennlinien und LOCKED 24x24 Schritt-Kreisen
         var sc = Card(p, y, 10, null, x, w);
         var steps = new[] { ("h1_t", T("h1")), ("h2_t", T("h2")), ("h3_t", T("h3", KeyNames.Name(cfg.ScanVk))), ("h4_t", T("h4")) };
-        int sy = 14;
+        int sy = 14, headH = TextRenderer.MeasureText("Ag", F("Segoe UI", 9.5f, FontStyle.Bold)).Height;
         for (int i = 0; i < steps.Length; i++)
         {
             if (i > 0) { HLine(sc, 16, sy - 6, w - 32); sy += 6; }
-            var num = new StepBadge { Text = (i + 1).ToString(), Left = S(16), Top = S(sy + 1), Width = S(24), Height = S(24), ForeColor = cAccent, Fill = cPanel, Border = cLine2, Font = F("Segoe UI", 9.25f, FontStyle.Bold) };
+            var num = new StepBadge { Text = (i + 1).ToString(), Left = S(16), Top = S(sy) + (headH - S(24)) / 2, Width = S(24), Height = S(24), ForeColor = cAccent, Fill = cPanel, Border = cLine2, Font = F("Segoe UI", 9.25f, FontStyle.Bold) };
             sc.Controls.Add(num);
             int ty0 = Wrap(sc, T(steps[i].Item1), 50, sy, w - 66, cText, 9.5f, true);
             sy = Wrap(sc, steps[i].Item2, 50, ty0 + 3, w - 66, cMuted, 8.75f) + 14;
@@ -629,7 +631,7 @@ class MainForm : Form
         bMiniStart.Click += (s, e) => { if (running) StopScanner(); else StartScanner(); };
     }
 
-    public void DebugPage(int i) { if (i == 9) ApplyCompact(true, false); else ShowPage(i); }
+    public void DebugPage(int i) { if (i == 9) ApplyCompact(true, false); else if (i == 8) { ShowPage(0); SetState(T("no_term"), RunningText().Item2, cWarn); } else ShowPage(i); }
     void ShowPage(int i)
     {
         page = i;
@@ -753,7 +755,7 @@ class MainForm : Form
         loading = true;
         tUrl.Text = cfg.Url; tCode.Text = cfg.Code;
         cAutoMode.Checked = cfg.Mode == "auto";
-        nInt.Value = Math.Clamp(cfg.Interval, 3, 60);
+        nInt.Value = cfg.Interval;
         kScan.Vk = cfg.ScanVk; kAuto.Vk = cfg.AutoVk;
         cSound.Checked = cfg.Sounds; cNotify.Checked = cfg.Notify; cAutostart.Checked = cfg.Autostart; cTop.Checked = cfg.TopMost;
         if (cOvl != null) cOvl.Checked = cfg.Overlay;
@@ -770,7 +772,7 @@ class MainForm : Form
         cfg.Url = tUrl.Text.Trim().TrimEnd('/');
         cfg.Code = tCode.Text.Trim().ToUpperInvariant();
         cfg.Mode = cAutoMode.Checked ? "auto" : "hotkey";
-        cfg.Interval = (int)nInt.Value;
+        cfg.Interval = nInt.Value;
         if (kScan.Vk > 0) { cfg.ScanVk = kScan.Vk; cfg.ScanKey = KeyNames.Name(kScan.Vk); if (kbdBadge != null && !kbdBadge.IsDisposed) kbdBadge.Text = $"{T("ctrl")} {cfg.ScanKey}"; }
         if (kAuto.Vk > 0) { cfg.AutoVk = kAuto.Vk; cfg.AutoKey = KeyNames.Name(kAuto.Vk); }
         cfg.Sounds = cSound.Checked; cfg.Notify = cNotify.Checked; cfg.Autostart = cAutostart.Checked; cfg.TopMost = cTop.Checked; cfg.Pinned = cfg.TopMost;

@@ -94,6 +94,125 @@ class CardPanel : Panel
     }
 }
 
+// Wortmarke Cargo Deck in einem Stück, die Lücke ist wie auf der Website fest 4 px.
+// Zwei Labels nebeneinander gehen nicht, Windows rechnet bei Labels unsichtbaren Rand dazu.
+class Wordmark : Control
+{
+    const TextFormatFlags Flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+    public Color Accent { get; set; } = Color.FromArgb(0xe2, 0xa8, 0x4b);
+
+    public Wordmark()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        TabStop = false; AccessibleRole = AccessibleRole.StaticText; AccessibleName = "Cargo Deck";
+    }
+
+    static Size Measure(string s, Font f) => TextRenderer.MeasureText(s, f, Size.Empty, Flags);
+    public static int Gap(float k) => (int)Math.Round(4 * k);
+    public Size Measure(float k)
+    {
+        var a = Measure("Cargo", Font); var b = Measure("Deck", Font);
+        return new Size(a.Width + Gap(k) + b.Width + 2, Math.Max(a.Height, b.Height));
+    }
+
+    public float UiScale { get; set; } = 1f;
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.Clear(BackColor);
+        TextRenderer.DrawText(e.Graphics, "Cargo", Font, new Point(0, 0), ForeColor, Flags);
+        TextRenderer.DrawText(e.Graphics, "Deck", Font, new Point(Measure("Cargo", Font).Width + Gap(UiScale), 0), Accent, Flags);
+    }
+}
+
+// Dunkles Zahlenfeld mit eigenen Pfeilen, das Feld von Windows zeigt immer weissen Rand und weisse Pfeile
+class NumBox : Control
+{
+    int _val, _hover;
+    string _typed = "";
+    public int Minimum { get; set; }
+    public int Maximum { get; set; } = 100;
+    public Color Fill { get; set; } = Color.FromArgb(0x0c, 0x0c, 0x0d);
+    public Color Line { get; set; } = Color.FromArgb(0x2e, 0x2e, 0x34);
+    public Color Accent { get; set; } = Color.FromArgb(0xe2, 0xa8, 0x4b);
+    public Color Muted { get; set; } = Color.FromArgb(0x86, 0x86, 0x8f);
+    public event EventHandler ValueChanged;
+
+    public NumBox()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false);
+        TabStop = true; AccessibleRole = AccessibleRole.SpinButton;
+    }
+
+    public int Value
+    {
+        get => _val;
+        set
+        {
+            value = Math.Clamp(value, Minimum, Math.Max(Minimum, Maximum));
+            if (_val == value) { Invalidate(); return; }
+            _val = value; AccessibleDescription = value.ToString(); Invalidate(); ValueChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    float K => DeviceDpi / 96f;
+    int ArrowX => Width - (int)(18 * K);
+    int Zone(Point p) => p.X < ArrowX ? 0 : p.Y < Height / 2 ? 1 : 2;
+    void Step(int d) { _typed = ""; Value = _val + d; }
+
+    protected override void OnMouseMove(MouseEventArgs e) { var h = Zone(e.Location); if (h != _hover) { _hover = h; Cursor = h == 0 ? Cursors.IBeam : Cursors.Hand; Invalidate(); } base.OnMouseMove(e); }
+    protected override void OnMouseLeave(EventArgs e) { _hover = 0; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { Focus(); if (e.Button == MouseButtons.Left) { int z = Zone(e.Location); if (z > 0) Step(z == 1 ? 1 : -1); } base.OnMouseDown(e); }
+    protected override void OnMouseWheel(MouseEventArgs e) { Step(Math.Sign(e.Delta)); if (e is HandledMouseEventArgs h) h.Handled = true; base.OnMouseWheel(e); }
+    protected override void OnGotFocus(EventArgs e) { _typed = ""; Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { _typed = ""; Invalidate(); base.OnLostFocus(e); }
+    protected override bool IsInputKey(Keys keyData) => keyData is Keys.Up or Keys.Down || base.IsInputKey(keyData);
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Up) { Step(1); e.Handled = true; }
+        else if (e.KeyCode == Keys.Down) { Step(-1); e.Handled = true; }
+        else if (e.KeyCode is Keys.Enter or Keys.Escape) { _typed = ""; Invalidate(); }
+        base.OnKeyDown(e);
+    }
+    protected override void OnKeyPress(KeyPressEventArgs e)
+    {
+        if (e.KeyChar is >= '0' and <= '9') Typed(_typed + e.KeyChar);
+        else if (e.KeyChar == '\b') Typed((_typed.Length > 0 ? _typed : _val.ToString())[..^1]);
+        e.Handled = true;
+        base.OnKeyPress(e);
+    }
+    // Gilt erst, wenn die Zahl im erlaubten Bereich liegt, zum Beispiel erst bei 15 und nicht schon bei 1
+    void Typed(string t)
+    {
+        if (t.Length > Maximum.ToString().Length || (int.TryParse(t, out var big) && big > Maximum)) t = t[^1..];
+        _typed = t;
+        if (int.TryParse(t, out var v) && v >= Minimum && v <= Maximum) Value = v; else Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Width < 2 || Height < 2) return;
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Parent is CardPanel cp ? cp.Fill : (Parent?.BackColor ?? BackColor));
+        float k = K;
+        using (var path = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 6 * k))
+        {
+            using var b = new SolidBrush(Fill); g.FillPath(b, path);
+            using var p = new Pen(Focused ? Accent : Line); g.DrawPath(p, path);
+        }
+        TextRenderer.DrawText(g, _typed.Length > 0 ? _typed : _val.ToString(), Font, new Rectangle((int)(4 * k), 0, ArrowX - (int)(4 * k), Height), ForeColor,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        float cx = ArrowX + 8 * k, cy = (Height - 1) / 2f, w = 3 * k;
+        for (int i = 1; i <= 2; i++)
+        {
+            using var p = new Pen(_hover == i ? Accent : Muted, 1.4f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            float s = i == 1 ? -1 : 1, y = cy + s * 3f * k;
+            g.DrawLines(p, new[] { new PointF(cx - w, y), new PointF(cx, y + s * w), new PointF(cx + w, y) });
+        }
+    }
+}
+
 // Kompakte Status- oder Tasten-Kapsel (6px Radius wie auf sccargodeck.com und in der Linux-App)
 class PillBadge : Control
 {
@@ -385,6 +504,7 @@ class Seg : Control
     protected override void OnMouseClick(MouseEventArgs e) { Focus(); var i = At(e.X); if (i >= 0) Selected = i; base.OnMouseClick(e); }
     protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
     protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnChangeUICues(UICuesEventArgs e) { Invalidate(); base.OnChangeUICues(e); }
     protected override bool IsInputKey(Keys keyData) => keyData is Keys.Left or Keys.Right || base.IsInputKey(keyData);
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -402,7 +522,8 @@ class Seg : Control
         using (var path = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 8 * k))
         {
             using var b = new SolidBrush(Fill); g.FillPath(b, path);
-            using var p = new Pen(Focused ? Accent : Line); g.DrawPath(p, path);
+            // Goldener Rahmen nur bei Bedienung mit der Tastatur, sonst steht er schon beim Start da
+            using var p = new Pen(Focused && ShowFocusCues ? Accent : Line); g.DrawPath(p, path);
         }
         float pad = 2.5f * k;
         float w = (Width - pad * 2) / Math.Max(1, _items.Length);

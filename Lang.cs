@@ -30,6 +30,7 @@ static class Lang
         ["badge_live"] = ("Aktiv", "Active", "Actif"),
         ["badge_busy"] = ("Liest…", "Reading…", "Lecture…"),
         ["badge_err"] = ("Prüfen", "Check", "Vérifier"),
+        ["badge_wait"] = ("Wartet", "Waiting", "En attente"),
 
         ["stopped"] = ("Bereit", "Ready", "Prêt"),
         ["stopped_sub"] = ("Drücke auf Starten, dann wartet CargoDeck Capture auf deine Taste.", "Press Start, then CargoDeck Capture waits for your hotkey.", "Clique sur Démarrer pour attendre ta touche de scan."),
