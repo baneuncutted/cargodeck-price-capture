@@ -429,7 +429,8 @@ class MainForm : Form
         var lEv = L(am, T("every"), 0, 15, cMuted, 9f);
         int evW = (int)Math.Ceiling(lEv.PreferredWidth / k);
         lEv.Left = S(Math.Max(160, nIntX - 8 - evW));
-        foreach (Control ac in am.Controls) ac.Top = (am.Height - ac.Height) / 2;
+        // Alles mittig, die kleineren Wörter stehen auf derselben Linie wie Automatik
+        foreach (Control ac in am.Controls) ac.Top = (am.Height - ac.Height) / 2 + (ac is Label ? S(2) : 0);
 
         var ls = Card(p, 284, 88, T("last_title"), 0, CW);
         lLast = L(ls, lastTitle, 16, 36, cText, 10.5f, true, CW - 32, 22);
