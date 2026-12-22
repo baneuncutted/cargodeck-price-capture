@@ -24,7 +24,7 @@ Im Repo auf **Actions**, links **Store Paket bauen**, rechts **Run workflow**, V
 Im Partner Center **Start your submission**
 
 - **Pricing** kostenlos, alle Märkte
-- **Properties** Kategorie Utilities and tools. Datenschutz URL `https://cargodeck.onrender.com/datenschutz`
+- **Properties** Kategorie Utilities and tools. Datenschutz URL `https://sccargodeck.com/datenschutz`
 - **Age ratings** Fragebogen ausfüllen, keine Gewalt, keine Käufe, Internet ja
 - **Packages** die `.msix` hochladen
 - **Store listings** Texte unten einfügen, dazu mindestens 1 Screenshot der App
@@ -33,6 +33,21 @@ Im Partner Center **Start your submission**
 > The app is a classic desktop (WinForms) app. It takes a screenshot of the active game window when the user presses a hotkey or enables auto scan, reads the text locally with Windows OCR and sends the recognized trade prices to the user's own Cargo Deck page. Screen capture and the global hotkey check need full trust desktop APIs. No keystrokes are recorded, the app only checks whether its own configured hotkey is pressed.
 
 Die Prüfung dauert meistens 1 bis 3 Tage.
+
+## 5. Updates direkt aus GitHub hochladen
+
+Einmal einrichten, danach reicht **Run workflow** mit dem Ziel **Als Entwurf hochladen** oder **Einreichen**.
+
+1. Im Partner Center unter **Account settings** einen Microsoft Entra Tenant verknüpfen oder dort neu anlegen, das kostet nichts.
+2. Auf https://entra.microsoft.com unter **App registrations** eine App anlegen, zum Beispiel `CargoDeck Store Upload`. Unter **Certificates & secrets** ein Client Secret erstellen. Es wird nur einmal angezeigt.
+3. Im Partner Center unter **Account settings**, **User management**, **Microsoft Entra applications** diese App hinzufügen, Rolle **Manager**.
+4. Auf GitHub in diesem Repo unter **Settings**, **Secrets and variables**, **Actions** vier Secrets anlegen.
+   - `AZURE_AD_TENANT_ID`
+   - `AZURE_AD_APPLICATION_CLIENT_ID`
+   - `AZURE_AD_APPLICATION_SECRET`
+   - `SELLER_ID` (Partner Center, Account settings, Identifiers)
+
+Wichtig, einen Entwurf aus GitHub nicht im Partner Center weiter bearbeiten. Microsoft sperrt ihn sonst für die Schnittstelle.
 
 ## Store Texte
 
@@ -45,7 +60,7 @@ Cargo Deck Scanner ist ein kleines Hilfsprogramm für Händler in Star Citizen.
 Am Handelsterminal drückst du Linke Strg und eine Taste deiner Wahl, oder du schaltest die Automatik ein. Der Scanner macht dann ein Bild vom Spielfenster, liest Preise und Bestand mit der Texterkennung von Windows und schickt sie an deine Cargo Deck Seite. Dort siehst du sofort die besten Routen mit den neuen Preisen.
 
 So funktioniert es
-- Auf cargodeck.onrender.com unter Einstellungen den Kopplungscode kopieren und im Scanner einfügen
+- Auf sccargodeck.com unter Einstellungen den Kopplungscode kopieren und im Scanner einfügen
 - Starten drücken
 - Im Spiel am Terminal Linke Strg und ö drücken, oder die Automatik alle paar Sekunden nutzen
 

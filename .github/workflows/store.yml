@@ -15,6 +15,18 @@ on:
         options:
           - "Cargo Deck Price Capture"
           - "Cargo Deck Scanner"
+      ziel:
+        description: "Was nach dem Bauen passiert. Einreichen geht direkt zu Microsoft in die Prüfung"
+        required: true
+        type: choice
+        default: "Nur bauen"
+        options:
+          - "Nur bauen"
+          - "Als Entwurf hochladen"
+          - "Einreichen"
+
+permissions:
+  contents: read
 
 jobs:
   msix:
@@ -62,3 +74,28 @@ jobs:
         with:
           name: Store-${{ inputs.version }}-${{ inputs.name }}
           path: "*.msix"
+
+      # Ab hier nur mit Zugang zum Partner Center, siehe STORE-ANLEITUNG.md Punkt 5
+      - name: Store CLI holen
+        if: inputs.ziel != 'Nur bauen'
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+
+      - name: In den Store hochladen
+        if: inputs.ziel != 'Nur bauen'
+        shell: pwsh
+        env:
+          TENANT: ${{ secrets.AZURE_AD_TENANT_ID }}
+          SELLER: ${{ secrets.SELLER_ID }}
+          CLIENT: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          ZIEL: ${{ inputs.ziel }}
+        run: |
+          foreach ($n in 'TENANT','SELLER','CLIENT','SECRET') { if (-not (Get-Item "env:$n" -ErrorAction SilentlyContinue).Value) { Write-Error "Zugang fehlt ($n). Siehe STORE-ANLEITUNG.md Punkt 5"; exit 1 } }
+          msstore settings --enableTelemetry false
+          msstore reconfigure --tenantId $env:TENANT --sellerId $env:SELLER --clientId $env:CLIENT --clientSecret $env:SECRET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = (Get-ChildItem *.msix | Select-Object -First 1).FullName
+          $a = @('publish', $p, '-id', '9NBLSBNSKGFL')
+          if ($env:ZIEL -ne 'Einreichen') { $a += '--noCommit' }
+          msstore @a
+          exit $LASTEXITCODE
