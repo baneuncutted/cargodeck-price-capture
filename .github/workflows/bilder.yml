@@ -1,0 +1,43 @@
+name: Bilder der App machen
+
+# Startet die App auf Windows und speichert Bilder aller Reiter in DE, EN und FR, zum Beispiel für den Store
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bilder:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: App bauen
+        run: dotnet publish CargoDeckScanner.csproj -c Release -o pkg -p:PublishSingleFile=false -p:SelfContained=true -p:RuntimeIdentifier=win-x64
+      - name: Bilder machen
+        shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "Auflösung bleibt" }
+          New-Item -ItemType Directory -Force bilder, "$env:APPDATA\CargoDeck" | Out-Null
+          $exe = (Get-ChildItem pkg/CargoDeckPriceCapture.exe).FullName
+          foreach ($l in 'de','en','fr') {
+            foreach ($p in 0,1,2,9) {
+              @{ Lang = $l; LastSeenVersion = '1.12.0'; ScanKey = 'ö'; AutoKey = 'ä' } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
+              $out = Join-Path $PWD "bilder/$l-$p.png"
+              $x = Start-Process $exe -ArgumentList '--page',$p,'--ui-shot',"`"$out`"" -PassThru
+              if (-not $x.WaitForExit(30000)) { $x.Kill(); Write-Host "$l $p hing" }
+              Write-Host "$l $p" (Test-Path $out)
+            }
+          }
+          $log = "$env:APPDATA\CargoDeck\scanner-fehler.log"
+          if (Test-Path $log) { Get-Content $log | Select-Object -First 60; Copy-Item $log bilder/ }
+          if ((Get-ChildItem bilder/*.png).Count -lt 12) { Write-Error "Es fehlen Bilder"; exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bilder
+          path: bilder
