@@ -61,13 +61,14 @@ static class Program
             return 0;
         }
         ApplicationConfiguration.Initialize();
-        var form = new MainForm(args.Contains("--tray") || Packaged.StartedByWindows(), args.Contains("--run"), args.Contains("--updated"));
+        int ui = Array.IndexOf(args, "--ui-shot");
+        bool isShot = ui >= 0 && ui + 1 < args.Length;
+        var form = new MainForm(args.Contains("--tray") || Packaged.StartedByWindows(), args.Contains("--run"), args.Contains("--updated"), isShot);
         // Prüfmodus für Bilder der Oberfläche: bestimmten Reiter zeigen
         int pg = Array.IndexOf(args, "--page");
         if (pg >= 0 && pg + 1 < args.Length && int.TryParse(args[pg + 1], out var pgi)) form.Shown += (s, e) => form.DebugPage(pgi);
         // Prüfmodus, speichert ein Bild vom Fenster und beendet sich
-        int ui = Array.IndexOf(args, "--ui-shot");
-        if (ui >= 0 && ui + 1 < args.Length)
+        if (isShot)
         {
             var path = args[ui + 1];
             form.Shown += async (s, e) =>

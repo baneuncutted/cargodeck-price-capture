@@ -17,7 +17,7 @@ on:
           - "Cargo Deck Price Capture"
           - "Cargo Deck Scanner"
       ziel:
-        description: "Was nach dem Bauen passiert. Einreichen geht direkt zu Microsoft in die Prüfung"
+        description: "Nur bauen, als Entwurf hochladen oder direkt neu einreichen (ersetzt offene Entwürfe)"
         required: true
         type: choice
         default: "Nur bauen"
@@ -32,6 +32,7 @@ permissions:
 jobs:
   msix:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -40,14 +41,22 @@ jobs:
 
       - name: Version prüfen
         shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          if ("${{ inputs.version }}" -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 1.2.0.0, die letzte Zahl 0"; exit 1 }
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 1.2.0.0, die letzte Zahl 0"; exit 1 }
 
       - name: App bauen
-        run: dotnet publish CargoDeckScanner.csproj -c Release -o pkg -p:PublishSingleFile=false -p:SelfContained=true -p:RuntimeIdentifier=win-x64 -p:Version=${{ inputs.version }}
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: dotnet publish CargoDeckScanner.csproj -c Release -o pkg -p:PublishSingleFile=false -p:SelfContained=true -p:RuntimeIdentifier=win-x64 "-p:Version=$($env:VERSION)"
 
       - name: Paket vorbereiten
         shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          APP_NAME: ${{ inputs.name }}
         run: |
           # Logos und Manifest suchen, egal ob sie im Ordner Package, Assets oder direkt im Repo liegen
           New-Item -ItemType Directory -Force pkg/Assets | Out-Null
@@ -59,15 +68,17 @@ jobs:
           if (-not $mf) { Write-Error "AppxManifest.xml nicht gefunden. Bitte aus dem Ordner Package hochladen."; exit 1 }
           Write-Host "Manifest:" $mf.FullName
           $m = Get-Content $mf.FullName -Raw -Encoding UTF8
-          $m = $m.Replace('__VERSION__', '${{ inputs.version }}').Replace('__NAME__', '${{ inputs.name }}')
+          $m = $m.Replace('__VERSION__', $env:VERSION).Replace('__NAME__', $env:APP_NAME)
           [IO.File]::WriteAllText("$PWD/pkg/AppxManifest.xml", $m, (New-Object Text.UTF8Encoding $false))
 
       - name: MSIX packen
         shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           $mk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter makeappx.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $mk) { Write-Error "makeappx nicht gefunden"; exit 1 }
-          & $mk.FullName pack /d pkg /p "CargoDeckPriceCapture_${{ inputs.version }}_x64.msix" /o
+          & $mk.FullName pack /d pkg /p "CargoDeckPriceCapture_$($env:VERSION)_x64.msix" /o
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Zum Herunterladen bereitstellen

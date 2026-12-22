@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SC CargoDeck Capture für Linux
-# Liest das Star Citizen Handelsterminal per Texterkennung (Tesseract) und schickt die Preise an Cargo Deck.
+# Liest das Star Citizen Handelsterminal per Texterkennung (PaddleOCR, bei Bedarf Tesseract) und schickt die Preise an Cargo Deck.
 # Alles läuft lokal, an die Seite gehen nur der erkannte Text und ein verkleinertes Bild.
 import base64, fcntl, hashlib, io, json, math, os, queue, re, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor
@@ -11,15 +11,15 @@ APP = "cargodeck-scanner"
 WHATS_NEW = {
     "de": [
         "Oben steht nur noch Liest, wenn wirklich gelesen wird, sonst Prüfen oder Wartet",
-        "Unter Windows sitzt das Logo wieder richtig und das Fenster ist aufgeräumter",
+        "Neuer Name SC CargoDeck Capture im Menü und in der Oberfläche",
     ],
     "en": [
         "The status only says Reading while it really reads, otherwise Check or Waiting",
-        "On Windows the logo sits right again and the window is tidier",
+        "New name SC CargoDeck Capture in the app menu and window",
     ],
     "fr": [
         "Le statut affiche Lecture uniquement pendant la lecture, sinon Vérifier ou En attente",
-        "Sous Windows, le logo est de nouveau correct et la fenêtre est plus soignée",
+        "Nouveau nom SC CargoDeck Capture dans le menu et l'interface",
     ],
 }
 CODE_RE = re.compile(r"^[A-Z2-9]{12}$")

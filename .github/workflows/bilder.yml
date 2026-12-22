@@ -22,13 +22,14 @@ jobs:
         shell: pwsh
         run: |
           try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "Auflösung bleibt" }
-          New-Item -ItemType Directory -Force bilder, "$env:APPDATA\CargoDeck" | Out-Null
+          New-Item -ItemType Directory -Force bilder/store, bilder/check, "$env:APPDATA\CargoDeck" | Out-Null
           $exe = (Get-ChildItem pkg/CargoDeckPriceCapture.exe).FullName
           foreach ($l in 'de','en','fr') {
             foreach ($p in 0,1,2,8,9) {
-              # Beispielcode, sonst zeigt die App immer die Anleitung
-              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.12.2'; ScanKey = 'ö'; AutoKey = 'ä' } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
-              $out = Join-Path $PWD "bilder/$l-$p.png"
+              # Beispielcode und feste Tasten (F9/F10 auf dem US-Runner), sonst zeigt die App immer die Anleitung
+              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.12.2'; ScanKey = 'F9'; AutoKey = 'F10'; ScanVk = 120; AutoVk = 121 } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
+              $sub = if ($p -eq 8) { "bilder/check" } else { "bilder/store" }
+              $out = Join-Path $PWD "$sub/$l-$p.png"
               $x = Start-Process $exe -ArgumentList '--page',$p,'--ui-shot',"`"$out`"" -PassThru
               if (-not $x.WaitForExit(30000)) { $x.Kill(); Write-Host "$l $p hing" }
               Write-Host "$l $p" (Test-Path $out)
@@ -36,7 +37,7 @@ jobs:
           }
           $log = "$env:APPDATA\CargoDeck\scanner-fehler.log"
           if (Test-Path $log) { Get-Content $log | Select-Object -First 60; Copy-Item $log bilder/ }
-          if ((Get-ChildItem bilder/*.png).Count -lt 12) { Write-Error "Es fehlen Bilder"; exit 1 }
+          if ((Get-ChildItem bilder -Recurse -Filter *.png).Count -lt 15) { Write-Error "Es fehlen Bilder"; exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -41,6 +41,7 @@ class Toggle : Control
     protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) Checked = !Checked; base.OnKeyDown(e); }
     protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
     protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnChangeUICues(UICuesEventArgs e) { Invalidate(); base.OnChangeUICues(e); }
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -53,7 +54,7 @@ class Toggle : Control
             var offBg = _hover ? Color.FromArgb(0x3a, 0x3a, 0x42) : OffColor;
             using var b = new SolidBrush(_checked ? OnColor : offBg);
             g.FillPath(b, path);
-            if (Focused) { using var p = new Pen(Color.FromArgb(140, OnColor), 1.5f * k); g.DrawPath(p, path); }
+            if (Focused && ShowFocusCues) { using var p = new Pen(Color.FromArgb(140, OnColor), 1.5f * k); g.DrawPath(p, path); }
         }
         float d = Math.Max(4f, h - 6 * k), x = _checked ? 1 + w - d - 3 * k : 1 + 3 * k;
         using (var kb = new SolidBrush(_checked ? Color.FromArgb(0x07, 0x07, 0x08) : Color.FromArgb(0xf3, 0xf3, 0xf4)))
@@ -108,28 +109,29 @@ class Wordmark : Control
         TabStop = false; AccessibleRole = AccessibleRole.StaticText; AccessibleName = "Cargo Deck";
     }
 
-    static Size Measure(string s, Font f) => TextRenderer.MeasureText(s, f, Size.Empty, Flags);
+    static Size Measure(IDeviceContext dc, string s, Font f) => TextRenderer.MeasureText(dc, s, f, Size.Empty, Flags);
     public static int Gap(float k) => (int)Math.Round(4 * k);
-    public Size Measure(float k)
+    public Size Measure(IDeviceContext dc, float k)
     {
-        var a = Measure("Cargo", Font); var b = Measure("Deck", Font);
+        var a = Measure(dc, "Cargo", Font); var b = Measure(dc, "Deck", Font);
         return new Size(a.Width + Gap(k) + b.Width + 2, Math.Max(a.Height, b.Height));
     }
 
-    public float UiScale { get; set; } = 1f;
+    float K => DeviceDpi / 96f;
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.Clear(BackColor);
+        int wCargo = Measure(e.Graphics, "Cargo", Font).Width;
         TextRenderer.DrawText(e.Graphics, "Cargo", Font, new Point(0, 0), ForeColor, Flags);
-        TextRenderer.DrawText(e.Graphics, "Deck", Font, new Point(Measure("Cargo", Font).Width + Gap(UiScale), 0), Accent, Flags);
+        TextRenderer.DrawText(e.Graphics, "Deck", Font, new Point(wCargo + Gap(K), 0), Accent, Flags);
     }
 }
 
 // Dunkles Zahlenfeld mit eigenen Pfeilen, das Feld von Windows zeigt immer weissen Rand und weisse Pfeile
 class NumBox : Control
 {
-    int _val, _hover;
-    string _typed = "";
+    int _val, _hover = -1;
+    string _typed;
     public int Minimum { get; set; }
     public int Maximum { get; set; } = 100;
     public Color Fill { get; set; } = Color.FromArgb(0x0c, 0x0c, 0x0d);
@@ -156,38 +158,56 @@ class NumBox : Control
         }
     }
 
+    public void Commit() => CommitTyped();
+
     float K => DeviceDpi / 96f;
     int ArrowX => Width - (int)(18 * K);
     int Zone(Point p) => p.X < ArrowX ? 0 : p.Y < Height / 2 ? 1 : 2;
-    void Step(int d) { _typed = ""; Value = _val + d; }
+    void Step(int d) { CommitTyped(); Value = _val + d; }
+
+    void CommitTyped()
+    {
+        if (_typed == null) return;
+        string t = _typed;
+        _typed = null;
+        if (int.TryParse(t, out var v)) Value = v;
+        else Invalidate();
+    }
 
     protected override void OnMouseMove(MouseEventArgs e) { var h = Zone(e.Location); if (h != _hover) { _hover = h; Cursor = h == 0 ? Cursors.IBeam : Cursors.Hand; Invalidate(); } base.OnMouseMove(e); }
-    protected override void OnMouseLeave(EventArgs e) { _hover = 0; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseLeave(EventArgs e) { _hover = -1; Cursor = Cursors.Default; Invalidate(); base.OnMouseLeave(e); }
     protected override void OnMouseDown(MouseEventArgs e) { Focus(); if (e.Button == MouseButtons.Left) { int z = Zone(e.Location); if (z > 0) Step(z == 1 ? 1 : -1); } base.OnMouseDown(e); }
     protected override void OnMouseWheel(MouseEventArgs e) { Step(Math.Sign(e.Delta)); if (e is HandledMouseEventArgs h) h.Handled = true; base.OnMouseWheel(e); }
-    protected override void OnGotFocus(EventArgs e) { _typed = ""; Invalidate(); base.OnGotFocus(e); }
-    protected override void OnLostFocus(EventArgs e) { _typed = ""; Invalidate(); base.OnLostFocus(e); }
-    protected override bool IsInputKey(Keys keyData) => keyData is Keys.Up or Keys.Down || base.IsInputKey(keyData);
+    protected override void OnGotFocus(EventArgs e) { _typed = null; Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { CommitTyped(); Invalidate(); base.OnLostFocus(e); }
+    protected override bool IsInputKey(Keys keyData) => keyData is Keys.Up or Keys.Down or Keys.Delete || base.IsInputKey(keyData);
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (e.KeyCode == Keys.Up) { Step(1); e.Handled = true; }
         else if (e.KeyCode == Keys.Down) { Step(-1); e.Handled = true; }
-        else if (e.KeyCode is Keys.Enter or Keys.Escape) { _typed = ""; Invalidate(); }
+        else if (e.KeyCode == Keys.Delete) { _typed = ""; Invalidate(); e.Handled = true; }
+        else if (e.KeyCode == Keys.Enter) { CommitTyped(); e.Handled = true; e.SuppressKeyPress = true; }
+        else if (e.KeyCode == Keys.Escape) { _typed = null; Invalidate(); e.Handled = true; }
         base.OnKeyDown(e);
     }
     protected override void OnKeyPress(KeyPressEventArgs e)
     {
-        if (e.KeyChar is >= '0' and <= '9') Typed(_typed + e.KeyChar);
-        else if (e.KeyChar == '\b') Typed((_typed.Length > 0 ? _typed : _val.ToString())[..^1]);
-        e.Handled = true;
+        if (e.KeyChar is >= '0' and <= '9')
+        {
+            var t = (_typed ?? "") + e.KeyChar;
+            if (t.Length > Maximum.ToString().Length) t = t[^1..];
+            _typed = t;
+            Invalidate();
+            e.Handled = true;
+        }
+        else if (e.KeyChar == '\b')
+        {
+            var cur = _typed ?? _val.ToString();
+            _typed = cur.Length > 0 ? cur[..^1] : "";
+            Invalidate();
+            e.Handled = true;
+        }
         base.OnKeyPress(e);
-    }
-    // Gilt erst, wenn die Zahl im erlaubten Bereich liegt, zum Beispiel erst bei 15 und nicht schon bei 1
-    void Typed(string t)
-    {
-        if (t.Length > Maximum.ToString().Length || (int.TryParse(t, out var big) && big > Maximum)) t = t[^1..];
-        _typed = t;
-        if (int.TryParse(t, out var v) && v >= Minimum && v <= Maximum) Value = v; else Invalidate();
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -201,7 +221,8 @@ class NumBox : Control
             using var b = new SolidBrush(Fill); g.FillPath(b, path);
             using var p = new Pen(Focused ? Accent : Line); g.DrawPath(p, path);
         }
-        TextRenderer.DrawText(g, _typed.Length > 0 ? _typed : _val.ToString(), Font, new Rectangle((int)(4 * k), 0, ArrowX - (int)(4 * k), Height), ForeColor,
+        string disp = _typed ?? _val.ToString();
+        TextRenderer.DrawText(g, disp, Font, new Rectangle((int)(4 * k), 0, ArrowX - (int)(4 * k), Height), ForeColor,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         float cx = ArrowX + 8 * k, cy = (Height - 1) / 2f, w = 3 * k;
         for (int i = 1; i <= 2; i++)
@@ -415,6 +436,7 @@ class RButton : Control
     protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
     protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
     protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnChangeUICues(UICuesEventArgs e) { Invalidate(); base.OnChangeUICues(e); }
     protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode is Keys.Enter or Keys.Space) OnClick(EventArgs.Empty); base.OnKeyDown(e); }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -447,9 +469,10 @@ class RButton : Control
         if (!Enabled) fg = Color.FromArgb(0x86, 0x86, 0x8f);
 
         float k = K;
+        bool focusRing = Focused && ShowFocusCues;
         using var path = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Radius * k);
         using (var b = new SolidBrush(bg)) g.FillPath(b, path);
-        using (var p = new Pen(Focused ? Accent : bd, Focused ? 1.5f : 1f)) g.DrawPath(p, path);
+        using (var p = new Pen(focusRing ? Accent : bd, focusRing ? 1.5f : 1f)) g.DrawPath(p, path);
 
         var r = new Rectangle(0, 0, Width, Height);
         if (!string.IsNullOrEmpty(IconKind))

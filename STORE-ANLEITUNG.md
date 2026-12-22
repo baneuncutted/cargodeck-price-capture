@@ -1,4 +1,4 @@
-# Cargo Deck Scanner in den Microsoft Store bringen
+# SC CargoDeck Capture in den Microsoft Store bringen
 
 ## 1. Konto anlegen, kostenlos
 
@@ -31,7 +31,7 @@ Im Partner Center **Start your submission**
 - **Store listings** Texte unten einfügen, dazu mindestens 1 Screenshot der App
 - **Submission options** bei der Frage zu **runFullTrust** diese Begründung einfügen
 
-> The app is a classic desktop (WinForms) app. It takes a screenshot of the active game window when the user presses a hotkey or enables auto scan, reads the text locally with Windows OCR and sends the recognized trade prices to the user's own Cargo Deck page. Screen capture and the global hotkey check need full trust desktop APIs. No keystrokes are recorded, the app only checks whether its own configured hotkey is pressed.
+> WinForms MSIX app needing runFullTrust. Captures the active window only on user hotkey (GetAsyncKeyState, no keylogging), Scan now, or auto mode in game. OCR runs locally (PaddleOCR / Windows OCR). Text and downscaled preview go via HTTPS to Cargo Deck. Optional overlay hotkeys (Ctrl+Alt+O/R/N/Arrows/Enter) and optional Game.log reader (off by default, no player name/ID sent). No input simulation. Source: github.com/baneuncutted/cargodeck-price-capture
 
 Die Prüfung dauert meistens 1 bis 3 Tage.
 
@@ -48,7 +48,7 @@ Einmal einrichten, danach reicht **Run workflow** mit dem Ziel **Als Entwurf hoc
    - `AZURE_AD_APPLICATION_SECRET`
    - `SELLER_ID` (Partner Center, Account settings, Identifiers)
 
-Wichtig, einen Entwurf aus GitHub nicht im Partner Center weiter bearbeiten. Microsoft sperrt ihn sonst für die Schnittstelle.
+Wichtig, einen Entwurf aus GitHub nicht im Partner Center weiter bearbeiten. Microsoft sperrt ihn sonst für die Schnittstelle. Wenn du später direkt über GitHub **Einreichen** wählst, wird ein noch offener Entwurf ersetzt und frisch eingereicht.
 
 ## Store Texte
 
@@ -56,22 +56,23 @@ Wichtig, einen Entwurf aus GitHub nicht im Partner Center weiter bearbeiten. Mic
 Liest Preise und Bestand vom Handelsterminal in Star Citizen und schickt sie an Cargo Deck. Texterkennung läuft lokal auf deinem PC.
 
 **Beschreibung**
-Cargo Deck Scanner ist ein kleines Hilfsprogramm für Händler in Star Citizen.
+SC CargoDeck Capture ist ein kleines Hilfsprogramm für Händler in Star Citizen.
 
-Am Handelsterminal drückst du Linke Strg und eine Taste deiner Wahl, oder du schaltest die Automatik ein. Der Scanner macht dann ein Bild vom Spielfenster, liest Preise und Bestand mit der Texterkennung von Windows und schickt sie an deine Cargo Deck Seite. Dort siehst du sofort die besten Routen mit den neuen Preisen.
+Am Handelsterminal drückst du Linke Strg und eine Taste deiner Wahl, oder du schaltest die Automatik ein. CargoDeck Capture macht dann ein Bild vom Spielfenster, liest Preise und Bestand lokal mit PaddleOCR (Rückfall auf Windows OCR) aus und schickt sie an deine Cargo Deck Seite. Dort siehst du sofort die besten Routen mit den neuen Preisen.
 
 So funktioniert es
-- Auf sccargodeck.com unter Einstellungen den Kopplungscode kopieren und im Scanner einfügen
+- Auf sccargodeck.com unter Einstellungen den Kopplungscode kopieren und in CargoDeck Capture einfügen
 - Starten drücken
-- Im Spiel am Terminal Linke Strg und ö drücken, oder die Automatik alle paar Sekunden nutzen
+- Im Spiel am Terminal Linke Strg und ö drücken (US/FR Strg und F9), oder die Automatik alle paar Sekunden nutzen
 
 Was die App macht und was nicht
 - Macht nur ein Bild, wenn du die Taste drückst oder die Automatik läuft
-- Die Texterkennung läuft auf deinem PC
-- Liest keine Spieldateien, greift nicht ins Spiel ein und drückt keine Tasten
+- Die Texterkennung läuft lokal auf deinem PC, an die Seite gehen der erkannte Text und ein verkleinertes Kontrollbild
+- Liest keine Spieldateien, außer du schaltest die optionale Game.log-Erkennung (Beta) selbst ein. Spielernamen und Konto-IDs werden nie gesendet
+- Greift nicht ins Spiel ein und drückt keine Tasten
 - Offener Quellcode auf GitHub
 
 Inoffizielles Fanprojekt, nicht mit Cloud Imperium Games verbunden.
 
 **Stichworte**
-Star Citizen, Trading, Cargo, Handel, Scanner
+SC CargoDeck Capture, CargoDeck, Star Citizen, Trading, Cargo, Hauling, Handel, Scanner

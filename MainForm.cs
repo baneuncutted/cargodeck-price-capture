@@ -34,8 +34,7 @@ class MainForm : Form
     static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.2";
 
     readonly Config cfg = Config.Load();
-    readonly bool startInTray;
-    readonly bool startRun;
+    readonly bool startInTray, startRun, uiShot;
     readonly Dictionary<(string fam, float size, FontStyle style), Font> fontCache = new();
     Image logoImg;
     bool excludeCaptureOk;
@@ -104,9 +103,9 @@ class MainForm : Form
         return f;
     }
 
-    public MainForm(bool trayStart, bool run = false, bool updated = false)
+    public MainForm(bool trayStart, bool run = false, bool updated = false, bool uiShot = false)
     {
-        startInTray = trayStart; startRun = run;
+        startInTray = trayStart; startRun = run; this.uiShot = uiShot;
         Lang.Code = cfg.Lang;
         showNews = updated || (Config.ConfigExisted && !string.Equals(cfg.LastSeenVersion, Ver, StringComparison.OrdinalIgnoreCase));
         if (!Config.ConfigExisted && string.IsNullOrEmpty(cfg.LastSeenVersion))
@@ -133,9 +132,12 @@ class MainForm : Form
         ovl = new OverlayForm();
         ovl.Command += (c, id) => _ = OvlCmd(c, id);
         ovl.Moved2 += () => { cfg.OvlX = ovl.Left; cfg.OvlY = ovl.Top; cfg.Save(); };
-        timer = new System.Windows.Forms.Timer { Interval = 50 };
-        timer.Tick += Tick;
-        timer.Start();
+        if (!uiShot)
+        {
+            timer = new System.Windows.Forms.Timer { Interval = 50 };
+            timer.Tick += Tick;
+            timer.Start();
+        }
     }
 
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
@@ -283,8 +285,8 @@ class MainForm : Form
         var logo = new PictureBox { Left = S(20), Top = S(17), Width = S(34), Height = S(34), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
         if (Icon != null) { using var tmpIco = new Icon(Icon, 64, 64); logoImg = tmpIco.ToBitmap(); logo.Image = logoImg; }
         full.Controls.Add(logo);
-        var brand = new Wordmark { Left = S(65), Top = S(13), BackColor = cBg, ForeColor = cText, Accent = cAccent, UiScale = k, Font = F("Segoe UI", 13.5f, FontStyle.Bold) };
-        brand.Size = brand.Measure(k);
+        var brand = new Wordmark { Left = S(65), Top = S(13), BackColor = cBg, ForeColor = cText, Accent = cAccent, Font = F("Segoe UI", 13.5f, FontStyle.Bold) };
+        using (var mg = CreateGraphics()) brand.Size = brand.Measure(mg, k);
         full.Controls.Add(brand);
         L(full, $"{T("subtitle")} · v{Ver}", 63, 36, cDim, 8.25f);
 
@@ -406,8 +408,8 @@ class MainForm : Form
         var p = pgScan;
         heroCard = Card(p, 0, 112, null, 0, CW);
         dot = Dot(heroCard, 16, 20, 9);
-        lState = L(heroCard, stateTitle, 32, 13, cText, 12.5f, true, 294, 24);
-        stBadge = Badge(heroCard, T("badge_idle"), CW - 94, 14, 78, 22, cPanel2, cLine2, cMuted);
+        lState = L(heroCard, stateTitle, 32, 13, cText, 12.5f, true, 284, 24);
+        stBadge = Badge(heroCard, T("badge_idle"), CW - 104, 14, 88, 22, cPanel2, cLine2, cMuted);
         ApplyStatusBadge(stateCol);
         lStateSub = L(heroCard, stateSub, 16, 44, cMuted, 9f, false, CW - 32, 30);
         var lKey = L(heroCard, T("key_scan"), 16, 81, cDim, 8.5f);
@@ -578,7 +580,8 @@ class MainForm : Form
         // Eine ruhige Schritt-Karte mit 1px-Trennlinien und LOCKED 24x24 Schritt-Kreisen
         var sc = Card(p, y, 10, null, x, w);
         var steps = new[] { ("h1_t", T("h1")), ("h2_t", T("h2")), ("h3_t", T("h3", KeyNames.Name(cfg.ScanVk))), ("h4_t", T("h4")) };
-        int sy = 14, headH = TextRenderer.MeasureText("Ag", F("Segoe UI", 9.5f, FontStyle.Bold)).Height;
+        int sy = 14, headH;
+        using (var mg = CreateGraphics()) headH = TextRenderer.MeasureText(mg, "Ag", F("Segoe UI", 9.5f, FontStyle.Bold)).Height;
         for (int i = 0; i < steps.Length; i++)
         {
             if (i > 0) { HLine(sc, 16, sy - 6, w - 32); sy += 6; }
@@ -680,8 +683,12 @@ class MainForm : Form
         if (IsDisposed || Lang.Code == code) return;
         ReadForm();
         Lang.Code = code; cfg.Lang = code; cfg.Save();
-        if (running) { var (t, s) = RunningText(); stateTitle = t; stateSub = s; }
-        else { stateTitle = T("stopped"); stateSub = T("stopped_sub"); }
+        if (running)
+        {
+            if (queue.Count > 0) { stateTitle = queue.Count == 1 ? T("q_title1") : T("q_title", queue.Count); stateSub = T("q_sub"); stateCol = cWarn; }
+            else { var (t, s) = RunningText(); stateTitle = t; stateSub = s; stateCol = cGood; }
+        }
+        else { stateTitle = T("stopped"); stateSub = T("stopped_sub"); stateCol = cDim; }
         if (Lang.IsLastNone(lastTitle)) lastTitle = T("last_none");
         Build(); LoadForm(); SetupTray();
         ApplyCompact(cfg.Compact, false);
@@ -773,6 +780,7 @@ class MainForm : Form
         cfg.Url = tUrl.Text.Trim().TrimEnd('/');
         cfg.Code = tCode.Text.Trim().ToUpperInvariant();
         cfg.Mode = cAutoMode.Checked ? "auto" : "hotkey";
+        nInt?.Commit();
         cfg.Interval = nInt.Value;
         if (kScan.Vk > 0) { cfg.ScanVk = kScan.Vk; cfg.ScanKey = KeyNames.Name(kScan.Vk); if (kbdBadge != null && !kbdBadge.IsDisposed) kbdBadge.Text = $"{T("ctrl")} {cfg.ScanKey}"; }
         if (kAuto.Vk > 0) { cfg.AutoVk = kAuto.Vk; cfg.AutoKey = KeyNames.Name(kAuto.Vk); }
@@ -816,6 +824,7 @@ class MainForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        if (uiShot) return;
         // Texterkennung erst nach Handle-Erstellung im Hintergrund vorladen
         Task.Run(() => { PaddleOcr.Get(); try { if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(ShowEngine)); } catch { } });
         Log(T("ready"));
@@ -1454,7 +1463,7 @@ class MainForm : Form
         return sb.ToString();
     }
 
-    // Verkleinertes JPG als Nachweis für UEX
+    // Verkleinertes JPG als Kontrollbild für den Scan-Check
     static string Jpeg64(Bitmap bmp)
     {
         double scale = Math.Min(1.0, 1920.0 / bmp.Width);

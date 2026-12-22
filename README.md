@@ -43,7 +43,7 @@ Mit **Strg + Alt + O** schaltest du das Overlay ein und aus. Mit **Strg + Alt** 
 - Schickt nur den erkannten Text und ein verkleinertes Kontrollbild an deinen Browser. Dauerhaft gespeichert wird kein Screenshot.
 - Greift nicht ins Spiel ein, drückt keine Tasten und liest keinen Spielspeicher aus.
 - Liest keine Spieldateien, ausser du schaltest das Einlesen von Käufen aus der `Game.log` selbst ein. Dann gehen nur Ort, Shop, Ware, Preis, Menge und Uhrzeit raus.
-- Speichert deine Einstellungen lokal in `%APPDATA%\CargoDeck\scanner.json` (Windows) bzw. `~/.config/cargodeck-scanner/config.json` (Linux).
+- Speichert deine Einstellungen lokal in `%APPDATA%\CargoDeck\scanner.json` (Windows) bzw. `~/.config/cargodeck/scanner.json` (Linux).
 
 ## Selbst bauen (Windows)
 
