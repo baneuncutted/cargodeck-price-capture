@@ -6,13 +6,14 @@ on:
       version:
         description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 1.2.0.0"
         required: true
-        default: "1.12.0.0"
+        default: "1.12.1.0"
       name:
         description: "Name im Store, muss im Partner Center reserviert sein"
         required: true
         type: choice
-        default: "Cargo Deck Price Capture"
+        default: "SC CargoDeck Capture"
         options:
+          - "SC CargoDeck Capture"
           - "Cargo Deck Price Capture"
           - "Cargo Deck Scanner"
       ziel:

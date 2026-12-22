@@ -27,7 +27,7 @@ static class Updater
     public const string GithubRepo = "baneuncutted/cargodeck-price-capture";
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
     static readonly Regex ExeNameRe = new(@"^CargoDeck(PriceCapture|Scanner).*\.exe$", RegexOptions.IgnoreCase);
-    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.0";
+    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.1";
 
     static Updater()
     {

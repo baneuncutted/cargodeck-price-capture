@@ -5,6 +5,7 @@
 1. Auf https://storedeveloper.microsoft.com als **Einzelperson** anmelden. Du brauchst ein Microsoft Konto und einen Ausweis zur Bestätigung.
 2. Im Partner Center unter **Apps and games** auf **New product** und **MSIX or PWA app**.
 3. Den Namen **Cargo Deck Scanner** reservieren. Geht der nicht, zum Beispiel **Cargo Deck Scanner for Star Citizen**, dann auch in `Package/AppxManifest.xml` bei DisplayName anpassen.
+   Seit 1.12.1 heißt die App **SC CargoDeck Capture**. Diesen Namen vor dem Hochladen im Partner Center bei der App unter Produktverwaltung, App-Namen verwalten zusätzlich reservieren.
 
 ## 2. Werte aus dem Partner Center
 

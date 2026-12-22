@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cargo Deck Price Capture für Linux installieren / install Cargo Deck Price Capture for Linux
+# SC CargoDeck Capture für Linux installieren / install SC CargoDeck Capture for Linux
 # Installiert für deinen Benutzer nach ~/.local (funktioniert auch, falls versehentlich mit sudo gestartet).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -54,7 +54,7 @@ run_as_user(){
   fi
 }
 
-say "Cargo Deck Price Capture, Installation"
+say "SC CargoDeck Capture, Installation"
 
 # ---- Pakete: Python mit Qt 6 (PySide6), Pillow, Tesseract mit Englisch, ONNX Runtime, Meldungen
 SUDO=""
@@ -108,7 +108,7 @@ fi
 if ! run_as_user python3 -c "import numpy, onnxruntime" 2>/dev/null; then
   say "Installiere die Texterkennung (numpy, onnxruntime), das kann einen Moment dauern"
   pipu numpy onnxruntime || pipu onnxruntime || \
-    warn "onnxruntime ging nicht zu installieren. Price Capture liest dann mit Tesseract als Fallback."
+    warn "onnxruntime ging nicht zu installieren. CargoDeck Capture liest dann mit Tesseract als Fallback."
 fi
 
 # Tastenkürzel unter Wayland (KDE, GNOME 48+, Hyprland) laufen über das System-Portal (jeepney)
@@ -145,7 +145,7 @@ if [ -n "$DETECT_WAYLAND" ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; then
 fi
 
 # ---- Laufende Instanzen und alte Varianten sauber entfernen (nie install.sh selbst beenden!)
-say "Entferne alte Versionen von Cargo Deck Price Capture…"
+say "Entferne alte Versionen von SC CargoDeck Capture…"
 pkill -f "python.*/cargodeck-scanner\.py" 2>/dev/null || true
 pkill -f "^[^ ]*cargodeck-scanner\.py" 2>/dev/null || true
 sleep 0.4
@@ -195,7 +195,7 @@ chmod 0755 "$BIN/$APP" "$DEST/cargodeck-scanner.py"
 cat > "$APPS_DIR/$APPID.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Cargo Deck Price Capture
+Name=SC CargoDeck Capture
 GenericName=Star Citizen Trade Scanner
 GenericName[de]=Star Citizen Handels-Scanner
 Comment=Read Star Citizen trade terminals and send prices to Cargo Deck
@@ -215,7 +215,7 @@ if [ -f "$CONFIG_HOME/autostart/$APP.desktop" ]; then
   cat > "$CONFIG_HOME/autostart/$APP.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Cargo Deck Price Capture
+Name=SC CargoDeck Capture
 Comment=Read Star Citizen trade terminals and send prices to Cargo Deck
 Comment[de]=Star Citizen Handelsterminal lesen und Preise an Cargo Deck senden
 Exec="$BIN/$APP" --minimized

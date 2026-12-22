@@ -1,4 +1,4 @@
-# SC CargoDeck Price Capture
+# SC CargoDeck Capture
 
 Kleine App für Windows und Linux zu [SC CargoDeck](https://sccargodeck.com). Sie liest Preise und Bestand direkt vom Handelsterminal in Star Citizen und schickt die Zeilen an deine offene Browser-Seite.
 
@@ -16,7 +16,7 @@ Windows zeigt beim ersten Start oft eine SmartScreen-Warnung, weil die Datei kei
 ## So funktioniert es
 
 1. Auf SC CargoDeck unter **Einstellungen** den Kopplungscode kopieren.
-2. Code in Price Capture einfügen und auf **Starten** klicken.
+2. Code in CargoDeck Capture einfügen und auf **Starten** klicken.
 3. Im Spiel am Handelsterminal **Linke Strg + Ö** drücken (auf US- oder FR-Tastaturen **Strg + F9**).
 
 Ein kurzer Ton sagt dir, dass das Bild gemacht wurde. Hat das Terminal weiter unten noch mehr Waren, einfach runterscrollen und nochmal drücken. Alle Scans landen zusammen im selben Scan-Check auf der Seite.

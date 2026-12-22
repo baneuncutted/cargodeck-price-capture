@@ -42,7 +42,7 @@ static class Program
         TaskScheduler.UnobservedTaskException += (s, e) => { Crash(e.Exception, false); e.SetObserved(); };
 
         Lang.Code = Config.Load().Lang;
-        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.12.0";
+        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.12.1";
         using var mutex = new Mutex(true, "CargoDeckScanner_single", out bool first);
         if (!first && !args.Contains("--ui-shot"))
         {
@@ -57,7 +57,7 @@ static class Program
             // Laufende Instanz (auch aus dem Infobereich) direkt in den Vordergrund holen statt starrer Meldung
             bool sent = false;
             try { if (WM_SHOWME != 0) sent = PostMessage(HWND_BROADCAST, WM_SHOWME, IntPtr.Zero, IntPtr.Zero); } catch { }
-            if (!sent) MessageBox.Show(Lang.T("already"), "Cargo Deck Price Capture");
+            if (!sent) MessageBox.Show(Lang.T("already"), "SC CargoDeck Capture");
             return 0;
         }
         ApplicationConfiguration.Initialize();
@@ -92,6 +92,6 @@ static class Program
             File.AppendAllText(Path.Combine(dir, "scanner-fehler.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {ex}\r\n\r\n");
         }
         catch { }
-        if (show) try { MessageBox.Show(Lang.T("crash") + "\n\n" + ex?.Message + "\n\n" + Lang.T("crash_log"), "Cargo Deck Price Capture"); } catch { }
+        if (show) try { MessageBox.Show(Lang.T("crash") + "\n\n" + ex?.Message + "\n\n" + Lang.T("crash_log"), "SC CargoDeck Capture"); } catch { }
     }
 }

@@ -1,4 +1,4 @@
-# SC CargoDeck Price Capture für Linux
+# SC CargoDeck Capture für Linux
 
 Liest Handelsterminals in Star Citizen lokal auf deinem PC aus (PaddleOCR, bei Bedarf Tesseract als Rückfall) und schickt die erkannten Preise an [SC CargoDeck](https://sccargodeck.com). Hochgeladen werden nur der erkannte Text und ein verkleinertes Kontrollbild für deinen Scan-Check.
 
@@ -12,7 +12,7 @@ cd cargodeck-price-capture-linux
 
 Starte `./install.sh` am besten normal ohne `sudo`. Das Skript holt sich bei Bedarf selbst Rechte für Pakete. Falls du es doch mit `sudo` startest, erkennt es deinen echten Benutzer über `SUDO_USER` und installiert trotzdem sauber in deinen Benutzerordner.
 
-Das Skript richtet Qt 6 (`PySide6`), `Pillow`, `numpy`, `onnxruntime`, `tesseract` und das passende Screenshot-Tool für Wayland ein. Danach aktualisiert es den Menü-Cache (auch `kbuildsycoca6` unter KDE Plasma 6). Im Startmenü findest du die App sofort unter `cargodeck` oder `Cargo Deck Price Capture`.
+Das Skript richtet Qt 6 (`PySide6`), `Pillow`, `numpy`, `onnxruntime`, `tesseract` und das passende Screenshot-Tool für Wayland ein. Danach aktualisiert es den Menü-Cache (auch `kbuildsycoca6` unter KDE Plasma 6). Im Startmenü findest du die App sofort unter `cargodeck` oder `SC CargoDeck Capture`.
 
 ## Benutzen
 
@@ -33,7 +33,7 @@ Unter Wayland (KDE Plasma, GNOME 48+, Hyprland) fragt dein Desktop beim ersten S
 
 ---
 
-# SC CargoDeck Price Capture for Linux
+# SC CargoDeck Capture for Linux
 
 Reads Star Citizen trade terminals locally on your PC using PaddleOCR (with Tesseract as fallback) and sends recognized prices and stock to [SC CargoDeck](https://sccargodeck.com). Only the extracted text and a small preview image for your scan check leave your machine.
 

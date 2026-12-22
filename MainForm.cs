@@ -31,7 +31,7 @@ class MainForm : Form
 
     // Größe in logischen Pixeln (identisch zur Linux-Qt6-Version)
     const int FW = 468, FH = 760, CW = 428, MW = 336, MH = 176;
-    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.0";
+    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.1";
 
     readonly Config cfg = Config.Load();
     readonly bool startInTray;
@@ -116,7 +116,7 @@ class MainForm : Form
         }
         AutoScaleMode = AutoScaleMode.None;
         k = DeviceDpi / 96f;
-        Text = "Cargo Deck Price Capture";
+        Text = "SC CargoDeck Capture";
         BackColor = cBg; ForeColor = cText;
         Font = F("Segoe UI", 9.75f);
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
@@ -279,7 +279,7 @@ class MainForm : Form
         mini = new Panel { Left = 0, Top = 0, Width = S(MW), Height = S(MH), BackColor = cBg, Visible = false };
         Controls.Add(full); Controls.Add(mini);
 
-        // Kopf: LOCKED Cargo Deck Wortmarke + Price Capture · v1.12.0 | DE EN FR + Pin (Vollgröße) + Kompakt (optional)
+        // Kopf: LOCKED Cargo Deck Wortmarke + CargoDeck Capture · v1.12.0 | DE EN FR + Pin (Vollgröße) + Kompakt (optional)
         var logo = new PictureBox { Left = S(20), Top = S(17), Width = S(34), Height = S(34), SizeMode = PictureBoxSizeMode.Zoom, BackColor = cBg };
         if (Icon != null) { using var tmpIco = new Icon(Icon, 64, 64); logoImg = tmpIco.ToBitmap(); logo.Image = logoImg; }
         full.Controls.Add(logo);
@@ -499,7 +499,7 @@ class MainForm : Form
 
         var pu = Card(p, sy, 110, T("upd_title"), 0, sw);
         updBadge = Badge(pu, T("upd_current"), sw - 112, 9, 96, 22, cGoodBg, cGoodBd, cGood);
-        lUpdVer = L(pu, Packaged.IsPackaged ? T("upd_store") : $"Cargo Deck Price Capture · v{Ver}", 16, 36, cText, 9f, false, sw - 32, 22);
+        lUpdVer = L(pu, Packaged.IsPackaged ? T("upd_store") : $"SC CargoDeck Capture · v{Ver}", 16, 36, cText, 9f, false, sw - 32, 22);
         bUpdSet = Btn(pu, T("upd_check"), 16, 64, sw - 146, 34, false, null, 8.75f);
         bUpdSet.Visible = !Packaged.IsPackaged;
         bUpdSet.Click += (s, e) => { if (updInfo != null && Updater.VerGt(updInfo.Ver, Ver)) _ = StartUpdateAsync(); else _ = CheckUpdatesAsync(true); };
@@ -792,7 +792,7 @@ class MainForm : Form
         if (ovlAllowed) menu.Items.Add(new ToolStripMenuItem(T("ov_tray"), null, (s, e) => { cfg.Overlay = !cfg.Overlay; cfg.Save(); ApplyOvl(); }) { Checked = cfg.Overlay });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(T("tray_quit"), null, (s, e) => Close());
-        if (tray == null) { tray = new NotifyIcon { Icon = Icon, Text = "Cargo Deck Price Capture", Visible = true }; tray.DoubleClick += (s, e) => ShowWindow(); }
+        if (tray == null) { tray = new NotifyIcon { Icon = Icon, Text = "SC CargoDeck Capture", Visible = true }; tray.DoubleClick += (s, e) => ShowWindow(); }
         var old = tray.ContextMenuStrip; tray.ContextMenuStrip = menu; old?.Dispose();
     }
 
@@ -890,7 +890,7 @@ class MainForm : Form
             bUpdSet.Enabled = !updBusy && !updChecking;
             updBadge.Invalidate(); bUpdSet.Invalidate();
             if (lUpdVer != null && !lUpdVer.IsDisposed)
-                lUpdVer.Text = !string.IsNullOrEmpty(updMsg) ? updMsg : Packaged.IsPackaged ? T("upd_store") : $"Cargo Deck Price Capture · v{Ver}";
+                lUpdVer.Text = !string.IsNullOrEmpty(updMsg) ? updMsg : Packaged.IsPackaged ? T("upd_store") : $"SC CargoDeck Capture · v{Ver}";
         }
         LayoutTopBanner();
     }
@@ -1039,8 +1039,8 @@ class MainForm : Form
     void StartScanner()
     {
         ReadForm();
-        if (!Regex.IsMatch(cfg.Url, "^https?://[^/]+")) { ShowPage(1); MessageBox.Show(this, T("bad_url"), "Cargo Deck Price Capture"); return; }
-        if (!CodeRe.IsMatch(cfg.Code)) { ShowPage(1); MessageBox.Show(this, T("bad_code"), "Cargo Deck Price Capture"); tCode.Focus(); return; }
+        if (!Regex.IsMatch(cfg.Url, "^https?://[^/]+")) { ShowPage(1); MessageBox.Show(this, T("bad_url"), "SC CargoDeck Capture"); return; }
+        if (!CodeRe.IsMatch(cfg.Code)) { ShowPage(1); MessageBox.Show(this, T("bad_code"), "SC CargoDeck Capture"); tCode.Focus(); return; }
         running = true; lastPrint = ""; nextAuto = DateTime.Now; lastPing = DateTime.MinValue;
         if (bStart != null && !bStart.IsDisposed) { bStart.Text = T("stop"); bStart.IconKind = "stop"; bStart.Primary = false; bStart.Invalidate(); }
         if (bMiniStart != null && !bMiniStart.IsDisposed) { bMiniStart.IconKind = "stop"; bMiniStart.Invalidate(); tips?.SetToolTip(bMiniStart, T("stop")); }

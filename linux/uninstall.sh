@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cargo Deck Price Capture entfernen / remove. Systempakete wie tesseract bleiben installiert.
+# SC CargoDeck Capture entfernen / remove. Systempakete wie tesseract bleiben installiert.
 set -euo pipefail
 APP=cargodeck-scanner
 APPID=io.github.baneuncutted.CargoDeckScanner

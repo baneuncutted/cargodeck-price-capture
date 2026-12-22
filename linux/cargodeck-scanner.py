@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# Cargo Deck Price Capture für Linux
+# SC CargoDeck Capture für Linux
 # Liest das Star Citizen Handelsterminal per Texterkennung (Tesseract) und schickt die Preise an Cargo Deck.
 # Alles läuft lokal, an die Seite gehen nur der erkannte Text und ein verkleinertes Bild.
 import base64, fcntl, hashlib, io, json, math, os, queue, re, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 GITHUB_REPO = "baneuncutted/cargodeck-price-capture"
 APP = "cargodeck-scanner"
 WHATS_NEW = {
@@ -40,8 +40,8 @@ SOCK = os.path.join(RUN_DIR, APP + "-" + str(os.getuid()) + ".sock")
 
 # ---------------------------------------------------------------- Sprache (DE / EN / FR)
 TEXT = {
-    "title": ("Cargo Deck Price Capture", "Cargo Deck Price Capture", "Cargo Deck Price Capture"),
-    "subtitle": ("Price Capture", "Price Capture", "Price Capture"),
+    "title": ("SC CargoDeck Capture", "SC CargoDeck Capture", "SC CargoDeck Capture"),
+    "subtitle": ("Capture", "Capture", "Capture"),
     "nav_scan": ("Erfassen", "Capture", "Scanner"),
     "nav_set": ("Einstellungen", "Settings", "Paramètres"),
     "nav_help": ("Anleitung", "Guide", "Guide"),
@@ -53,7 +53,7 @@ TEXT = {
     "last_look": ("Im Browser auf Cargo Deck prüfen und übernehmen.", "Review and apply on Cargo Deck in your browser.", "Vérifie et valide sur Cargo Deck dans ton navigateur."),
     "conn_title": ("Verbindung", "Connection", "Connexion"),
     "code_lbl": ("Kopplungscode", "Pairing code", "Code d'appairage"),
-    "code_hint": ("Findest du auf sccargodeck.com unter Einstellungen und Price Capture.", "Found on sccargodeck.com under Settings and Price Capture.", "Disponible sur sccargodeck.com dans Paramètres et Price Capture."),
+    "code_hint": ("Findest du auf sccargodeck.com unter Einstellungen und CargoDeck Capture.", "Found on sccargodeck.com under Settings and CargoDeck Capture.", "Disponible sur sccargodeck.com dans Paramètres et CargoDeck Capture."),
     "keys_title": ("Tastenkürzel", "Shortcuts", "Raccourcis"),
     "keys_hint": ("Unter Wayland fragt dein Desktop beim Start einmal nach der Taste. Alternativ ein System-Tastenkürzel mit diesem Befehl anlegen.", "On Wayland your desktop asks once for shortcut permission on start. Alternatively create a system shortcut with this command.", "Sous Wayland, ton bureau demande une fois l'autorisation au démarrage. Sinon crée un raccourci système avec cette commande."),
     "copy_cmd": ("Kopieren", "Copy", "Copier"),
@@ -64,7 +64,7 @@ TEXT = {
     "engine_paddle_s": ("PaddleOCR aktiv, läuft komplett lokal auf deinem PC", "PaddleOCR active, runs completely locally on your PC", "PaddleOCR actif, tourne uniquement sur ton PC"),
     "engine_tess_s": ("Tesseract aktiv, führe install.sh für PaddleOCR aus", "Tesseract active, run install.sh for PaddleOCR", "Tesseract actif, lance install.sh pour PaddleOCR"),
     "sub_hot": ("Drücke {k} am Handelsterminal im Spiel.", "Press {k} at the trade terminal in game.", "Appuie sur {k} devant un terminal en jeu."),
-    "sub_stopped": ("Drücke auf Starten, dann wartet Price Capture auf deine Taste.", "Press Start, then Price Capture waits for your hotkey.", "Clique sur Démarrer pour attendre ta touche de scan."),
+    "sub_stopped": ("Drücke auf Starten, dann wartet CargoDeck Capture auf deine Taste.", "Press Start, then CargoDeck Capture waits for your hotkey.", "Clique sur Démarrer pour attendre ta touche de scan."),
     "badge_idle": ("Standby", "Standby", "Veille"),
     "badge_live": ("Aktiv", "Active", "Actif"),
     "badge_busy": ("Liest…", "Reading…", "Lecture…"),
@@ -84,7 +84,7 @@ TEXT = {
     "stat3_v": ("4 Min Serie", "4 min batch", "Lot 4 min"),
     "stat3_l": ("Scrollen kombiniert", "Scroll combines", "Défilement combiné"),
     "h1_t": ("Code holen", "Get your pairing code", "Récupérer le code"),
-    "h1": ("Öffne sccargodeck.com im Browser, geh auf Einstellungen und kopiere den 12-stelligen Code unter Price Capture.", "Open sccargodeck.com in your browser, open Settings and copy the 12-character code under Price Capture.", "Ouvre sccargodeck.com, va dans Paramètres et copie le code à 12 caractères sous Price Capture."),
+    "h1": ("Öffne sccargodeck.com im Browser, geh auf Einstellungen und kopiere den 12-stelligen Code unter CargoDeck Capture.", "Open sccargodeck.com in your browser, open Settings and copy the 12-character code under CargoDeck Capture.", "Ouvre sccargodeck.com, va dans Paramètres et copie le code à 12 caractères sous CargoDeck Capture."),
     "h2_t": ("Code eintragen und starten", "Paste code and start", "Coller le code et démarrer"),
     "h2": ("Füge den Code hier unter Einstellungen ein und drücke Starten. Unter Wayland einmal den System-Dialog für die Taste bestätigen.", "Paste the code under Settings and press Start. On Wayland confirm the system shortcut prompt once.", "Colle le code dans Paramètres puis clique sur Démarrer. Sous Wayland, confirme le raccourci système une fois."),
     "h3_t": ("Am Terminal scannen", "Scan at the terminal", "Scanner au terminal"),
@@ -159,7 +159,7 @@ TEXT = {
     "log": ("Verlauf", "Activity", "Journal"),
     "keys_swapped": ("Taste nicht auf deiner Tastatur, jetzt {k} zum Scannen", "Key missing on keyboard, now using {k} to scan", "Touche absente, utilisation de {k} pour scanner"),
     "lang": ("Sprache", "Language", "Langue"),
-    "already": ("Price Capture läuft schon.", "Price Capture is already running.", "Price Capture est déjà lancé."),
+    "already": ("CargoDeck Capture läuft schon.", "CargoDeck Capture is already running.", "CargoDeck Capture est déjà lancé."),
     "started": ("Gestartet", "Started", "Démarré"),
     "tray_open": ("Fenster öffnen", "Open window", "Ouvrir la fenêtre"),
     "tray_pin": ("Immer im Vordergrund", "Always on top", "Toujours au premier plan"),
@@ -249,7 +249,7 @@ def set_autostart(on):
             icon_val = _icon_install_path() if os.path.isfile(_icon_install_path()) else APP
             with open(f, "w", encoding="utf-8") as fh:
                 fh.write(
-                    "[Desktop Entry]\nType=Application\nName=Cargo Deck Price Capture\n"
+                    "[Desktop Entry]\nType=Application\nName=SC CargoDeck Capture\n"
                     "Comment=Read Star Citizen trade terminals and send prices to Cargo Deck\n"
                     "Comment[de]=Star Citizen Handelsterminal lesen und Preise an Cargo Deck senden\n"
                     f"Exec={exec_cmd}\nIcon={icon_val}\nX-GNOME-Autostart-enabled=true\n"
@@ -518,7 +518,7 @@ def install_linux_update(rel, conf, on_progress=None):
         appid = "io.github.baneuncutted.CargoDeckScanner"
         with open(os.path.join(apps_dir, f"{appid}.desktop"), "w", encoding="utf-8") as fh:
             fh.write(
-                "[Desktop Entry]\nType=Application\nName=Cargo Deck Price Capture\n"
+                "[Desktop Entry]\nType=Application\nName=SC CargoDeck Capture\n"
                 "GenericName=Star Citizen Trade Scanner\nGenericName[de]=Star Citizen Handels-Scanner\n"
                 "Comment=Read Star Citizen trade terminals and send prices to Cargo Deck\n"
                 "Comment[de]=Star Citizen Handelsterminal lesen und Preise an Cargo Deck senden\n"
@@ -594,7 +594,7 @@ def play(kind):
 
 def notify(text):
     if shutil.which("notify-send"):
-        try: _spawn_reap(["notify-send", "-a", "Cargo Deck Price Capture", "-t", "3500", "Cargo Deck", text])
+        try: _spawn_reap(["notify-send", "-a", "SC CargoDeck Capture", "-t", "3500", "Cargo Deck", text])
         except Exception: pass
 
 # ---------------------------------------------------------------- Screenshot
@@ -618,7 +618,7 @@ def _pil_grab():
 
 # ---------------------------------------------------------------- Nur der Bildschirm mit dem Spiel
 _last_mon = None   # zuletzt erkannter Bildschirm des Spiels
-_SELF_TITLE = "Cargo Deck Price Capture"
+_SELF_TITLE = "SC CargoDeck Capture"
 
 def monitors():
     """Alle Bildschirme als (Name, x, y, Breite, Höhe) in X11 Koordinaten, auch unter XWayland."""
@@ -2942,7 +2942,7 @@ class App:
         self.upd_pill = qt["QLabel"](T("upd_current"))
         self.upd_pill.setStyleSheet(self._badge_style("good"))
         c_upd, ul = self._card(T("upd_title"), self.upd_pill)
-        self.upd_ver_l = qt["QLabel"](f"Cargo Deck Price Capture · v{VERSION}")
+        self.upd_ver_l = qt["QLabel"](f"SC CargoDeck Capture · v{VERSION}")
         self.upd_ver_l.setObjectName("stepBody"); self.upd_ver_l.setWordWrap(True)
         ul.addWidget(self.upd_ver_l)
         ub_row = qt["QHBoxLayout"](); ub_row.setSpacing(8)
@@ -3381,7 +3381,7 @@ class App:
             if self.upd_msg:
                 self.upd_ver_l.setText(self.upd_msg)
             else:
-                self.upd_ver_l.setText(f"Cargo Deck Price Capture · v{VERSION}")
+                self.upd_ver_l.setText(f"SC CargoDeck Capture · v{VERSION}")
 
     def _on_upd_set_click(self):
         if self.upd_info and ver_gt(self.upd_info.get("ver"), VERSION):
@@ -3634,7 +3634,7 @@ def main():
     if "--version" in args: print(VERSION); return
     for cmd in ("scan", "show", "pin", "compact"):
         if f"--{cmd}" in args:
-            if not send_command(cmd): print("Cargo Deck Price Capture läuft nicht / is not running"); sys.exit(1)
+            if not send_command(cmd): print("SC CargoDeck Capture läuft nicht / is not running"); sys.exit(1)
             return
     if args[:1] == ["--ocr-test"] and len(args) >= 3:
         from PIL import Image
