@@ -6,7 +6,7 @@ on:
       version:
         description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 1.2.0.0"
         required: true
-        default: "1.12.1.0"
+        default: "1.12.2.0"
       name:
         description: "Name im Store, muss im Partner Center reserviert sein"
         required: true

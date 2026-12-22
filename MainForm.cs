@@ -31,7 +31,7 @@ class MainForm : Form
 
     // Größe in logischen Pixeln (identisch zur Linux-Qt6-Version)
     const int FW = 468, FH = 760, CW = 428, MW = 336, MH = 176;
-    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.1";
+    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.2";
 
     readonly Config cfg = Config.Load();
     readonly bool startInTray;

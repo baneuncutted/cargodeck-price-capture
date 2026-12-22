@@ -27,7 +27,7 @@ static class Updater
     public const string GithubRepo = "baneuncutted/cargodeck-price-capture";
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
     static readonly Regex ExeNameRe = new(@"^CargoDeck(PriceCapture|Scanner).*\.exe$", RegexOptions.IgnoreCase);
-    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.1";
+    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.2";
 
     static Updater()
     {
@@ -49,24 +49,24 @@ static class Updater
     {
         "fr" => new()
         {
-            "L'épingle garde désormais la fenêtre complète toujours au premier plan",
-            "Nouveau bouton compact à côté de l'épingle pour une mini-carte flottante",
-            "Design Flight Deck aligné sur sccargodeck.com et guide repensé en 4 étapes",
-            "Correctifs pour AltGr, claviers US/FR, exclusion de capture et mise à l'échelle DPI",
+            "Le logo en haut est de nouveau correct, l'écart entre Cargo et Deck a disparu",
+            "Champ sombre pour les secondes du mode auto, avec saisie, flèches et molette",
+            "Le statut affiche Lecture uniquement pendant la lecture, sinon Vérifier ou En attente",
+            "Petites corrections pour que tout soit aligné et centré",
         },
         "en" => new()
         {
-            "Pin button now keeps the full window fixed always on top",
-            "Optional compact mode button next to Pin for a floating mini card",
-            "Refined Flight Deck design matching sccargodeck.com plus a cleaner 4-step guide",
-            "Fixes for AltGr hotkeys, US/FR keyboards, capture exclusion and high-DPI overlay scaling",
+            "The logo at the top sits right again, the gap between Cargo and Deck is gone",
+            "Dark field for the auto mode seconds, with typing, arrows and mouse wheel",
+            "The status only says Reading while it really reads, otherwise Check or Waiting",
+            "Small fixes so everything lines up and sits centered",
         },
         _ => new()
         {
-            "Nadel-Anpinnen hält das Fenster jetzt in voller Größe im Vordergrund",
-            "Neuer optionaler Kompakt-Modus direkt neben der Nadel für eine schwebende Mini-Karte",
-            "Ruhiges Flight-Deck-Design wie auf sccargodeck.com und überarbeitete 4-Schritte-Anleitung",
-            "Wichtige Fixes für AltGr-Tasten, US/FR-Tastaturen, Screenshot-Schutz und Overlay-Skalierung",
+            "Das Logo oben sitzt wieder richtig, die Lücke zwischen Cargo und Deck ist weg",
+            "Dunkles Feld für die Sekunden der Automatik, tippen, Pfeile und Mausrad gehen",
+            "Oben steht nur noch Liest, wenn wirklich gelesen wird, sonst Prüfen oder Wartet",
+            "Kleine Korrekturen, damit alles auf einer Linie und mittig sitzt",
         },
     };
 

@@ -6,12 +6,11 @@ Die Texterkennung läuft komplett auf deinem PC. Es geht nichts an UEX.
 
 ## Herunterladen
 
-Rechts unter **Releases** findest du die aktuelle Version.
+- Windows, am einfachsten im [Microsoft Store](https://apps.microsoft.com/detail/9NBLSBNSKGFL). Updates kommen dort von selbst.
+- Windows ohne Store, rechts unter **Releases** die `CargoDeckPriceCapture.exe` laden und direkt starten. Eine Installation braucht es nicht.
+- Linux, rechts unter **Releases** die `CargoDeckPriceCapture-linux.tar.gz` laden, entpacken und `./install.sh` ausführen. Die Details stehen in `linux/README-linux.md`.
 
-- Windows, `CargoDeckPriceCapture.exe` laden und direkt starten. Eine Installation braucht es nicht.
-- Linux, `CargoDeckPriceCapture-linux.tar.gz` laden, entpacken und `./install.sh` ausführen. Die Details stehen in `linux/README-linux.md`.
-
-Windows zeigt beim ersten Start oft eine SmartScreen-Warnung, weil die Datei kein teures Zertifikat hat. Dort auf **Weitere Informationen** und **Trotzdem ausführen** klicken. Die exe wird direkt von GitHub aus genau diesem Code gebaut, die Prüfsumme steht beim Release in `SHA256.txt`.
+Bei der Datei von GitHub zeigt Windows beim ersten Start oft eine SmartScreen-Warnung, weil die Datei kein teures Zertifikat hat. Dort auf **Weitere Informationen** und **Trotzdem ausführen** klicken. Die exe wird direkt von GitHub aus genau diesem Code gebaut, die Prüfsumme steht beim Release in `SHA256.txt`.
 
 ## So funktioniert es
 

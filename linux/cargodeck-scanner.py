@@ -5,27 +5,21 @@
 import base64, fcntl, hashlib, io, json, math, os, queue, re, shutil, signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.12.1"
+VERSION = "1.12.2"
 GITHUB_REPO = "baneuncutted/cargodeck-price-capture"
 APP = "cargodeck-scanner"
 WHATS_NEW = {
     "de": [
-        "Nadel-Anpinnen hält das Fenster jetzt in voller Größe im Vordergrund (auch unter KDE Wayland)",
-        "Neuer Kompakt-Modus direkt neben der Nadel für eine kleine schwebende Karte",
-        "Neues ruhiges Flight-Deck-Design im Einklang mit sccargodeck.com und überarbeitete Anleitung",
-        "Linux-Installer (sudo-sicher, KDE-Suche, Cache-Update) und wichtige Stabilitätsfixes",
+        "Oben steht nur noch Liest, wenn wirklich gelesen wird, sonst Prüfen oder Wartet",
+        "Unter Windows sitzt das Logo wieder richtig und das Fenster ist aufgeräumter",
     ],
     "en": [
-        "Pin button now keeps the full window fixed on top (including KDE Plasma Wayland)",
-        "Optional compact mode button next to Pin for a clean floating mini card",
-        "Updated Flight Deck design matching sccargodeck.com plus a cleaner 4-step guide",
-        "Safer Linux installer (handles sudo, desktop search keywords, cache refresh) and reliability fixes",
+        "The status only says Reading while it really reads, otherwise Check or Waiting",
+        "On Windows the logo sits right again and the window is tidier",
     ],
     "fr": [
-        "L'épingle garde désormais la fenêtre complète au premier plan (y compris sous KDE Wayland)",
-        "Nouveau bouton compact à côté de l'épingle pour une mini-carte flottante",
-        "Nouveau design Flight Deck aligné sur sccargodeck.com et guide repensé en 4 étapes",
-        "Installeur Linux corrigé (sudo, mots-clés de recherche, cache KDE) et correctifs de stabilité",
+        "Le statut affiche Lecture uniquement pendant la lecture, sinon Vérifier ou En attente",
+        "Sous Windows, le logo est de nouveau correct et la fenêtre est plus soignée",
     ],
 }
 CODE_RE = re.compile(r"^[A-Z2-9]{12}$")

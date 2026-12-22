@@ -27,7 +27,7 @@ jobs:
           foreach ($l in 'de','en','fr') {
             foreach ($p in 0,1,2,8,9) {
               # Beispielcode, sonst zeigt die App immer die Anleitung
-              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.12.1'; ScanKey = 'ö'; AutoKey = 'ä' } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
+              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.12.2'; ScanKey = 'ö'; AutoKey = 'ä' } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
               $out = Join-Path $PWD "bilder/$l-$p.png"
               $x = Start-Process $exe -ArgumentList '--page',$p,'--ui-shot',"`"$out`"" -PassThru
               if (-not $x.WaitForExit(30000)) { $x.Kill(); Write-Host "$l $p hing" }

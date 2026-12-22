@@ -42,7 +42,7 @@ static class Program
         TaskScheduler.UnobservedTaskException += (s, e) => { Crash(e.Exception, false); e.SetObserved(); };
 
         Lang.Code = Config.Load().Lang;
-        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.12.1";
+        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.12.2";
         using var mutex = new Mutex(true, "CargoDeckScanner_single", out bool first);
         if (!first && !args.Contains("--ui-shot"))
         {
