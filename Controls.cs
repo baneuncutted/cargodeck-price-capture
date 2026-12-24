@@ -915,7 +915,7 @@ class DarkMenuRenderer : ToolStripProfessionalRenderer
         var r = e.ImageRectangle;
         float k = Math.Max(1f, e.Graphics.DpiX / 96f);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using var p = new Pen(Color.FromArgb(0xe2, 0xa8, 0x4b), 1.8f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineCap.Round };
+        using var p = new Pen(Color.FromArgb(0xe2, 0xa8, 0x4b), 1.8f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
         e.Graphics.DrawLines(p, new PointF[]
         {
             new(r.Left + 3f * k, r.Top + r.Height * 0.52f),
