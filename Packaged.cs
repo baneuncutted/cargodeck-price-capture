@@ -30,14 +30,16 @@ static class Packaged
 
     public static async void SetStartup(bool on)
     {
-        await StartupLock.WaitAsync();
+        bool acquired = false;
         try
         {
+            await StartupLock.WaitAsync();
+            acquired = true;
             var t = await StartupTask.GetAsync(StartupId);
             if (on) { if (t.State == StartupTaskState.Disabled) await t.RequestEnableAsync(); }
             else if (t.State == StartupTaskState.Enabled) t.Disable();
         }
         catch { }
-        finally { StartupLock.Release(); }
+        finally { if (acquired) StartupLock.Release(); }
     }
 }

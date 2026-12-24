@@ -9,7 +9,7 @@ using static CargoDeckScanner.Lang;
 
 namespace CargoDeckScanner;
 
-// Adaptive Flight-Deck In-Game Overlay (v1.14.0, 1:1 parity with Linux Durchlauf 67).
+// Adaptive Flight-Deck In-Game Overlay (v1.14.1, 1:1 parity with Linux).
 // Uses pure .NET 8 WS_EX_LAYERED + UpdateLayeredWindow + cached 32-bit premultiplied DIB section
 // for decoupled fill alpha vs crisp 252-alpha text, 12 px rounded corners, 5% zero-redraw Ghost fade,
 // 2-step Live Progress Timeline, In-Ship Status Bar, SCU Crate Chips with commodity colors,
@@ -122,7 +122,7 @@ class OverlayForm : Form
     IntPtr memDc, hBmp, oldBmp, dibBits;
     Bitmap dibBmp;
     int dibW, dibH;
-    string lastLayoutKey, lastVisKey, lastDataJson, lastNote;
+    string lastLayoutKey, lastVisKey, lastIdleKey, lastDataJson, lastNote;
 
     public event Action<string, string> Command;
     public event Action Moved2;
@@ -400,9 +400,9 @@ class OverlayForm : Form
         return false;
     }
 
-    void PushLayeredOnly()
+    void PushLayeredOnly(bool allowHidden = false)
     {
-        if (!IsHandleCreated || IsDisposed || !Visible || memDc == IntPtr.Zero || dibW < 2 || dibH < 2) return;
+        if (!IsHandleCreated || IsDisposed || (!Visible && !allowHidden) || memDc == IntPtr.Zero || dibW < 2 || dibH < 2) return;
         var sdc = GetDC(IntPtr.Zero);
         try
         {
@@ -414,9 +414,9 @@ class OverlayForm : Form
         finally { ReleaseDC(IntPtr.Zero, sdc); }
     }
 
-    void RenderLayered()
+    void RenderLayered(bool allowHidden = false)
     {
-        if (!IsHandleCreated || IsDisposed || !Visible || Width < 2 || Height < 2) return;
+        if (!IsHandleCreated || IsDisposed || (!Visible && !allowHidden) || Width < 2 || Height < 2) return;
         EnsureDib(Width, Height);
         if (dibBmp == null) return;
         using (var g = Graphics.FromImage(dibBmp))
@@ -428,7 +428,7 @@ class OverlayForm : Form
             if (oledShiftX != 0 || oledShiftY != 0) g.TranslateTransform(oledShiftX, oledShiftY);
             Draw(g, true);
         }
-        PushLayeredOnly();
+        PushLayeredOnly(allowHidden);
     }
 
     void SyncHoverTimer()
@@ -466,11 +466,13 @@ class OverlayForm : Form
         if (want && !Visible)
         {
             hoverGhost = false; ghostMul = 1.0;
-            Show();
+            if (!IsHandleCreated) CreateHandle();
             ApplyClickThrough();
             ApplyCaptureAffinity();
             lastLayoutKey = null;
-            Relayout();
+            Relayout(allowHidden: true);
+            Show();
+            PushLayeredOnly();
             SyncHoverTimer();
             SyncOledTimer();
         }
@@ -605,6 +607,12 @@ class OverlayForm : Form
         return $"{t.InGame}|{t.InMenu}|{t.InCombat}|{t.InShip}|{t.Armistice}|{t.Gear}|{dep}|{WantCargoGrid()}|{t.Phase}|{t.InAtmo}|{t.Ship}|{t.Loc}|{t.System}|{t.Landed}|{t.DoorsOpen}|{t.DoorsLocked}|{t.EnginesOn}|{t.ShieldsOn}|{t.WeaponsOn}|{t.Cruise}|{t.Vtol}|{t.ProxWarn}|{t.Hit}|{t.Misl}|{t.MasterMode}|{t.ServerHealth}|{(int)Math.Round(t.ServerFps ?? 0)}|{t.O2Pct}|{t.ExtTemp}|{t.Grav:0.00}|{t.Breathable}|{t.RadRate:0.0}|{t.ShieldPct}|{sf}|{t.BoostPct}|{t.Decoy}/{t.Noise}|{spK}|{altK}|{radK}|{t.H2Pct}|{t.QtPct}|{t.QtState}|{spoolK}|{calibK}|{t.QtDest}|{etaK}|{distK}|{t.SessionProfit}|{c?.Title}|{c?.Giver}|{c?.Obj}|{objs}|{c?.Done}/{c?.Total}|{(c?.EndsMs ?? 0) / 10000}|{cfg.OvlTheme}|{cfg.TelSpeedUnit}|{cfg.OvlZen}|{cfg.OvlShipBar}";
     }
 
+    static string TelIdleKey(TelemetryState t)
+    {
+        if (t == null) return "null";
+        return $"{t.InGame}|{t.InMenu}|{t.InCombat}|{t.Phase}|{t.Ship}|{t.Loc}|{t.Landed}|{t.DoorsOpen}|{t.QtState}|{t.QtDest}|{t.ServerHealth}|{t.Contract?.Id}|{t.Contract?.Done}";
+    }
+
     string CalcLayoutKey()
     {
         var act = data?["active"] as JsonObject;
@@ -637,11 +645,17 @@ class OverlayForm : Form
             SyncHoverTimer();
         }
         string vk = TelVisKey(t);
+        string ik = TelIdleKey(t);
         bool nextHide = ShouldAutoHide();
-        if (vk == lastVisKey && prevHide == nextHide && escNow == prevEsc) return;
+        bool idleChanged = ik != lastIdleKey || prevHide != nextHide || escNow != prevEsc;
+        if (vk == lastVisKey && !idleChanged) return;
         lastVisKey = vk;
-        lastChangeMs = Environment.TickCount64;
-        oledDim = false;
+        if (idleChanged)
+        {
+            lastIdleKey = ik;
+            lastChangeMs = Environment.TickCount64;
+            oledDim = false;
+        }
         SyncVisibility();
         if (!Visible) return;
         string lk = CalcLayoutKey();
@@ -710,9 +724,9 @@ class OverlayForm : Form
     }
     public string SelectedId() => Str((data?["pins"] as JsonArray)?.ElementAtOrDefault(sel)?["id"], null);
 
-    void Relayout()
+    void Relayout(bool allowHidden = false)
     {
-        if (IsDisposed || !Visible) return;
+        if (IsDisposed || (!Visible && !allowHidden)) return;
         var ph = Phase();
         int wantW = S(IsZen() ? WZen : ((ph is "mining" or "salvage") && !picker && !WantCargoGrid()) ? WCompact : WCard);
         bool szChg = false;
@@ -729,7 +743,7 @@ class OverlayForm : Form
         }
         lastLayoutKey = CalcLayoutKey();
         if (szChg) Resized2?.Invoke();
-        RenderLayered();
+        RenderLayered(allowHidden);
     }
 
     static readonly NumberFormatInfo Nf = new() { NumberGroupSeparator = "'", NumberDecimalSeparator = "." };
@@ -1014,29 +1028,29 @@ class OverlayForm : Form
         else
         {
             int lpw = LockPill(y);
-            int gpw = 0;
+            int rightUsed = lpw;
             bool hasCm = data?["cargoMap"] is JsonObject cmObj && cmObj["bays"] is JsonArray cmBays && cmBays.Count > 0;
             if (hasCm && !picker)
             {
                 string glbl = T("ov_grid_btn3");
                 int bw = TW(glbl, f11b) + S(14);
-                var gr = new Rectangle(x + w - lpw - bw - S(6), y, bw, S(20));
+                rightUsed += bw + S(6);
+                var gr = new Rectangle(x + w - rightUsed, y, bw, S(20));
                 Box(gr, pal.Card2, pal.Line2, S(6));
                 Txt(glbl, f11b, gridManual ? pal.Accent : pal.Text, gr.X, gr.Y, gr.Width, 20, SfCenter);
                 if (draw) hits.Add((gr, "grid_toggle", null));
-                gpw = bw + S(8);
             }
-            else if (cfg.OvlZone == "custom")
+            if (cfg.OvlZone == "custom")
             {
                 string rlbl = T("ov_pos_reset");
                 int rpw = TW(rlbl, f11b) + S(14);
-                var rr = new Rectangle(x + w - lpw - rpw - S(6), y, rpw, S(20));
+                rightUsed += rpw + S(6);
+                var rr = new Rectangle(x + w - rightUsed, y, rpw, S(20));
                 Box(rr, pal.Card2, pal.Line2, S(6));
                 Txt(rlbl, f11b, pal.Text, rr.X, rr.Y, rr.Width, 20, SfCenter);
                 if (draw) hits.Add((rr, "reset_pos", null));
-                gpw = rpw + S(8);
             }
-            Txt(head, f13b, pal.Text, x, y, Math.Max(S(40), w - lpw - gpw - S(10)));
+            Txt(head, f13b, pal.Text, x, y, Math.Max(S(40), w - rightUsed - S(10)));
         }
         y += S(28);
 
@@ -1777,7 +1791,8 @@ class OverlayForm : Form
                     g.FillPath(nb, np);
                 }
                 string nbx = string.Join(" · ", FlightNav.ParseCrateChips(Str(nxtQ["bx"]), IntVal(nxtQ["scu"])));
-                txt($"{T("ov_after")} › {nIt} ({nbx})", f11, pal.Muted, x + S(24), cyC, w - S(32), 18, SfLeft);
+                string nbxS = !string.IsNullOrEmpty(nbx) ? $" ({nbx})" : "";
+                txt($"{T("ov_after")} › {nIt}{nbxS}", f11, pal.Muted, x + S(24), cyC, w - S(32), 18, SfLeft);
             }
             y += scH + S(6);
         }
@@ -1788,6 +1803,8 @@ class OverlayForm : Form
         Func<int, int> stepIdxOf, int camM, Pal pal, int w, int gh)
     {
         var bmp = new Bitmap(Math.Max(2, w), Math.Max(2, gh), PixelFormat.Format32bppPArgb);
+        try
+        {
         bmp.SetResolution(96f, 96f);
         using var g = Graphics.FromImage(bmp);
         g.Clear(Color.Transparent);
@@ -2015,12 +2032,15 @@ class OverlayForm : Form
                     for (int ri = 1; ri <= nRib; ri++) { float xx = x0 + dxU * ri / (nRib + 1); g.DrawLine(pr, proj(xx, y0 + dyU * 0.14f, fz), proj(xx, y1 - dyU * 0.14f, fz)); }
                 }
             }
-            string lblT = scuVal.ToString();
-            DrawFaceLabel(qt[0], qt[1], qt[2], qt[3], lblT, IsDarkCol(topCol) ? bxLblInv : bxLbl, false);
-            if (stampSide)
+            if (scuVal > 0)
             {
-                if (dzU >= dxU) DrawFaceLabel(qx[3], qx[2], qx[1], qx[0], lblT, IsDarkCol(colX) ? bxLblInv : bxLbl, true, 0.86f);
-                else DrawFaceLabel(qz[3], qz[2], qz[1], qz[0], lblT, IsDarkCol(colZ) ? bxLblInv : bxLbl, true, 0.86f);
+                string lblT = scuVal.ToString();
+                DrawFaceLabel(qt[0], qt[1], qt[2], qt[3], lblT, IsDarkCol(topCol) ? bxLblInv : bxLbl, false);
+                if (stampSide)
+                {
+                    if (dzU >= dxU) DrawFaceLabel(qx[3], qx[2], qx[1], qx[0], lblT, IsDarkCol(colX) ? bxLblInv : bxLbl, true, 0.86f);
+                    else DrawFaceLabel(qz[3], qz[2], qz[1], qz[0], lblT, IsDarkCol(colZ) ? bxLblInv : bxLbl, true, 0.86f);
+                }
             }
         }
 
@@ -2175,6 +2195,8 @@ class OverlayForm : Form
 
             AddSpindle(0.76f, spR, zCur, zCur + noseL, false, capF: true, isNose: true);
             zCur += noseL;
+            float maxArmOuter = armR0 + armDepth;
+            const float colGap = 0.22f;
             for (int ri = 0; ri < rList.Count; ri++)
             {
                 float rz0 = zCur, rz1 = zCur + armLen, rzMid = (rz0 + rz1) * 0.5f;
@@ -2184,58 +2206,115 @@ class OverlayForm : Form
                 AddSpindle(colR, colR, rz1 - 0.56f, rz1, true, capF: true, capB: true);
                 for (int ci = 0; ci < 4; ci++) AddClamp(ci, rzMid);
 
-                var armMap = new Dictionary<int, List<int[]>>();
+                var armMap = new Dictionary<(int aIdx, int col), (JsonNode bay, List<int[]> blks)>();
                 var arms = rList[ri].Value;
-                for (int ai = 0; ai < Math.Min(8, arms.Count); ai++)
+                for (int ai = 0; ai < arms.Count; ai++)
                 {
-                    int rawA = IntVal(arms[ai].b?["arm"], -1);
+                    var bayNode = arms[ai].b;
+                    int rawA = IntVal(bayNode?["arm"], -1);
                     int aIdx = rawA >= 0 ? rawA % 4 : ai % 4;
-                    if (!armMap.ContainsKey(aIdx) || arms[ai].blks.Count > 0) armMap[aIdx] = arms[ai].blks;
+                    bool hasCol = bayNode?["col"] != null;
+                    int col = Math.Max(0, FlightNav.JInt(bayNode?["col"], 0));
+                    if (!hasCol)
+                    {
+                        while (armMap.ContainsKey((aIdx, col))) col++;
+                    }
+                    if (armMap.TryGetValue((aIdx, col), out var existing))
+                        existing.blks.AddRange(arms[ai].blks);
+                    else
+                        armMap[(aIdx, col)] = (bayNode, new List<int[]>(arms[ai].blks));
                 }
                 for (int aIdx = 0; aIdx < 4; aIdx++)
                 {
-                    float bx1, by1, bz1 = rz0 + 0.14f, bx2, by2, bz2 = rz1 - 0.14f;
-                    if (aIdx == 0) { bx1 = -armW * 0.5f; by1 = armR0; bx2 = armW * 0.5f; by2 = armR0 + armDepth; }
-                    else if (aIdx == 1) { bx1 = armR0; by1 = -armW * 0.5f; bx2 = armR0 + armDepth; by2 = armW * 0.5f; }
-                    else if (aIdx == 2) { bx1 = -armW * 0.5f; by1 = -(armR0 + armDepth); bx2 = armW * 0.5f; by2 = -armR0; }
-                    else { bx1 = -(armR0 + armDepth); by1 = -armW * 0.5f; bx2 = -armR0; by2 = armW * 0.5f; }
+                    var cols = armMap.Keys.Where(k2 => k2.aIdx == aIdx).Select(k2 => k2.col).OrderBy(c2 => c2).ToList();
+                    if (cols.Count == 0) cols.Add(0);
+                    foreach (int col in cols)
+                    {
+                        float r0 = armR0 + col * (armDepth + colGap);
+                        float r1 = r0 + armDepth;
+                        maxArmOuter = MathF.Max(maxArmOuter, r1);
+                        float bx1, by1, bz1 = rz0 + 0.14f, bx2, by2, bz2 = rz1 - 0.14f;
+                        if (aIdx == 0) { bx1 = -armW * 0.5f; by1 = r0; bx2 = armW * 0.5f; by2 = r1; }
+                        else if (aIdx == 1) { bx1 = r0; by1 = -armW * 0.5f; bx2 = r1; by2 = armW * 0.5f; }
+                        else if (aIdx == 2) { bx1 = -armW * 0.5f; by1 = -r1; bx2 = armW * 0.5f; by2 = -r0; }
+                        else { bx1 = -r1; by1 = -armW * 0.5f; bx2 = -r0; by2 = armW * 0.5f; }
 
-                    foreach (float wxP in new[] { bx1, bx2 }) foreach (float wyP in new[] { by1, by2 }) { worldPts.Add((wxP, wyP, bz1)); worldPts.Add((wxP, wyP, bz2)); }
-                    if (!armMap.TryGetValue(aIdx, out var ablks) || ablks.Count == 0)
-                    {
-                        float s1 = bx1, s2 = by1, s3 = bz1, e1 = bx2, e2 = by2, e3 = bz2;
-                        int ap = aIdx;
-                        items.Add(new IsoItem { X0 = s1, Y0 = s2, Z0 = s3, X1 = e1, Y1 = e2, Z1 = e3, Draw = proj => DrawSlot3D(proj, s1, s2, s3, e1, e2, e3, 0, ap) });
-                    }
-                    else
-                    {
-                        int stn = ablks[0][8], stepn = ablks[0].Length > 9 ? ablks[0][9] : 0;
-                        var bCol = BlockCol(stn, stepn);
-                        int ssum = ablks.Sum(b2 => b2[7]);
-                        int nRad = ssum >= 64 ? 2 : 1, nLat = ssum >= 32 ? 2 : 1;
-                        int perScu = Math.Max(1, (int)Math.Round(ssum / (double)(nRad * nLat)));
-                        bool inStage = seqAll.Count == 0 || stepIdxOf(stepn) <= effStage;
-                        float gapC = 0.08f;
-                        for (int ir = 0; ir < nRad; ir++)
-                            for (int il = 0; il < nLat; il++)
+                        foreach (float wxP in new[] { bx1, bx2 }) foreach (float wyP in new[] { by1, by2 }) { worldPts.Add((wxP, wyP, bz1)); worldPts.Add((wxP, wyP, bz2)); }
+                        if (!armMap.TryGetValue((aIdx, col), out var entry) || entry.blks.Count == 0)
+                        {
+                            float s1 = bx1, s2 = by1, s3 = bz1, e1 = bx2, e2 = by2, e3 = bz2;
+                            int ap = aIdx;
+                            items.Add(new IsoItem { X0 = s1, Y0 = s2, Z0 = s3, X1 = e1, Y1 = e2, Z1 = e3, Draw = proj => DrawSlot3D(proj, s1, s2, s3, e1, e2, e3, 0, ap) });
+                            continue;
+                        }
+                        var ablks = entry.blks;
+                        void AddArmCrate(float lLo, float lHi, float rLo, float rHi, float zLo, float zHi, Color bCol, int scuVal, bool inStage)
+                        {
+                            float cx0, cx1, cy0, cy1;
+                            if (aIdx == 0) { cx0 = bx1 + (bx2 - bx1) * lLo; cx1 = bx1 + (bx2 - bx1) * lHi; cy0 = by1 + (by2 - by1) * rLo; cy1 = by1 + (by2 - by1) * rHi; }
+                            else if (aIdx == 2) { cx0 = bx1 + (bx2 - bx1) * lLo; cx1 = bx1 + (bx2 - bx1) * lHi; cy1 = by2 - (by2 - by1) * rLo; cy0 = by2 - (by2 - by1) * rHi; }
+                            else if (aIdx == 1) { cx0 = bx1 + (bx2 - bx1) * rLo; cx1 = bx1 + (bx2 - bx1) * rHi; cy0 = by1 + (by2 - by1) * lLo; cy1 = by1 + (by2 - by1) * lHi; }
+                            else { cx1 = bx2 - (bx2 - bx1) * rLo; cx0 = bx2 - (bx2 - bx1) * rHi; cy0 = by1 + (by2 - by1) * lLo; cy1 = by1 + (by2 - by1) * lHi; }
+                            float cz0 = bz1 + (bz2 - bz1) * zLo, cz1 = bz1 + (bz2 - bz1) * zHi;
+                            float gx = MathF.Min(0.08f, (cx1 - cx0) * 0.16f);
+                            float gy = MathF.Min(0.08f, (cy1 - cy0) * 0.16f);
+                            float gz = MathF.Min(0.08f, (cz1 - cz0) * 0.16f);
+                            float a = cx0 + gx, b_ = cy0 + gy, c_ = cz0 + gz, d = cx1 - gx, e = cy1 - gy, f = cz1 - gz;
+                            if (d <= a || e <= b_ || f <= c_) return;
+                            items.Add(new IsoItem { X0 = a, Y0 = b_, Z0 = c_, X1 = d, Y1 = e, Z1 = f, Draw = proj => DrawCrate3D(proj, a, b_, c_, d, e, f, bCol, scuVal, !inStage, true) });
+                        }
+                        if (ablks.Count == 1)
+                        {
+                            var bl = ablks[0];
+                            int stn = bl[8], stepn = bl.Length > 9 ? bl[9] : 0;
+                            var bCol = BlockCol(stn, stepn);
+                            int ssum = bl[7];
+                            int nRad = ssum >= 64 ? 2 : 1, nLat = ssum >= 32 ? 2 : 1;
+                            int perScu = Math.Max(1, (int)Math.Round(ssum / (double)(nRad * nLat)));
+                            bool inStage = seqAll.Count == 0 || stepIdxOf(stepn) <= effStage;
+                            for (int ir = 0; ir < nRad; ir++)
+                                for (int il = 0; il < nLat; il++)
+                                    AddArmCrate(il / (float)nLat, (il + 1) / (float)nLat, ir / (float)nRad, (ir + 1) / (float)nRad, 0f, 1f, bCol, perScu, inStage);
+                        }
+                        else
+                        {
+                            bool hasDistinctGrid = ablks.Select(b2 => (b2[1], b2[2], b2[3])).Distinct().Count() == ablks.Count
+                                && ablks.All(b2 => b2[4] > 0 && b2[5] > 0 && b2[6] > 0);
+                            if (hasDistinctGrid)
                             {
-                                float rLo = ir / (float)nRad, rHi = (ir + 1) / (float)nRad, lLo = il / (float)nLat, lHi = (il + 1) / (float)nLat;
-                                float cx0, cx1, cy0, cy1;
-                                if (aIdx == 0) { cx0 = bx1 + (bx2 - bx1) * lLo + gapC; cx1 = bx1 + (bx2 - bx1) * lHi - gapC; cy0 = by1 + (by2 - by1) * rLo + gapC; cy1 = by1 + (by2 - by1) * rHi - gapC; }
-                                else if (aIdx == 2) { cx0 = bx1 + (bx2 - bx1) * lLo + gapC; cx1 = bx1 + (bx2 - bx1) * lHi - gapC; cy1 = by2 - (by2 - by1) * rLo - gapC; cy0 = by2 - (by2 - by1) * rHi + gapC; }
-                                else if (aIdx == 1) { cx0 = bx1 + (bx2 - bx1) * rLo + gapC; cx1 = bx1 + (bx2 - bx1) * rHi - gapC; cy0 = by1 + (by2 - by1) * lLo + gapC; cy1 = by1 + (by2 - by1) * lHi - gapC; }
-                                else { cx1 = bx2 - (bx2 - bx1) * rLo - gapC; cx0 = bx2 - (bx2 - bx1) * rHi + gapC; cy0 = by1 + (by2 - by1) * lLo + gapC; cy1 = by1 + (by2 - by1) * lHi - gapC; }
-                                float cz0 = bz1 + gapC, cz1 = bz2 - gapC;
-                                float a = cx0, b_ = cy0, c_ = cz0, d = cx1, e = cy1, f = cz1;
-                                items.Add(new IsoItem { X0 = a, Y0 = b_, Z0 = c_, X1 = d, Y1 = e, Z1 = f, Draw = proj => DrawCrate3D(proj, a, b_, c_, d, e, f, bCol, perScu, !inStage, true) });
+                                float bayW = MathF.Max(1f, MathF.Max((float)Dbl(entry.bay?["w"]), ablks.Max(b2 => b2[1] + b2[4])));
+                                float bayH = MathF.Max(1f, MathF.Max((float)Dbl(entry.bay?["h"]), ablks.Max(b2 => b2[2] + b2[5])));
+                                float bayL = MathF.Max(1f, MathF.Max((float)Dbl(entry.bay?["l"]), ablks.Max(b2 => b2[3] + b2[6])));
+                                foreach (var bl in ablks)
+                                {
+                                    int stn = bl[8], stepn = bl.Length > 9 ? bl[9] : 0;
+                                    var bCol = BlockCol(stn, stepn);
+                                    bool inStage = seqAll.Count == 0 || stepIdxOf(stepn) <= effStage;
+                                    AddArmCrate(bl[1] / bayW, (bl[1] + bl[4]) / bayW, bl[2] / bayH, (bl[2] + bl[5]) / bayH, bl[3] / bayL, (bl[3] + bl[6]) / bayL, bCol, bl[7], inStage);
+                                }
                             }
+                            else
+                            {
+                                int nLat = ablks.Count >= 2 ? 2 : 1;
+                                int nRad = (ablks.Count + nLat - 1) / nLat;
+                                for (int bi2 = 0; bi2 < ablks.Count; bi2++)
+                                {
+                                    var bl = ablks[bi2];
+                                    int ir = bi2 / nLat, il = bi2 % nLat;
+                                    int stn = bl[8], stepn = bl.Length > 9 ? bl[9] : 0;
+                                    var bCol = BlockCol(stn, stepn);
+                                    bool inStage = seqAll.Count == 0 || stepIdxOf(stepn) <= effStage;
+                                    AddArmCrate(il / (float)nLat, (il + 1) / (float)nLat, ir / (float)nRad, (ir + 1) / (float)nRad, 0f, 1f, bCol, bl[7], inStage);
+                                }
+                            }
+                        }
                     }
                 }
                 zCur = rz1;
                 if (ri + 1 < rList.Count) { AddSpindle(spR, spR, zCur, zCur + ringGap, false); zCur += ringGap; }
             }
             AddSpindle(spR, 0.78f, zCur, zCur + sternL, false, capB: true);
-            foreach (var (_, rzm) in ringCenters) worldPts.Add((0f, armR0 + armDepth + 1.65f, rzm));
+            foreach (var (_, rzm) in ringCenters) worldPts.Add((0f, maxArmOuter + 1.65f, rzm));
 
             var ptsR = worldPts.Select(wp => Raw3D(wp.x, wp.y, wp.z)).ToList();
             float minX = ptsR.Min(q => q.px), maxX = ptsR.Max(q => q.px), minY = ptsR.Min(q => q.py), maxY = ptsR.Max(q => q.py);
@@ -2248,8 +2327,8 @@ class OverlayForm : Form
             using var bm = new SolidBrush(Color.FromArgb(240, pal.Muted));
             foreach (var (rlbl, rzm) in ringCenters)
             {
-                var pt = ProjH(0f, armR0 + armDepth + 1.45f, rzm);
-                g.DrawString(rlbl, f10, bm, new RectangleF(Math.Clamp(pt.X - S(14), ax + 2, ax + aw - S(28)), Math.Max(ay + 1, pt.Y - S(7)), S(28), S(14)), SfCenter);
+                var pt = ProjH(0f, maxArmOuter + 1.45f, rzm);
+                g.DrawString(rlbl, f10, bm, new RectangleF(Math.Clamp(pt.X - S(14), ax + 2f, Math.Max(ax + 2f, ax + aw - S(28))), Math.Max(ay + 1f, pt.Y - S(7)), S(28), S(14)), SfCenter);
             }
         }
         else
@@ -2428,7 +2507,7 @@ class OverlayForm : Form
                 foreach (var b in normBays)
                 {
                     var pt = ProjD(dx1 + 0.12f, dyTop + 0.05f, b.z + b.l * 0.5f);
-                    g.DrawString(b.lbl, f10, bml, new RectangleF(Math.Clamp(pt.X - S(16), ax + 2, ax + aw - S(32)), Math.Clamp(pt.Y - S(7), ay + 2, ay + ah - S(16)), S(32), S(14)), SfCenter);
+                    g.DrawString(b.lbl, f10, bml, new RectangleF(Math.Clamp(pt.X - S(16), ax + 2f, Math.Max(ax + 2f, ax + aw - S(32))), Math.Clamp(pt.Y - S(7), ay + 2f, Math.Max(ay + 2f, ay + ah - S(16))), S(32), S(14)), SfCenter);
                 }
             }
         }
@@ -2454,6 +2533,8 @@ class OverlayForm : Form
         g.Restore(savedClip);
         using (var pOut = new Pen(Color.FromArgb(252, pal.Line2), 1f)) g.DrawPath(pOut, stagePath);
         return bmp;
+        }
+        catch { bmp.Dispose(); throw; }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -2476,6 +2557,7 @@ class OverlayForm : Form
         var before = Location;
         ReleaseCapture();
         SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
         if (Math.Abs(Left - before.X) >= 3 || Math.Abs(Top - before.Y) >= 3) Moved2?.Invoke();
     }
 

@@ -18,9 +18,9 @@ class MainForm : Form
     static readonly Regex CodeRe = new("^[A-Z2-9]{12}$", RegexOptions.Compiled);
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
 
-    // Großzügiges Desktop Flight-Deck Cockpit (identisch zur Linux Qt6 v1.14.0 Version)
+    // Großzügiges Desktop Flight-Deck Cockpit (identisch zur Linux Qt6 v1.14.1 Version)
     const int FW = 1020, FH = 748, SBW = 216, HDRH = 56, MW = 336, MH = 176;
-    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.14.0";
+    static readonly string Ver = typeof(MainForm).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.14.1";
 
     readonly Config cfg = Config.Load();
     readonly bool startInTray, startRun, uiShot;
@@ -32,8 +32,10 @@ class MainForm : Form
     string lastPrint = "";
     DateTime nextAuto = DateTime.MinValue, lastPing = DateTime.MinValue;
     readonly List<JsonObject> queue = new();
-    bool flushing, popped;
-    DateTime lastWebCheck = DateTime.MinValue;
+    bool flushing, popped, pingBusy, rateWaitLogged;
+    DateTime nextWebCheck = DateTime.MinValue, rateLimitUntil = DateTime.MinValue, lastWebTrueUtc = DateTime.MinValue;
+    int paddleUnloading;
+    Icon appIcon;
     readonly List<string> logLines = new();
     string lastTitle, lastSub, stateTitle, stateSub;
     string stateKind = "idle"; // idle | live | warn | bad
@@ -66,7 +68,7 @@ class MainForm : Form
     string updMsg = "";
     ListBox log;
     NotifyIcon tray;
-    ToolStripMenuItem miAuto, miPin, miCompact;
+    ToolStripMenuItem miAuto, miPin, miCompact, miOvl, miOvlLock;
     ToolTip tips;
     System.Windows.Forms.Timer timer;
     bool loading;
@@ -103,6 +105,7 @@ class MainForm : Form
     string lastTelSig;
     readonly HashSet<(string, int)> autostepDone = new();
     readonly HashSet<(string, int)> autostepBusy = new();
+    readonly Dictionary<(string, int), long> autostepRetryMs = new();
     string autostepRoute;
     readonly object deckLock = new();
     readonly DateTime sessionStartUtc = DateTime.UtcNow;
@@ -114,7 +117,9 @@ class MainForm : Form
     (string ship, string loc) lastLocSaved = ("", "");
     readonly Dictionary<string, long> audioLastMs = new();
     GameLogWatcher glog;
-    bool glogSearching;
+    readonly object glogLock = new();
+    bool glogSearching, glogPolling;
+    int glogSearchGen;
     DateTime nextGlog = DateTime.MinValue;
     DateTime nextGlogSwitch = DateTime.MinValue;
     bool glogBusy;
@@ -152,7 +157,7 @@ class MainForm : Form
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         using (var s = typeof(MainForm).Assembly.GetManifestResourceStream("CargoDeckScanner.app.ico"))
-            if (s != null) Icon = new Icon(s);
+            if (s != null) Icon = appIcon = new Icon(s);
         stateTitle = T("stopped"); stateSub = T("stopped_sub");
         lastTitle = T("last_none"); lastSub = "";
         Build();
@@ -167,7 +172,7 @@ class MainForm : Form
             if (c == "reset_pos") { ResetOverlayPosition(); return; }
             _ = OvlCmd(c, id);
         };
-        ovl.Moved2 += () => { cfg.OvlX = ovl.Left; cfg.OvlY = ovl.Top; cfg.OvlZone = "custom"; cfg.Save(); SyncOvlZoneCombo(); UpdateOvlPreview(); };
+        ovl.Moved2 += () => { if (IsDisposed || ovl == null || ovl.IsDisposed) return; cfg.OvlX = ovl.Left; cfg.OvlY = ovl.Top; cfg.OvlZone = "custom"; cfg.Save(); SyncOvlZoneCombo(); UpdateOvlPreview(); };
         ovl.Resized2 += () => { if (cfg.OvlZone != "custom") PositionOverlay(); };
         deckSrv = new DeckServer(BuildDeckStateJson, HandleDeckCmd);
         telClient = new TelemetryClient();
@@ -178,6 +183,7 @@ class MainForm : Form
             {
                 BeginInvoke(new Action(() =>
                 {
+                    if (IsDisposed || Disposing) return;
                     var prev = telStatus;
                     telStatus = s;
                     lock (deckLock) { if (prev == "live" && s != "live" && hadCargoAboard) crashWarn = true; }
@@ -189,7 +195,7 @@ class MainForm : Form
         telClient.StateChanged += st =>
         {
             if (IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke(new Action(() => OnTelState(st))); } catch { }
+            try { BeginInvoke(new Action(() => { if (!IsDisposed && !Disposing) OnTelState(st); })); } catch { }
         };
         if (!uiShot)
         {
@@ -206,6 +212,7 @@ class MainForm : Form
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT val, int size);
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr changeInfo);
 
     void ApplyTitleBarTheme()
     {
@@ -222,6 +229,8 @@ class MainForm : Form
         base.OnHandleCreated(e);
         ApplyTitleBarTheme();
         try { excludeCaptureOk = SetWindowDisplayAffinity(Handle, 0x00000011); } catch { excludeCaptureOk = false; }
+        if (Program.WM_SHOWME != 0) try { ChangeWindowMessageFilterEx(Handle, (uint)Program.WM_SHOWME, 1, IntPtr.Zero); } catch { }
+        if (Program.WM_SCAN != 0) try { ChangeWindowMessageFilterEx(Handle, (uint)Program.WM_SCAN, 1, IntPtr.Zero); } catch { }
     }
 
     protected override void WndProc(ref Message m)
@@ -326,10 +335,12 @@ class MainForm : Form
     void SetBadge(PillBadge b, string text, string kind)
     {
         if (b == null || b.IsDisposed) return;
+        var fg = kind switch { "good" => P.Good, "warn" => P.Warn, "bad" => P.Bad, "acc" => P.Accent, _ => P.Muted };
+        if (b.Text == text && b.ForeColor == fg && b.Fill == P.Panel2 && b.Border == P.Line2) return;
         b.Text = text;
         b.Fill = P.Panel2;
         b.Border = P.Line2;
-        b.ForeColor = kind switch { "good" => P.Good, "warn" => P.Warn, "bad" => P.Bad, "acc" => P.Accent, _ => P.Muted };
+        b.ForeColor = fg;
         b.Invalidate();
     }
 
@@ -423,7 +434,7 @@ class MainForm : Form
 
         bTheme = Btn(hdr, "", FW - 122, 13, 32, 30, false, P.IsLight ? "moon" : "sun", 9.5f);
         tips.SetToolTip(bTheme, T(P.IsLight ? "theme_to_dark" : "theme_to_light"));
-        bTheme.Click += (s, e) => ToggleAppTheme();
+        bTheme.Click += (s, e) => { if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(() => { if (!IsDisposed) ToggleAppTheme(); })); else ToggleAppTheme(); };
 
         bPin = Btn(hdr, "", FW - 84, 13, 32, 30, false, "pin", 9.5f);
         bPin.Click += (s, e) => ApplyTopMost(!cfg.TopMost, true);
@@ -590,6 +601,7 @@ class MainForm : Form
             if (!running) return;
             if (!cfg.Compact && !cfg.TopMost && !excludeCaptureOk) WindowState = FormWindowState.Minimized;
             await Task.Delay(excludeCaptureOk ? 120 : 700);
+            if (IsDisposed || !running) return;
             await Scan(false);
         };
 
@@ -839,12 +851,12 @@ class MainForm : Form
         tTelPass.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ReadForm(); ApplyTelemetryConf(); } };
         foreach (var tg in new[] { cSyncShip, cSyncLoc, cSyncStep, cSyncContract, cSyncSess, cSyncBudget })
             tg.CheckedChanged += (s, e) => { if (!loading) ReadForm(); };
-        cGlog.CheckedChanged += (s, e) => { if (loading) return; cfg.GameLog = cGlog.Checked; cfg.Save(); glog = null; ShowGlog(); };
+        cGlog.CheckedChanged += (s, e) => { if (loading) return; cfg.GameLog = cGlog.Checked; cfg.Save(); glogSearchGen++; glogSearching = false; glog = null; ShowGlog(); };
         bPick.Click += (s, e) =>
         {
             using var d = new OpenFileDialog { Filter = "Game.log|Game.log|Log|*.log", FileName = "Game.log" };
             try { var f = glog?.Path ?? GameLogWatcher.Find(cfg.GameLogPath); if (f != null) d.InitialDirectory = Path.GetDirectoryName(f); } catch { }
-            if (d.ShowDialog(this) == DialogResult.OK) { cfg.GameLogPath = d.FileName; cfg.Save(); glog = null; ShowGlog(); }
+            if (d.ShowDialog(this) == DialogResult.OK) { cfg.GameLogPath = d.FileName; cfg.Save(); glogSearchGen++; glogSearching = false; glog = null; ShowGlog(); }
         };
         L(p, " ", 0, glY + (int)Math.Ceiling(pGlog.Height / k) + 80, P.Bg, 6f);
     }
@@ -1061,6 +1073,7 @@ class MainForm : Form
 
     void ToggleOverlayTest()
     {
+        if (ovl == null || ovl.IsDisposed) return;
         ovlTestOn = !ovlTestOn;
         if (bOvlTest != null && !bOvlTest.IsDisposed)
         {
@@ -1174,8 +1187,11 @@ class MainForm : Form
     {
         if (IsDisposed) return;
         if (cOvOvl != null && !cOvOvl.IsDisposed && cOvOvl.Checked != cfg.Overlay) { loading = true; cOvOvl.Checked = cfg.Overlay; loading = false; }
+        if (cOvl != null && !cOvl.IsDisposed && cOvl.Checked != cfg.Overlay) { loading = true; cOvl.Checked = cfg.Overlay; loading = false; }
         if (cOvTel != null && !cOvTel.IsDisposed && cOvTel.Checked != cfg.TelOn) { loading = true; cOvTel.Checked = cfg.TelOn; loading = false; }
         if (cOvDeck != null && !cOvDeck.IsDisposed && cOvDeck.Checked != cfg.DeckOn) { loading = true; cOvDeck.Checked = cfg.DeckOn; loading = false; }
+        if (miOvl != null && !miOvl.IsDisposed) miOvl.Checked = cfg.Overlay;
+        if (miOvlLock != null && !miOvlLock.IsDisposed) miOvlLock.Checked = cfg.OvlLocked;
         if (lModOvlSub != null && !lModOvlSub.IsDisposed)
             lModOvlSub.Text = !cfg.Overlay ? T("mod_ovl_off") : T(cfg.OvlLocked ? "tile_ovl_locked" : "tile_ovl_free");
         if (lModDeckSub != null && !lModDeckSub.IsDisposed)
@@ -1388,8 +1404,10 @@ class MainForm : Form
         menu.Items.Add(miPin);
         miCompact = new ToolStripMenuItem(T("tray_compact"), null, (s, e) => { ShowWindow(); ApplyCompact(!cfg.Compact, true); }) { Checked = cfg.Compact };
         menu.Items.Add(miCompact);
-        menu.Items.Add(new ToolStripMenuItem(T("ov_tray"), null, (s, e) => { cfg.Overlay = !cfg.Overlay; cfg.Save(); ApplyOvl(); SyncModuleTiles(); UpdateOvlPreview(); }) { Checked = cfg.Overlay });
-        menu.Items.Add(new ToolStripMenuItem(T("ov_tray_lock"), null, (s, e) => SetOvlLocked(!cfg.OvlLocked)) { Checked = cfg.OvlLocked });
+        miOvl = new ToolStripMenuItem(T("ov_tray"), null, (s, e) => { cfg.Overlay = !cfg.Overlay; cfg.Save(); ApplyOvl(); SyncModuleTiles(); UpdateOvlPreview(); }) { Checked = cfg.Overlay };
+        menu.Items.Add(miOvl);
+        miOvlLock = new ToolStripMenuItem(T("ov_tray_lock"), null, (s, e) => SetOvlLocked(!cfg.OvlLocked)) { Checked = cfg.OvlLocked };
+        menu.Items.Add(miOvlLock);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(T("tray_quit"), null, (s, e) => Close());
         if (tray == null) { tray = new NotifyIcon { Icon = Icon, Text = "SC CargoDeck Capture", Visible = true }; tray.DoubleClick += (s, e) => ShowWindow(); }
@@ -1401,6 +1419,7 @@ class MainForm : Form
         if (IsDisposed) return;
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        SyncTelBadge();
         Activate();
     }
 
@@ -1534,9 +1553,8 @@ class MainForm : Form
         catch (Exception ex) { updBusy = false; updMsg = ""; Log(T("upd_fail", ex.Message)); if (!IsDisposed) RenderUpdateUi(); }
     }
 
-    protected override void OnFormClosing(FormClosingEventArgs e)
+    void CleanupResources()
     {
-        ReadForm();
         if (timer != null) { timer.Stop(); timer.Dispose(); timer = null; }
         try { telClient?.Dispose(); telClient = null; } catch { }
         try { deckSrv?.Dispose(); deckSrv = null; } catch { }
@@ -1544,14 +1562,22 @@ class MainForm : Form
         if (ovl != null && !ovl.IsDisposed) { try { ovl.Close(); ovl.Dispose(); } catch { } ovl = null; }
         if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
         tips?.Dispose(); tips = null;
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        ReadForm();
+        CleanupResources();
         base.OnFormClosing(e);
     }
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing) CleanupResources();
         base.Dispose(disposing);
         if (disposing)
         {
+            if (appIcon != null) { try { appIcon.Dispose(); } catch { } appIcon = null; }
             foreach (var f in fontCache.Values) { try { f.Dispose(); } catch { } }
             fontCache.Clear();
         }
@@ -1642,8 +1668,10 @@ class MainForm : Form
         if (IsDisposed) return;
         int wantMs = (running || ovlAllowed || cfg.Overlay || cfg.TelOn || cfg.GameLog) ? 50 : 120;
         if (timer != null && timer.Interval != wantMs) timer.Interval = wantMs;
-        if (!busy && PaddleOcr.NeedsUnload) _ = Task.Run(PaddleOcr.MaybeUnload);
+        if (!busy && PaddleOcr.NeedsUnload && Interlocked.CompareExchange(ref paddleUnloading, 1, 0) == 0)
+            _ = Task.Run(() => { try { PaddleOcr.MaybeUnload(); } finally { Interlocked.Exchange(ref paddleUnloading, 0); } });
         try { OverlayTick(); } catch (Exception ex) { Log(T("err", ex.Message)); }
+        if (queue.Count > 0 && !flushing && DateTime.Now >= nextWebCheck) _ = Flush();
         if (!running) return;
         if (KeyBox.IsCapturing) { wasScan = wasAuto = true; return; }
         try
@@ -1657,8 +1685,7 @@ class MainForm : Form
                 if (cAutoMode.Checked) { cAutoMode.Checked = false; Log(T("auto_off")); Beep(Sound.Off); Notify(T("auto_off")); }
                 else { cAutoMode.Checked = true; Log(T("auto_on", cfg.Interval)); Beep(Sound.On); Notify(T("auto_on", cfg.Interval)); }
             }
-            if (DateTime.Now - lastPing > TimeSpan.FromSeconds(30)) { lastPing = DateTime.Now; _ = Ping(); }
-            if (queue.Count > 0 && !flushing && DateTime.Now - lastWebCheck > TimeSpan.FromSeconds(4)) _ = Flush();
+            if (queue.Count == 0 && DateTime.Now >= nextWebCheck && DateTime.Now - lastPing > TimeSpan.FromSeconds(30)) { lastPing = DateTime.Now; _ = Ping(); }
             if (scanEdge) _ = Scan(false);
             else if (cAutoMode.Checked && !busy && DateTime.Now >= nextAuto) { nextAuto = DateTime.Now.AddSeconds(cfg.Interval); _ = Scan(true); }
         }
@@ -1722,21 +1749,22 @@ class MainForm : Form
             {
                 nextGlogSwitch = DateTime.Now.AddSeconds(10);
                 glogSearching = true;
+                int gen = ++glogSearchGen;
                 var curPath = glog.Path;
                 Task.Run(() => GameLogWatcher.Find("")).ContinueWith(t =>
                 {
-                    if (IsDisposed || !IsHandleCreated) { glogSearching = false; return; }
+                    if (IsDisposed || !IsHandleCreated) return;
                     try
                     {
                         BeginInvoke(new Action(() =>
                         {
-                            glogSearching = false;
-                            if (IsDisposed || !cfg.GameLog || !string.IsNullOrWhiteSpace(cfg.GameLogPath)) return;
+                            if (gen == glogSearchGen) glogSearching = false;
+                            if (IsDisposed || gen != glogSearchGen || !cfg.GameLog || !string.IsNullOrWhiteSpace(cfg.GameLogPath)) return;
                             var latest = t.IsCompletedSuccessfully ? t.Result : null;
                             if (latest != null && !string.Equals(latest, curPath, StringComparison.OrdinalIgnoreCase)) { glog = new GameLogWatcher(latest); ShowGlog(); }
                         }));
                     }
-                    catch { glogSearching = false; }
+                    catch { }
                 });
             }
             if (glog == null)
@@ -1744,16 +1772,17 @@ class MainForm : Form
                 if (!glogSearching)
                 {
                     glogSearching = true;
+                    int gen = ++glogSearchGen;
                     var customPath = cfg.GameLogPath;
                     Task.Run(() => GameLogWatcher.Find(customPath)).ContinueWith(t =>
                     {
-                        if (IsDisposed || !IsHandleCreated) { glogSearching = false; return; }
+                        if (IsDisposed || !IsHandleCreated) return;
                         try
                         {
                             BeginInvoke(new Action(() =>
                             {
-                                glogSearching = false;
-                                if (IsDisposed) return;
+                                if (gen == glogSearchGen) glogSearching = false;
+                                if (IsDisposed || gen != glogSearchGen) return;
                                 var f = t.IsCompletedSuccessfully ? t.Result : null;
                                 if (cfg.GameLog && glog == null && cfg.GameLogPath == customPath)
                                 {
@@ -1763,14 +1792,43 @@ class MainForm : Form
                                 ShowGlog();
                             }));
                         }
-                        catch { glogSearching = false; }
+                        catch { }
                     });
                 }
             }
-            else
+            else if (!glogPolling)
             {
-                glog.Poll();
-                if (!glogBusy) { var list = glog.Take(); if (list != null) _ = SendTrades(list); }
+                glogPolling = true;
+                var watcher = glog;
+                bool canTake = !glogBusy;
+                Task.Run(() =>
+                {
+                    List<JsonObject> taken = null;
+                    lock (glogLock)
+                    {
+                        watcher.Poll();
+                        if (canTake) taken = watcher.Take();
+                    }
+                    return taken;
+                }).ContinueWith(t =>
+                {
+                    if (IsDisposed || !IsHandleCreated) { glogPolling = false; return; }
+                    try
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            glogPolling = false;
+                            if (IsDisposed || watcher != glog || !cfg.GameLog) return;
+                            var list = t.IsCompletedSuccessfully ? t.Result : null;
+                            if (list != null && list.Count > 0)
+                            {
+                                if (glogBusy) { lock (glogLock) watcher.Requeue(list); }
+                                else _ = SendTrades(list);
+                            }
+                        }));
+                    }
+                    catch { glogPolling = false; }
+                });
             }
         }
         if (DateTime.Now >= nextOvl && !ovlBusy && ovl != null && !ovl.IsDisposed && !ovlTestOn)
@@ -1778,6 +1836,31 @@ class MainForm : Form
             nextOvl = DateTime.Now.AddSeconds(ovl.Visible ? 3 : ovlAllowed ? 20 : 60);
             _ = OvlFetch();
         }
+    }
+
+    static bool JBool(JsonNode n)
+    {
+        if (n == null) return false;
+        try
+        {
+            var kind = n.GetValueKind();
+            if (kind == JsonValueKind.True) return true;
+            if (kind == JsonValueKind.Number) return n.GetValue<double>() != 0;
+            if (kind == JsonValueKind.String)
+            {
+                var s = (n.GetValue<string>() ?? "").Trim();
+                return s.Equals("true", StringComparison.OrdinalIgnoreCase) || s == "1";
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    void NoteWebAlive(bool web)
+    {
+        if (!web || IsDisposed) return;
+        lastWebTrueUtc = DateTime.UtcNow;
+        if (queue.Count > 0 && !flushing && DateTime.Now >= rateLimitUntil) _ = Flush();
     }
 
     string OvlUrl => cfg.Url.TrimEnd('/') + "/api/pair/" + cfg.Code + "/overlay";
@@ -1788,7 +1871,9 @@ class MainForm : Form
         ovlBusy = true;
         try
         {
-            using var r = await Http.GetAsync(OvlUrl);
+            using var req = new HttpRequestMessage(HttpMethod.Get, OvlUrl);
+            req.Headers.TryAddWithoutValidation("X-CD-Ver", Ver);
+            using var r = await Http.SendAsync(req);
             if (IsDisposed || ovl == null || ovl.IsDisposed || ovlTestOn) return;
             if ((int)r.StatusCode == 404 || (int)r.StatusCode == 403)
             {
@@ -1803,11 +1888,42 @@ class MainForm : Form
                 var body = await r.Content.ReadAsStringAsync();
                 if (IsDisposed || ovl == null || ovl.IsDisposed || ovlTestOn) return;
                 var parsed = JsonNode.Parse(body);
-                lock (deckLock) ovlData = parsed;
+                string prevAid = "";
+                int prevStep = -1;
+                lock (deckLock)
+                {
+                    if (ovlData?["active"] is JsonObject prevAct)
+                    {
+                        prevAid = FlightNav.JStr(prevAct["id"]);
+                        prevStep = FlightNav.JInt(prevAct["step"]);
+                    }
+                    ovlData = parsed;
+                }
+                string newAid = "";
+                int newStep = -1;
+                if (parsed?["active"] is JsonObject newAct)
+                {
+                    newAid = FlightNav.JStr(newAct["id"]);
+                    newStep = FlightNav.JInt(newAct["step"]);
+                }
+                if (newAid != prevAid)
+                {
+                    autostepRoute = newAid;
+                    autostepDone.Clear();
+                    autostepBusy.Clear();
+                    autostepRetryMs.Clear();
+                    visitTracker.Reset(newAid);
+                }
+                else if (!string.IsNullOrEmpty(newAid) && newStep >= 0 && prevStep >= 0 && newStep < prevStep)
+                {
+                    visitTracker.RewindTo(newAid, newStep);
+                    autostepDone.RemoveWhere(dk => dk.Item1 == newAid && dk.Item2 >= newStep);
+                }
+                NoteWebAlive(JBool(parsed?["web"]));
                 SetOvlAllowed(true);
                 SyncSideStatus();
-                long rev = 0; try { rev = ovlData?["rev"]?.GetValue<long>() ?? 0; } catch { }
-                ovl.SetData(ovlData, ovlNote != null && rev == ovlNoteRev && DateTime.Now < ovlNoteUntil ? ovlNote : null);
+                long rev = 0; try { rev = parsed?["rev"]?.GetValue<long>() ?? 0; } catch { }
+                ovl.SetData(parsed, ovlNote != null && rev == ovlNoteRev && DateTime.Now < ovlNoteUntil ? ovlNote : null);
             }
         }
         catch { if (!IsDisposed && ovl != null && !ovl.IsDisposed && ovl.Visible && !ovlTestOn) ovl.SetData(ovlData, T("ov_offline")); }
@@ -1821,40 +1937,46 @@ class MainForm : Form
         bool ok = false;
         try
         {
-            using var c = new StringContent(JsonSerializer.Serialize(new { cmd, id }), Encoding.UTF8, "application/json");
-            using var r = await Http.PostAsync(OvlUrl, c);
+            using var req = new HttpRequestMessage(HttpMethod.Post, OvlUrl);
+            req.Headers.TryAddWithoutValidation("X-CD-Ver", Ver);
+            req.Content = new StringContent(JsonSerializer.Serialize(new { cmd, id }), Encoding.UTF8, "application/json");
+            using var r = await Http.SendAsync(req);
             var txt = await r.Content.ReadAsStringAsync();
-            if (IsDisposed || ovl == null || ovl.IsDisposed) return r.IsSuccessStatusCode;
+            if (IsDisposed || ovl == null || ovl.IsDisposed || ovlTestOn) return r.IsSuccessStatusCode;
+            int sc = (int)r.StatusCode;
             if (r.IsSuccessStatusCode)
             {
-                ok = true;
+                if (pairStale) { pairStale = false; SyncSideStatus(); }
                 var parsed = JsonNode.Parse(txt);
                 lock (deckLock) ovlData = parsed;
-                if (cmd is "prev" or "replan" && ovlData?["active"] is JsonObject actC)
+                if (cmd is "prev" or "replan" && parsed?["active"] is JsonObject actC)
                 {
                     string aidC = FlightNav.JStr(actC["id"]);
                     int stepC = FlightNav.JInt(actC["step"]);
                     visitTracker.RewindTo(aidC, stepC);
                     autostepDone.RemoveWhere(dk => dk.Item1 == aidC && dk.Item2 >= stepC);
                 }
+                bool web = JBool(parsed?["web"]);
+                NoteWebAlive(web);
                 Beep(Sound.On);
                 if (cmd == "replan")
                 {
-                    bool web = (bool?)ovlData?["web"] ?? false;
                     ovlNote = web ? T("ov_replan_wait") : T("ov_replan_web");
-                    long rev = 0; try { rev = ovlData?["rev"]?.GetValue<long>() ?? 0; } catch { }
+                    long rev = 0; try { rev = parsed?["rev"]?.GetValue<long>() ?? 0; } catch { }
                     ovlNoteRev = rev; ovlNoteUntil = DateTime.Now.AddSeconds(web ? 20 : 8);
                 }
-                ovl.SetData(ovlData, cmd == "replan" ? ovlNote : null);
+                ovl.SetData(parsed, cmd == "replan" ? ovlNote : null);
+                ok = true;
             }
             else
             {
+                if (sc == 404) { pairStale = true; SyncSideStatus(); }
                 string errMsg = null;
-                try { errMsg = (string)JsonNode.Parse(txt)?["error"]; } catch { }
-                Log(T("ov_cmd_fail", errMsg ?? ((int)r.StatusCode).ToString()));
+                try { errMsg = FlightNav.JStr(JsonNode.Parse(txt)?["error"], null); } catch { }
+                Log(T("ov_cmd_fail", !string.IsNullOrEmpty(errMsg) ? errMsg : sc.ToString()));
             }
         }
-        catch (Exception ex) { Log(T("ov_cmd_fail", ex.Message)); }
+        catch (Exception ex) { if (!IsDisposed) Log(T("ov_cmd_fail", ex.Message)); }
         nextOvl = DateTime.Now.AddSeconds(3);
         return ok;
     }
@@ -1878,36 +2000,83 @@ class MainForm : Form
 
     async Task SendTrades(List<JsonObject> list)
     {
-        if (list == null || list.Count == 0) return;
-        string localLoc = list.Select(t => FlightNav.JStr(t["loc"])).LastOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
+        if (list == null || list.Count == 0 || IsDisposed) return;
+        string localLoc = list.Select(t => FlightNav.JStr(t?["loc"])).LastOrDefault(s => !string.IsNullOrEmpty(s)) ?? "";
         MarkCurrentStopTraded(localLoc);
         if (!CodeRe.IsMatch(cfg.Code) || !cfg.Url.StartsWith("http")) return;
         glogBusy = true;
         try
         {
-            foreach (var t in list) Log(T("gl_out", T((string)t["kind"] == "buy" ? "gl_buy" : "gl_sell"), (double)t["qty"], Math.Round((double)t["price"]), (string)t["loc"]));
-            var arr = new JsonArray(); foreach (var t in list) arr.Add(t.DeepClone());
-            var body = new JsonObject { ["pair"] = cfg.Code, ["trades"] = arr };
-            using var c = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-            using var r = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/trade", c);
-            var txt = await r.Content.ReadAsStringAsync();
-            int sc = (int)r.StatusCode;
-            JsonNode j = null; try { j = JsonNode.Parse(txt); } catch { }
-            if (sc == 404) { pairStale = true; SyncSideStatus(); Log(T("gl_fail", (string)j?["error"] ?? "404")); return; }
-            if (sc == 429 || sc >= 500) { glog?.Requeue(list); Log(T("gl_fail", sc.ToString())); return; }
-            if (!r.IsSuccessStatusCode) { Log(T("gl_fail", (string)j?["error"] ?? sc.ToString())); return; }
-            string lastSt = "";
-            foreach (var x in j?["results"] as JsonArray ?? new JsonArray())
+            foreach (var t in list)
             {
-                var st = ((string)x?["station"] ?? "").Split(" > ").LastOrDefault() ?? "";
-                if (!string.IsNullOrEmpty(st)) lastSt = st;
-                Log(T("gl_ok", (string)x?["item"], (string)x?["action"] == "SELLS" ? T("gl_buy") : T("gl_sell"), Math.Round((double?)x?["price"] ?? 0), st));
+                if (t == null) continue;
+                Log(T("gl_out",
+                    T(FlightNav.JStr(t["kind"]) == "buy" ? "gl_buy" : "gl_sell"),
+                    FlightNav.JDbl(t["qty"]),
+                    Math.Round(FlightNav.JDbl(t["price"])),
+                    FlightNav.JStr(t["loc"])));
             }
-            if (!string.IsNullOrEmpty(lastSt)) MarkCurrentStopTraded(lastSt);
-            Beep(Sound.Success); Notify(T("gl_notify"));
-            if (!((bool?)j?["web"] ?? false)) Log(T("gl_web"));
+            var arr = new JsonArray(); foreach (var t in list) if (t != null) arr.Add(t.DeepClone());
+            var body = new JsonObject { ["pair"] = cfg.Code, ["ver"] = Ver, ["trades"] = arr };
+
+            int sc;
+            bool ok;
+            string txt;
+            try
+            {
+                using var c = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+                using var r = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/trade", c);
+                sc = (int)r.StatusCode;
+                ok = r.IsSuccessStatusCode;
+                txt = await r.Content.ReadAsStringAsync();
+            }
+            catch (Exception ex)
+            {
+                lock (glogLock) glog?.Requeue(list);
+                if (!IsDisposed) Log(T("gl_fail", ex.Message));
+                return;
+            }
+
+            if (IsDisposed) return;
+
+            JsonNode j = null; try { j = JsonNode.Parse(txt); } catch { }
+            if (sc == 404) { pairStale = true; SyncSideStatus(); Log(T("gl_fail", FlightNav.JStr(j?["error"], "404"))); return; }
+            if (sc == 429)
+            {
+                nextWebCheck = DateTime.Now.AddSeconds(60);
+                rateLimitUntil = nextWebCheck;
+                lock (glogLock) glog?.Requeue(list);
+                Log(T("gl_fail", "429"));
+                return;
+            }
+            if (sc >= 500) { lock (glogLock) glog?.Requeue(list); Log(T("gl_fail", sc.ToString())); return; }
+            if (!ok) { Log(T("gl_fail", FlightNav.JStr(j?["error"], sc.ToString()))); return; }
+
+            if (pairStale) { pairStale = false; SyncSideStatus(); }
+            try
+            {
+                string lastSt = "";
+                if (j?["results"] is JsonArray resArr)
+                {
+                    foreach (var x in resArr)
+                    {
+                        var st = FlightNav.JStr(x?["station"]).Split(" > ").LastOrDefault() ?? "";
+                        if (!string.IsNullOrEmpty(st)) lastSt = st;
+                        Log(T("gl_ok",
+                            FlightNav.JStr(x?["item"]),
+                            FlightNav.JStr(x?["action"]) == "SELLS" ? T("gl_buy") : T("gl_sell"),
+                            Math.Round(FlightNav.JDbl(x?["price"])),
+                            st));
+                    }
+                }
+                if (!string.IsNullOrEmpty(lastSt)) MarkCurrentStopTraded(lastSt);
+                Beep(Sound.Success); Notify(T("gl_notify"));
+                bool web = JBool(j?["web"]);
+                NoteWebAlive(web);
+                if (!web) Log(T("gl_web"));
+            }
+            catch (Exception ex) { Log(T("err", ex.Message)); }
         }
-        catch (Exception ex) { glog?.Requeue(list); Log(T("gl_fail", ex.Message)); }
         finally { glogBusy = false; }
     }
 
@@ -1915,7 +2084,7 @@ class MainForm : Form
     {
         if (ovlAllowed == a || IsDisposed) return;
         ovlAllowed = a;
-        ApplyOvl(); SetupTray();
+        ApplyOvl();
     }
 
     void SetOvlLocked(bool on)
@@ -1923,10 +2092,10 @@ class MainForm : Form
         cfg.OvlLocked = on;
         cfg.Save();
         if (cOvlLock != null && !cOvlLock.IsDisposed && cOvlLock.Checked != on) { loading = true; cOvlLock.Checked = on; loading = false; }
+        if (miOvlLock != null && !miOvlLock.IsDisposed) miOvlLock.Checked = on;
         ovl?.SetLocked(on);
         SyncModuleTiles();
         UpdateOvlPreview();
-        SetupTray();
     }
 
     void ResetOverlayPosition()
@@ -1942,10 +2111,24 @@ class MainForm : Form
     static int ZoneKeyToIdx(string z) => z switch { "top_left" => 1, "mid_left" => 2, "bot_right" => 3, "uw_left" => 4, "uw_right" => 5, "custom" => 6, _ => 0 };
     static string ZoneIdxToKey(int i) => i switch { 1 => "top_left", 2 => "mid_left", 3 => "bot_right", 4 => "uw_left", 5 => "uw_right", 6 => "custom", _ => "mid_right" };
 
+    static bool IsStarCitizenProcess(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == 0) return false;
+            using var p = Process.GetProcessById((int)pid);
+            return string.Equals(p.ProcessName, "StarCitizen", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     static IntPtr FindStarCitizenWindow()
     {
         var h = FindWindow("CryENGINE", null);
-        if (h != IntPtr.Zero && GetWindowRect(h, out var r) && (r.Right - r.Left) >= 320 && (r.Bottom - r.Top) >= 200)
+        if (h != IntPtr.Zero && IsWindowVisible(h) && !IsIconic(h) && IsStarCitizenProcess(h)
+            && GetWindowRect(h, out var r) && (r.Right - r.Left) >= 320 && (r.Bottom - r.Top) >= 200)
             return h;
         try
         {
@@ -1954,7 +2137,8 @@ class MainForm : Form
                 try
                 {
                     var mh = p.MainWindowHandle;
-                    if (mh != IntPtr.Zero && GetWindowRect(mh, out var r2) && (r2.Right - r2.Left) >= 320 && (r2.Bottom - r2.Top) >= 200)
+                    if (mh != IntPtr.Zero && IsWindowVisible(mh) && !IsIconic(mh)
+                        && GetWindowRect(mh, out var r2) && (r2.Right - r2.Left) >= 320 && (r2.Bottom - r2.Top) >= 200)
                         return mh;
                 }
                 finally { p.Dispose(); }
@@ -1991,20 +2175,22 @@ class MainForm : Form
             ovl.Location = new Point(cx, cy);
             return;
         }
-        // Helm-safe margins (S(68) horizontal clears helmet pitch ladder, S(52) vertical, Mid-Right >= 40% clears SC 5.0 mission tracker)
-        int mx = S(68), my = S(52);
-        int midY = g.Top + Math.Max(S(390), (int)Math.Round(g.Height * 0.40));
+        // Helm-safe margins scaled by overlay DPI (68 horizontal clears helmet pitch ladder, 52 vertical, Mid-Right >= 40% clears SC 5.0 mission tracker)
+        float ok = (ovl.IsHandleCreated ? ovl.DeviceDpi : DeviceDpi) / 96f;
+        int OS(float v) => (int)Math.Round(v * ok);
+        int mx = OS(68), my = OS(52);
+        int midY = g.Top + Math.Max(OS(390), (int)Math.Round(g.Height * 0.40));
         if (midY + wh + my > g.Bottom) midY = Math.Max(g.Top + my, g.Bottom - wh - my);
-        int midLeftY = g.Top + Math.Max(S(240), (int)Math.Round(g.Height * 0.34));
+        int midLeftY = g.Top + Math.Max(OS(240), (int)Math.Round(g.Height * 0.34));
         if (midLeftY + wh + my > g.Bottom) midLeftY = Math.Max(g.Top + my, g.Bottom - wh - my);
-        int botY = Math.Max(g.Top + my, g.Bottom - wh - Math.Max(S(56), (int)Math.Round(g.Height * 0.05)));
+        int botY = Math.Max(g.Top + my, g.Bottom - wh - Math.Max(OS(56), (int)Math.Round(g.Height * 0.05)));
         Point pt = cfg.OvlZone switch
         {
             "top_left" => new Point(g.Left + mx, g.Top + my),
             "mid_left" => new Point(g.Left + mx, midLeftY),
             "bot_right" => new Point(g.Right - ww - mx, botY),
-            "uw_left" => new Point(g.Left + S(76), g.Top + Math.Max(my, (g.Height - wh) / 2)),
-            "uw_right" => new Point(g.Right - ww - S(76), g.Top + Math.Max(my, (g.Height - wh) / 2)),
+            "uw_left" => new Point(g.Left + OS(76), g.Top + Math.Max(my, (g.Height - wh) / 2)),
+            "uw_right" => new Point(g.Right - ww - OS(76), g.Top + Math.Max(my, (g.Height - wh) / 2)),
             _ => new Point(g.Right - ww - mx, midY),
         };
         ovl.Location = pt;
@@ -2164,13 +2350,17 @@ class MainForm : Form
     {
         if (cmd == "scan")
         {
-            try { BeginInvoke(new Action(() => { if (!running) StartScanner(); if (running) _ = Scan(false); })); } catch { }
+            if (IsDisposed || !IsHandleCreated) return "{\"ok\":false}";
+            try { BeginInvoke(new Action(() => { if (IsDisposed) return; if (!running) StartScanner(); if (running) _ = Scan(false); })); }
+            catch { return "{\"ok\":false}"; }
             return "{\"ok\":true,\"msg\":\"Scan\"}";
         }
         if (cmd is "prev" or "next" or "recalc")
         {
+            if (IsDisposed || !IsHandleCreated) return "{\"ok\":false}";
             string oc = cmd == "recalc" ? "replan" : cmd;
-            try { BeginInvoke(new Action(() => _ = OvlCmd(oc, null))); } catch { }
+            try { BeginInvoke(new Action(() => { if (!IsDisposed) _ = OvlCmd(oc, null); })); }
+            catch { return "{\"ok\":false}"; }
             return "{\"ok\":true}";
         }
         if (cmd == "loss")
@@ -2194,6 +2384,8 @@ class MainForm : Form
         if (IsDisposed || ovl == null || ovl.IsDisposed) return;
         bool show = cfg.Overlay;
         if (cOvl != null && !cOvl.IsDisposed && cOvl.Checked != cfg.Overlay) { loading = true; cOvl.Checked = cfg.Overlay; loading = false; }
+        if (miOvl != null && !miOvl.IsDisposed) miOvl.Checked = cfg.Overlay;
+        if (miOvlLock != null && !miOvlLock.IsDisposed) miOvlLock.Checked = cfg.OvlLocked;
         if (show && !ovlTestOn)
         {
             PositionOverlay();
@@ -2202,7 +2394,6 @@ class MainForm : Form
         }
         ovl.SetLocked(cfg.OvlLocked);
         ovl.SetUserVisible(show);
-        SetupTray();
     }
 
     void ApplyTelemetryConf()
@@ -2225,9 +2416,12 @@ class MainForm : Form
         SetBadge(telBadge, txt, kind);
         SetBadge(ovTelBadge, txt, kind);
         if (lModTelSub != null && !lModTelSub.IsDisposed)
-            lModTelSub.Text = telStatus == "live" && latestTel != null
+        {
+            string subTxt = telStatus == "live" && latestTel != null
                 ? string.Join(" · ", new[] { latestTel.Ship, latestTel.Loc }.Where(x => !string.IsNullOrEmpty(x))) is { Length: > 0 } s ? s : T("tel_st_live")
                 : T("mod_tel_idle");
+            if (lModTelSub.Text != subTxt) lModTelSub.Text = subTxt;
+        }
     }
 
     void CheckAudioCopilot(TelemetryState st)
@@ -2252,13 +2446,15 @@ class MainForm : Form
         lastLocSaved = (st.Ship, st.Loc);
         lock (deckLock)
         {
-            cfg.ShipLocs ??= new();
-            cfg.ShipLocs.RemoveAll(x => string.Equals(x.Ship, st.Ship, StringComparison.OrdinalIgnoreCase));
             int scu = 0;
             if (ovlData?["cargoMap"] is JsonObject cm && string.Equals(FlightNav.JStr(cm["ship"]), st.Ship, StringComparison.OrdinalIgnoreCase))
                 scu = FlightNav.JInt(cm["used"]);
-            cfg.ShipLocs.Insert(0, new ShipLocEntry { Ship = st.Ship, Loc = st.Loc, Sys = st.System ?? "", Scu = scu, Time = DateTime.Now.ToString("HH:mm") });
-            if (cfg.ShipLocs.Count > 8) cfg.ShipLocs.RemoveRange(8, cfg.ShipLocs.Count - 8);
+            var nextList = (cfg.ShipLocs ?? new())
+                .Where(x => !string.Equals(x.Ship, st.Ship, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            nextList.Insert(0, new ShipLocEntry { Ship = st.Ship, Loc = st.Loc, Sys = st.System ?? "", Scu = scu, Time = DateTime.Now.ToString("HH:mm") });
+            if (nextList.Count > 8) nextList.RemoveRange(8, nextList.Count - 8);
+            cfg.ShipLocs = nextList;
         }
         cfg.Save();
     }
@@ -2297,9 +2493,13 @@ class MainForm : Form
         if (IsDisposed) return;
         if (!cfg.TelOn) st = null;
         lock (deckLock) latestTel = st;
-        if (!ovlTestOn) ovl?.SetTelemetry(st);
-        SyncTelBadge();
-        if (st == null || !st.InGame) return;
+        if (!ovlTestOn && ovl != null && !ovl.IsDisposed) ovl.SetTelemetry(st);
+        if (Visible && WindowState != FormWindowState.Minimized) SyncTelBadge();
+        if (st == null || !st.InGame)
+        {
+            lock (deckLock) hadCargoAboard = false;
+            return;
+        }
         CheckAudioCopilot(st);
         RecordShipBreadcrumb(st);
         UpdateLedger(st);
@@ -2309,7 +2509,7 @@ class MainForm : Form
         {
             string aid = FlightNav.JStr(act["id"]);
             int step = Math.Clamp(FlightNav.JInt(act["step"]), 0, stops.Count - 1);
-            if (aid != autostepRoute) { autostepRoute = aid; autostepDone.Clear(); autostepBusy.Clear(); visitTracker.Reset(aid); }
+            if (aid != autostepRoute) { autostepRoute = aid; autostepDone.Clear(); autostepBusy.Clear(); autostepRetryMs.Clear(); visitTracker.Reset(aid); }
             visitTracker.Update(aid, stops, step, st);
 
             if (cfg.TelAutoStep && !string.IsNullOrEmpty(aid) && step < stops.Count - 1)
@@ -2321,7 +2521,9 @@ class MainForm : Form
                 bool landedAtNext = (!st.InShip || st.Landed == true) && !string.IsNullOrEmpty(nxtName) && !string.IsNullOrEmpty(st.Loc) && sysOk && TelemetryClient.NormLocMatch(st.Loc, nxtName);
                 bool departedCur = visitTracker.IsDeparted(aid, step);
                 var key = (aid, step);
-                if ((landedAtNext || departedCur) && !autostepDone.Contains(key) && autostepBusy.Add(key))
+                long nowMs = Environment.TickCount64;
+                bool retryCooling = autostepRetryMs.TryGetValue(key, out long retryAfter) && nowMs < retryAfter;
+                if ((landedAtNext || departedCur) && !retryCooling && !autostepDone.Contains(key) && autostepBusy.Add(key))
                     _ = AdvanceStopAsync(key, nxtName);
             }
         }
@@ -2334,9 +2536,18 @@ class MainForm : Form
         {
             if (await OvlCmd("next", null))
             {
+                autostepRetryMs.Remove(key);
                 autostepDone.Add(key);
                 Log(T("tel_autostep_log", nxtName));
             }
+            else
+            {
+                autostepRetryMs[key] = Environment.TickCount64 + 8000;
+            }
+        }
+        catch
+        {
+            autostepRetryMs[key] = Environment.TickCount64 + 8000;
         }
         finally { autostepBusy.Remove(key); }
     }
@@ -2357,7 +2568,18 @@ class MainForm : Form
         {
             using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
             using var resp = await Http.PostAsync($"{cfg.Url.TrimEnd('/')}/api/pair/{cfg.Code}/telemetry", content);
-            if ((int)resp.StatusCode == 404 && !IsDisposed) { pairStale = true; SyncSideStatus(); }
+            if (IsDisposed) return;
+            if ((int)resp.StatusCode == 404) { pairStale = true; SyncSideStatus(); }
+            else if (resp.IsSuccessStatusCode)
+            {
+                if (pairStale) { pairStale = false; SyncSideStatus(); }
+                var txt = await resp.Content.ReadAsStringAsync();
+                if (!IsDisposed)
+                {
+                    JsonNode j = null; try { j = JsonNode.Parse(txt); } catch { }
+                    NoteWebAlive(JBool(j?["web"]));
+                }
+            }
         }
         catch { }
         finally { telPosting = false; }
@@ -2376,7 +2598,10 @@ class MainForm : Form
             foreach (var n in arr) if (n is JsonObject o) queue.Add(o);
             while (queue.Count > 40) queue.RemoveAt(0);
         }
-        catch { }
+        catch
+        {
+            try { if (File.Exists(PendingFile)) File.Copy(PendingFile, PendingFile + ".bak", true); } catch { }
+        }
     }
 
     void SavePendingQueue()
@@ -2396,15 +2621,44 @@ class MainForm : Form
 
     async Task<bool> Ping()
     {
-        lastWebCheck = DateTime.Now;
+        if (pingBusy || IsDisposed || !CodeRe.IsMatch(cfg.Code) || !cfg.Url.StartsWith("http")) return false;
+        pingBusy = true;
+        nextWebCheck = DateTime.Now.AddSeconds(10);
         try
         {
             using var c = new StringContent(JsonSerializer.Serialize(new { pair = cfg.Code, ver = Ver }), Encoding.UTF8, "application/json");
             using var r = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/ping", c);
-            var j = JsonNode.Parse(await r.Content.ReadAsStringAsync());
-            return r.IsSuccessStatusCode && ((bool?)j?["web"] ?? false);
+            int sc = (int)r.StatusCode;
+            if (sc == 429)
+            {
+                nextWebCheck = DateTime.Now.AddSeconds(60);
+                rateLimitUntil = nextWebCheck;
+                if (!rateWaitLogged) { rateWaitLogged = true; if (!IsDisposed) Log(T("rate_wait")); }
+                return false;
+            }
+            if (sc == 404)
+            {
+                if (!IsDisposed) { pairStale = true; SyncSideStatus(); }
+                return false;
+            }
+            var txt = await r.Content.ReadAsStringAsync();
+            JsonNode j = null; try { j = JsonNode.Parse(txt); } catch { }
+            if (r.IsSuccessStatusCode)
+            {
+                rateWaitLogged = false;
+                if (!IsDisposed && pairStale) { pairStale = false; SyncSideStatus(); }
+                bool web = JBool(j?["web"]);
+                if (web)
+                {
+                    lastWebTrueUtc = DateTime.UtcNow;
+                    if (!IsDisposed && queue.Count > 0 && !flushing && DateTime.Now >= rateLimitUntil) _ = Flush();
+                }
+                return web;
+            }
+            return false;
         }
         catch { return false; }
+        finally { pingBusy = false; }
     }
 
     void OpenSite()
@@ -2458,20 +2712,21 @@ class MainForm : Form
     async Task Flush()
     {
         if (flushing || queue.Count == 0 || IsDisposed) return;
+        if (!CodeRe.IsMatch(cfg.Code) || !cfg.Url.StartsWith("http")) return;
         flushing = true;
+        nextWebCheck = DateTime.Now.AddSeconds(10);
         try
         {
-            if (!await Ping()) return;
+            if ((DateTime.UtcNow - lastWebTrueUtc).TotalSeconds >= 12 && !await Ping()) return;
             int sent = 0;
             while (queue.Count > 0 && !IsDisposed)
             {
                 var body = queue[0];
                 string qPair = FlightNav.JStr(body["pair"]);
-                if (!string.IsNullOrEmpty(qPair) && !string.Equals(qPair, cfg.Code, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(qPair, cfg.Code, StringComparison.OrdinalIgnoreCase))
                 {
-                    queue.Remove(body);
+                    body["pair"] = cfg.Code;
                     SavePendingQueue();
-                    continue;
                 }
                 bool ok = false;
                 int code = 0;
@@ -2480,9 +2735,25 @@ class MainForm : Form
                     using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
                     using var resp = await Http.PostAsync(cfg.Url.TrimEnd('/') + "/api/pair/scan", content);
                     code = (int)resp.StatusCode;
-                    if (code == 404) { pairStale = true; SyncSideStatus(); }
-                    if (code == 429 || code >= 500) break;
+                    if (code == 404 || code == 401 || code == 403)
+                    {
+                        if (code == 404) { pairStale = true; SyncSideStatus(); }
+                        break;
+                    }
+                    if (code == 429)
+                    {
+                        nextWebCheck = DateTime.Now.AddSeconds(60);
+                        rateLimitUntil = nextWebCheck;
+                        if (!rateWaitLogged) { rateWaitLogged = true; Log(T("rate_wait")); }
+                        break;
+                    }
+                    if (code >= 500) break;
                     ok = resp.IsSuccessStatusCode;
+                    if (ok)
+                    {
+                        rateWaitLogged = false;
+                        if (pairStale) { pairStale = false; SyncSideStatus(); }
+                    }
                 }
                 catch { break; }
                 queue.Remove(body);
@@ -2500,6 +2771,7 @@ class MainForm : Form
             if (queue.Count == 0)
             {
                 if (running) ShowRunning();
+                else SetState(T("stopped"), T("stopped_sub"), "idle");
                 if (popped)
                 {
                     popped = false;
@@ -2516,7 +2788,8 @@ class MainForm : Form
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
@@ -2526,12 +2799,8 @@ class MainForm : Form
         try
         {
             var h = GetForegroundWindow();
-            if (h == IntPtr.Zero) return false;
-            var cls = new StringBuilder(64);
-            if (GetClassName(h, cls, cls.Capacity) > 0 && cls.ToString().Equals("CryENGINE", StringComparison.OrdinalIgnoreCase)) return true;
-            var sb = new StringBuilder(128);
-            int len = GetWindowText(h, sb, sb.Capacity);
-            return len > 0 && sb.ToString().StartsWith("Star Citizen", StringComparison.OrdinalIgnoreCase);
+            if (h == IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h)) return false;
+            return IsStarCitizenProcess(h);
         }
         catch { return false; }
     }
@@ -2674,39 +2943,61 @@ class MainForm : Form
             for (int i = 0; i < (pre == null && PaddleOcr.LoadError != null ? (auto ? 1 : 2) : 0); i++)
             {
                 await Task.Delay(350);
-                if (GetForegroundWindow() != fg) break;
+                if (IsDisposed || GetForegroundWindow() != fg) break;
+                Bitmap extra = null;
                 try
                 {
-                    var extra = TakeShot();
+                    extra = TakeShot();
                     if (hdrStatus == "hdr")
                     {
                         var (normExtra, stExtra) = await Task.Run(() => PrepareOcrBitmap(extra));
-                        if (normExtra != null && !ReferenceEquals(normExtra, extra)) { extra.Dispose(); shots.Add(normExtra); }
-                        else if (stExtra != "black") shots.Add(extra);
-                        else extra.Dispose();
+                        if (normExtra != null && !ReferenceEquals(normExtra, extra)) { extra.Dispose(); extra = null; shots.Add(normExtra); }
+                        else if (stExtra != "black") { shots.Add(extra); extra = null; }
+                        else { extra.Dispose(); extra = null; }
                     }
-                    else shots.Add(extra);
+                    else { shots.Add(extra); extra = null; }
                 }
-                catch { break; }
+                catch { extra?.Dispose(); break; }
             }
             JsonObject ocr;
-            try { ocr = await Task.Run(() => { var oldP = Thread.CurrentThread.Priority; try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; return Ocr.Run(shots).GetAwaiter().GetResult(); } finally { Thread.CurrentThread.Priority = oldP; } }); }
+            try
+            {
+                ocr = await Task.Run(async () =>
+                {
+                    var oldP = Thread.CurrentThread.Priority;
+                    try
+                    {
+                        Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                        var task = Ocr.Run(shots);
+                        Thread.CurrentThread.Priority = oldP;
+                        return await task;
+                    }
+                    finally { try { Thread.CurrentThread.Priority = oldP; } catch { } }
+                });
+            }
             catch (Exception ex) { Log(T("ocr_err", ex.Message)); if (!auto) SetState(T("ocr_fail"), ex.Message, "bad"); return; }
             finally { foreach (var s in shots.Skip(1)) s.Dispose(); }
 
+            if (IsDisposed) return;
+
             if (auto)
             {
-                var txt = string.Join(" ", ocr["passes"].AsArray().SelectMany(p => p["lines"].AsArray().Select(l => (string)l["t"])));
+                var passes = ocr?["passes"] as JsonArray;
+                var txt = passes == null ? "" : string.Join(" ", passes
+                    .SelectMany(p => (p?["lines"] as JsonArray ?? new JsonArray()).Select(l => FlightNav.JStr(l?["t"]))));
                 if (!TerminalWords.IsMatch(txt)) return;
             }
 
             var img = await Task.Run(() => Jpeg64(bmp));
+            if (IsDisposed) return;
             var body = new JsonObject { ["pair"] = cfg.Code, ["ver"] = Ver, ["lang"] = Lang.Code, ["auto"] = auto, ["ocr"] = ocr, ["image"] = img, ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
             if (queue.Count > 0 || !await Ping())
             {
-                Enqueue(body);
+                if (!auto) Enqueue(body);
+                if (queue.Count > 0 && !flushing && DateTime.Now >= nextWebCheck) _ = Flush();
                 return;
             }
+            if (IsDisposed) return;
             bool respOk = false;
             int respCode = 0;
             string raw;
@@ -2726,8 +3017,18 @@ class MainForm : Form
                 return;
             }
 
+            if (IsDisposed) return;
             if (respCode == 404) { pairStale = true; SyncSideStatus(); }
-            if ((respCode == 429 || respCode >= 500) && !auto) { Enqueue(body); return; }
+            else if (respOk && pairStale) { pairStale = false; SyncSideStatus(); }
+            if (respCode == 429)
+            {
+                nextWebCheck = DateTime.Now.AddSeconds(60);
+                rateLimitUntil = nextWebCheck;
+                if (!rateWaitLogged) { rateWaitLogged = true; Log(T("rate_wait")); }
+                if (!auto) Enqueue(body);
+                return;
+            }
+            if (respCode >= 500 && !auto) { Enqueue(body); return; }
 
             JsonNode r = null; try { r = JsonNode.Parse(raw); } catch { }
             int rows = 0; try { rows = (int?)r?["rows"] ?? 0; } catch { }
@@ -2753,7 +3054,11 @@ class MainForm : Form
         {
             hdrBmp?.Dispose();
             busy = false;
-            if (!IsDisposed)
+            if (IsDisposed)
+            {
+                while (backlog.Count > 0) { try { backlog.Dequeue().Dispose(); } catch { } }
+            }
+            else
             {
                 if (running && !auto && stateTitle == T("reading")) ShowRunning();
                 if (backlog.Count > 0) { var nx = backlog.Dequeue(); _ = Scan(false, nx); }

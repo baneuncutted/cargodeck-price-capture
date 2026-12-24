@@ -136,6 +136,7 @@ static class Lang
         ["q_notify"] = ("Scan gespeichert. Öffne Cargo Deck im Browser, dann wird er hochgeladen.", "Scan stored. Open Cargo Deck in your browser, then it gets uploaded.", "Scan enregistré. Ouvre Cargo Deck dans ton navigateur pour l'envoyer."),
         ["q_sent"] = ("{0} gespeicherte Scans hochgeladen, prüf sie auf der Website", "{0} stored scans uploaded, check them on the website", "{0} scans enregistrés envoyés, vérifie sur le site"),
         ["q_open"] = ("Website öffnen", "Open website", "Ouvrir le site"),
+        ["rate_wait"] = ("Zu viele Anfragen, warte 60 Sekunden vor dem nächsten Upload", "Too many requests, waiting 60 seconds before next upload", "Trop de requêtes, pause de 60 secondes avant le prochain envoi"),
 
         ["ov_active"] = ("Aktive Route", "Active route", "Route active"),
         ["ov_pins"] = ("Angepinnte Routen", "Pinned routes", "Routes épinglées"),

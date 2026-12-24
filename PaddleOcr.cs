@@ -39,6 +39,7 @@ sealed class PaddleOcr : IDisposable
     public static volatile string LoadError;
 
     readonly object _runLock = new();
+    volatile bool _disposed;
     CachedRoi? _lastRoi;
 
     public static bool IsAvailable
@@ -70,16 +71,23 @@ sealed class PaddleOcr : IDisposable
     readonly string[] _chars;
     readonly int[] _allowIdx;
 
+    static PaddleOcr GetLocked()
+    {
+        if (_inst != null) { _lastUsedTicks = Environment.TickCount64; return _inst; }
+        if (LoadError != null) return null;
+        try { _inst = new PaddleOcr(Res("det.onnx"), Res("rec.onnx"), System.Text.Encoding.UTF8.GetString(Res("dict.txt"))); _lastUsedTicks = Environment.TickCount64; }
+        catch (Exception e) { LoadError = e.Message; }
+        return _inst;
+    }
+
+    public static void WarmUp()
+    {
+        lock (Lock) { GetLocked(); }
+    }
+
     public static PaddleOcr Get()
     {
-        lock (Lock)
-        {
-            if (_inst != null) { _lastUsedTicks = Environment.TickCount64; return _inst; }
-            if (LoadError != null) return null;
-            try { _inst = new PaddleOcr(Res("det.onnx"), Res("rec.onnx"), System.Text.Encoding.UTF8.GetString(Res("dict.txt"))); _lastUsedTicks = Environment.TickCount64; }
-            catch (Exception e) { LoadError = e.Message; }
-            return _inst;
-        }
+        lock (Lock) { return GetLocked(); }
     }
 
     // Nach 180s ohne Scan Modelle wieder entladen (nur wenn gerade kein Read() aktiv ist!)
@@ -102,19 +110,18 @@ sealed class PaddleOcr : IDisposable
         PaddleOcr p;
         lock (Lock)
         {
-            if (_inst == null)
-            {
-                if (LoadError != null) return null;
-                try { _inst = new PaddleOcr(Res("det.onnx"), Res("rec.onnx"), System.Text.Encoding.UTF8.GetString(Res("dict.txt"))); }
-                catch (Exception e) { LoadError = e.Message; return null; }
-            }
-            p = _inst;
+            p = GetLocked();
+            if (p == null) return null;
             _activeReads++;
             _lastUsedTicks = Environment.TickCount64;
         }
         try
         {
-            lock (p._runLock) return p.ReadCore(img);
+            lock (p._runLock)
+            {
+                if (p._disposed) return null;
+                return p.ReadCore(img);
+            }
         }
         finally
         {
@@ -126,6 +133,8 @@ sealed class PaddleOcr : IDisposable
     {
         lock (_runLock)
         {
+            if (_disposed) return;
+            _disposed = true;
             try { _det?.Dispose(); } catch { }
             try { _rec?.Dispose(); } catch { }
         }
@@ -598,10 +607,15 @@ sealed class PaddleOcr : IDisposable
 
     public JsonObject Read(PaddleImage img)
     {
+        if (_disposed) return null;
         lock (Lock) { _activeReads++; _lastUsedTicks = Environment.TickCount64; }
         try
         {
-            lock (_runLock) return ReadCore(img);
+            lock (_runLock)
+            {
+                if (_disposed) return null;
+                return ReadCore(img);
+            }
         }
         finally
         {

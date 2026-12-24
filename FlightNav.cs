@@ -62,7 +62,8 @@ class StopVisitTracker
         aid ??= "";
         lock (sync)
         {
-            if (aid != routeId) { routeId = aid; stops.Clear(); }
+            routeId = aid;
+            stops.Clear();
         }
     }
 
@@ -140,7 +141,8 @@ class StopVisitTracker
             else rec.FootLastMs = null;
 
             bool ready = rec.TradeOk || rec.OnFootSecs >= OnFootMinSecs;
-            if (ready && inShip && landed != true)
+            bool notLanded = landed != true && (landed == false || speedMs >= 25f || ph == "qt");
+            if (ready && inShip && notLanded)
             {
                 bool gearUp = gear is 1 or 4;
                 bool airborneNoGear = gear == 0 && (
@@ -170,9 +172,10 @@ static class FlightNav
     static readonly Regex ShopSfxRe = new(@"\s+(?:tdd|admin|trade\s*&?\s*dev.*|cargo\s+center|galleria)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex WsRe = new(@"\s+", RegexOptions.Compiled);
     static readonly Regex ParenSysRe = new(@"\((stanton|pyro|nyx)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    static readonly Regex SysGwStripRe = new(@"\b(?:stanton|pyro|nyx)\s+(?:gateway|jump\s*point)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex SysGwStripRe = new(@"\b(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?\s+(?:gateway|jump\s*point)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    static readonly Regex ContractDestRe = new(@".*\b(?:to|at|from|in|near|above)\s+([A-Z0-9][^\n\r.;!?]{2,56})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex ContractDestToRe = new(@".*?\bto\s+([A-Z0-9][^\n\r.;!?]{2,56})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex ContractDestRe = new(@".*?\b(?:to|at|from|in|near|above)\s+([A-Z0-9][^\n\r.;!?]{2,56})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex ContractLeafRe = new(@"(?:\s+(?:on|near|at|in|around|above)\s+|,\s*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex ContractProgRe = new(@"\s*\(\s*\d+\s*/\s*\d+[^)]*\)\s*$", RegexOptions.Compiled);
     static readonly Regex ContractSplitRe = new(@"\s*(?:[.;!?]+\s+|\band\s+then\s+|\bthen\s+|\band\s+(?=(?:deliver|drop\s*off|unload|sell|collect|pick\s*up|retrieve|load)))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -180,7 +183,7 @@ static class FlightNav
     static readonly Regex ContractDelivRe = new(@"\b(?:deliver|drop\s*off|unload|sell|abgeben|liefern|entladen|livrer)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     static readonly Regex ScSurfaceRe = new(@"\b(mining|outpost|farm|facility|depot|bunker|shelter|settlement|salvage|scrapyard|research|shubin|rayari|brio|reclamation|scrap|mine|sm[o0]-\d|hdms|lorville|area\s*18|new\s+babbage|orison|levski|ashland|rustville|shepherd|bueno|chawla|jackson|sacren|sunset|golden\s+riviera|bloodshot|last\s+landings|picker'?s|gray\s+gardens|canard|dunboro|rappel|zephyr|fallow\s+field|arid\s+reach|windfall|frostbite|astor|kabir|kinder|ostler|prophet|rough\s+landing|scarper|seer|stag'?s\s+rut|yang|blackrock|bullock|carver|frigid|goner|narena|the\s+yard|wreck\s+site)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    static readonly Regex ScStationLocRe = new(@"\b(station|point|gateway|rest\s*stop|port\s+tressler|port\s+olisar|tressler|seraphim|everus|baijini|grim\s*hex|ruin|checkmate|orbituary|patch\s*city|starlight|gaslight|dudley|endgame|rod'?s|megumi|rat'?s\s*nest|cru-l\d|hur-l\d|arc-l\d|mic-l\d)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex ScStationLocRe = new(@"\b(station|jump\s*point|lagrange\s*point|gateway|rest\s*stop|port\s+tressler|port\s+olisar|tressler|seraphim|everus|baijini|grim\s*hex|ruin|checkmate|orbituary|patch\s*city|starlight|gaslight|dudley|endgame|rod'?s|megumi|rat'?s\s*nest|cru-l\d|hur-l\d|arc-l\d|mic-l\d)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex ScAutoLoadRe = new(@"\b(station|point|gateway|rest\s*stop|port\s+tressler|port\s+olisar|tressler|seraphim|everus|baijini|grim\s*hex|levski|area\s*18|lorville|new\s+babbage|orison|ruin\s+station|checkmate|orbituary|patch\s*city|starlight|gaslight|dudley|endgame|rod'?s|megumi|rat'?s\s*nest|cru-l\d|hur-l\d|arc-l\d|mic-l\d|tdd|admin|hangar)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex ScNoAutoLoadRe = new(@"\b(mining|outpost|salvage|scrapyard|farm|hydroponics|research|depot|bunker|shelter|aid\s+shelter|settlement|breakers|reclamation|sm[o0]-\d|hdms-|shubin|arccorp\s+mining|rayari|hickes|deakins|kudre|bountiful|gallete|terra\s+mills|picker'?s|ashland|sacren|shepherd|bueno|canard|jackson'?s|seers|chawla|sunset|rustville)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -420,7 +423,8 @@ static class FlightNav
             var deliv = clauses.Where(x => ContractDelivRe.IsMatch(x)).ToList();
             chosen = deliv.Count > 0 ? deliv[^1] : clauses[^1];
         }
-        var m = ContractDestRe.Match(chosen);
+        var m = ContractDestToRe.Match(chosen);
+        if (!m.Success) m = ContractDestRe.Match(chosen);
         string dest = m.Success ? ContractProgRe.Replace(m.Groups[1].Value, "").Trim(' ', '.', ',', '!', '?') : "";
         string leaf = !string.IsNullOrEmpty(dest) ? ContractLeafRe.Split(dest, 2)[0].Trim(' ', '.', ',', '!', '?') : "";
         string act = ContractDelivRe.IsMatch(chosen) ? "deliver" : ContractLoadRe.IsMatch(chosen) ? "load" : "";
@@ -489,7 +493,7 @@ static class FlightNav
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, u + "/api/data");
-                req.Headers.UserAgent.ParseAdd("CargoDeckPriceCapture/1.14.0");
+                req.Headers.UserAgent.ParseAdd("CargoDeckPriceCapture/1.14.1");
                 using var resp = await DataHttp.SendAsync(req);
                 if (!resp.IsSuccessStatusCode) return;
                 var txt = await resp.Content.ReadAsStringAsync();
@@ -657,7 +661,7 @@ static class FlightNav
         if (!string.IsNullOrEmpty(nxtNm) && !string.IsNullOrEmpty(locCur) && sysOkNxt && TelemetryClient.NormLocMatch(locCur, nxtNm))
             return step + 1;
         if (!string.IsNullOrEmpty(curSys) && !string.IsNullOrEmpty(nxtSys) && !string.IsNullOrEmpty(curStopSys) && curSys == nxtSys && curSys != curStopSys)
-            if (step > 0 || (visitTracker != null && visitTracker.HasVisitedOrTraded(aid, step)))
+            if (visitTracker != null && visitTracker.HasVisitedOrTraded(aid, step))
                 return step + 1;
         if (visitTracker != null && visitTracker.IsDeparted(aid, step))
             return step + 1;
@@ -707,7 +711,7 @@ static class FlightNav
         string qtState = tel?.QtState ?? "off";
         bool inShip = tel?.InShip == true;
         bool landed = tel?.Landed == true;
-        bool isStationLoc = ScStationLocRe.IsMatch(locCur);
+        bool isStationLoc = ScStationLocRe.IsMatch(locCur) && !ScSurfaceRe.IsMatch(locCur);
         bool inAtmo = (tel?.InAtmo == true) || (!isStationLoc && tel?.AltM != null && tel.AltM.Value < 22000f && inShip);
         bool needOrbitUp = inShip && !isStationLoc && (inAtmo || (landed && ScSurfaceRe.IsMatch(locCur)));
 

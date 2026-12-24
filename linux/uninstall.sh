@@ -28,7 +28,7 @@ run_as_user(){
     if command -v sudo >/dev/null 2>&1; then
       sudo -u "$TARGET_USER" -H env HOME="$TARGET_HOME" XDG_DATA_HOME="$DATA_HOME" XDG_CONFIG_HOME="$CONFIG_HOME" XDG_RUNTIME_DIR="/run/user/$TARGET_UID" "$@"
     else
-      su -s /bin/sh "$TARGET_USER" -c 'export HOME="$1" XDG_DATA_HOME="$2" XDG_CONFIG_HOME="$3"; shift 3; exec "$@"' _ "$TARGET_HOME" "$DATA_HOME" "$CONFIG_HOME" "$@"
+      su -s /bin/sh -c 'export HOME="$1" XDG_DATA_HOME="$2" XDG_CONFIG_HOME="$3"; shift 3; exec "$@"' -- "$TARGET_USER" _ "$TARGET_HOME" "$DATA_HOME" "$CONFIG_HOME" "$@"
     fi
   else
     "$@"

@@ -1,0 +1,20 @@
+## Deutsch
+- Scan Warteschlange stabilisiert: ruhiger 10 Sekunden Takt, klare Pause bei Server Limit und automatischer Upload auch direkt nach Neustart
+- Auto Scans blockieren nicht mehr das Spiel bei geschlossener Website und gespeicherte Scans bleiben bei Code Wechsel erhalten
+- Star Citizen 5.0 Telemetrie und Navigation geschärft: 18 Monde in Ortsprüfung, 0 FPS Server Ausfall, stabiler Server Status und echte Ziel Erkennung
+- 3D Frachtraum und Hull Ladeplan korrigiert: getrennte Ringe und Bays ohne Überlappen, echte Kisten Farben und zuverlässiger Reset im Flight Deck
+- Stabilität und Sicherheit verbessert: sauberes Beenden, strengere Fenster und Update Prüfung, OLED Schutz ohne Flackern und Linux Zen HUD Fix
+
+## English
+- Scan queue stabilized: calmer 10 second retry timing, clear server limit backoff and automatic upload right after restart
+- Auto scans no longer pop up over the game when the website is closed and stored scans stay intact when updating your pairing code
+- Star Citizen 5.0 telemetry and navigation improved: all 18 moons excluded from false matches, 0 FPS outage alerts, steadier server health and cleaner destination matching
+- 3D cargo grid and Hull load plan fixed: separated rings and bays without overlap, per block colors and working camera reset in Flight Deck
+- Stability and security hardened: clean shutdown, stricter game window and update URL checks, steady OLED idle dim and Linux Zen HUD crash fix
+
+## Français
+- File de scans stabilisée : intervalle calme de 10 secondes, pause claire sur limite serveur et envoi automatique dès le redémarrage
+- Les scans auto ne passent plus devant le jeu quand le site est fermé et les scans enregistrés restent conservés lors d un changement de code
+- Télémétrie et navigation Star Citizen 5.0 améliorées : 18 lunes filtrées, alerte serveur 0 FPS, état serveur stable et destinations exactes
+- Plan de chargement 3D et Hull corrigé : anneaux et baies séparés sans chevauchement, couleurs par bloc et réinitialisation fiable du Flight Deck
+- Stabilité et sécurité renforcées : arrêt propre, contrôle strict de la fenêtre de jeu et des URL de mise à jour, mode OLED stable et correctif Zen HUD Linux

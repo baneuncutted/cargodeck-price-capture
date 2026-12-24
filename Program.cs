@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 
@@ -13,6 +14,36 @@ static class Program
     public static readonly int WM_SHOWME = RegisterWindowMessage("CargoDeckScanner_ShowMe");
     public static readonly int WM_SCAN = RegisterWindowMessage("CargoDeckScanner_ScanNow");
     static readonly IntPtr HWND_BROADCAST = new(0xFFFF);
+
+    static bool NotifyRunningInstance(int msg)
+    {
+        if (msg == 0) return false;
+        bool sawHandle = false;
+        try
+        {
+            using var me = Process.GetCurrentProcess();
+            foreach (var p in Process.GetProcessesByName(me.ProcessName))
+            {
+                try
+                {
+                    if (p.Id == me.Id) continue;
+                    var h = p.MainWindowHandle;
+                    if (h != IntPtr.Zero)
+                    {
+                        sawHandle = true;
+                        if (PostMessage(h, msg, IntPtr.Zero, IntPtr.Zero))
+                            return true;
+                    }
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+        }
+        catch { }
+        if (sawHandle) return false;
+        try { return PostMessage(HWND_BROADCAST, msg, IntPtr.Zero, IntPtr.Zero); }
+        catch { return false; }
+    }
 
     [STAThread]
     static int Main(string[] args)
@@ -45,11 +76,11 @@ static class Program
         // CLI-Auslöser --scan für Stream Deck / Windows-Tastenkürzel (analog Linux --scan)
         if (args.Contains("--scan"))
         {
-            try { if (WM_SCAN != 0) PostMessage(HWND_BROADCAST, WM_SCAN, IntPtr.Zero, IntPtr.Zero); } catch { }
+            NotifyRunningInstance(WM_SCAN);
             return 0;
         }
         Lang.Code = Config.Load().Lang;
-        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.14.0";
+        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.14.1";
         using var mutex = new Mutex(true, "CargoDeckScanner_single", out bool first);
         if (!first && !args.Contains("--ui-shot"))
         {
@@ -62,8 +93,7 @@ static class Program
         if (!first && !args.Contains("--ui-shot"))
         {
             // Laufende Instanz (auch aus dem Infobereich) direkt in den Vordergrund holen statt starrer Meldung
-            bool sent = false;
-            try { if (WM_SHOWME != 0) sent = PostMessage(HWND_BROADCAST, WM_SHOWME, IntPtr.Zero, IntPtr.Zero); } catch { }
+            bool sent = NotifyRunningInstance(WM_SHOWME);
             if (!sent) MessageBox.Show(Lang.T("already"), "SC CargoDeck Capture");
             return 0;
         }

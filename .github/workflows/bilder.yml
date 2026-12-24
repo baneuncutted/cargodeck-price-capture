@@ -27,7 +27,7 @@ jobs:
           foreach ($l in 'de','en','fr') {
             foreach ($p in 0,1,2,3,4,5,8,9) {
               # Beispielcode und feste Tasten (F9/F10 auf dem US-Runner), sonst zeigt die App immer die Anleitung
-              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.14.0'; ScanKey = 'F9'; AutoKey = 'F10'; ScanVk = 120; AutoVk = 121 } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
+              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.14.1'; ScanKey = 'F9'; AutoKey = 'F10'; ScanVk = 120; AutoVk = 121 } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
               $sub = if ($p -eq 8) { "bilder/check" } else { "bilder/store" }
               $out = Join-Path $PWD "$sub/$l-$p.png"
               $x = Start-Process $exe -ArgumentList '--page',$p,'--ui-shot',"`"$out`"" -PassThru

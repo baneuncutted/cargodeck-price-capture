@@ -13,23 +13,29 @@ namespace CargoDeckScanner;
 // Liefert das gleiche Format wie der alte ocr.ps1, damit der Server es versteht.
 static class Ocr
 {
+    static readonly object EngineLock = new();
     static OcrEngine _engine;
 
     static OcrEngine Engine()
     {
-        if (_engine != null) return _engine;
-        var en = new Windows.Globalization.Language("en-US");
-        _engine = OcrEngine.IsLanguageSupported(en) ? OcrEngine.TryCreateFromLanguage(en) : OcrEngine.TryCreateFromUserProfileLanguages();
-        if (_engine == null)
+        lock (EngineLock)
         {
-            var msg = Lang.Code == "fr"
-                ? "Reconnaissance de texte Windows introuvable. Installe une langue avec OCR dans Windows (par exemple Anglais)."
-                : Lang.Code == "en"
-                    ? "Windows OCR engine not found. Install a language with OCR in Windows Settings (for example English)."
-                    : "Keine Windows Texterkennung gefunden. In Windows unter Sprache eine Sprache mit Texterkennung installieren, zum Beispiel Englisch.";
-            throw new Exception(msg);
+            if (_engine != null) return _engine;
+            var en = new Windows.Globalization.Language("en-US");
+            var created = (OcrEngine.IsLanguageSupported(en) ? OcrEngine.TryCreateFromLanguage(en) : null)
+                ?? OcrEngine.TryCreateFromUserProfileLanguages();
+            if (created == null)
+            {
+                var msg = Lang.Code == "fr"
+                    ? "Reconnaissance de texte Windows introuvable. Installe une langue avec OCR dans Windows (par exemple Anglais)."
+                    : Lang.Code == "en"
+                        ? "Windows OCR engine not found. Install a language with OCR in Windows Settings (for example English)."
+                        : "Keine Windows Texterkennung gefunden. In Windows unter Sprache eine Sprache mit Texterkennung installieren, zum Beispiel Englisch.";
+                throw new Exception(msg);
+            }
+            _engine = created;
+            return _engine;
         }
-        return _engine;
     }
 
     // Max: hellster Farbkanal statt Grau. Rote und orange Schrift (Pyro Terminals) wird in Grau viel zu dunkel.

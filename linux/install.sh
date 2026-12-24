@@ -47,7 +47,7 @@ run_as_user(){
     if command -v sudo >/dev/null 2>&1; then
       sudo -u "$TARGET_USER" -H env HOME="$TARGET_HOME" XDG_DATA_HOME="$DATA_HOME" XDG_CONFIG_HOME="$CONFIG_HOME" XDG_RUNTIME_DIR="/run/user/$TARGET_UID" "$@"
     else
-      su -s /bin/sh "$TARGET_USER" -c 'export HOME="$1" XDG_DATA_HOME="$2" XDG_CONFIG_HOME="$3"; shift 3; exec "$@"' _ "$TARGET_HOME" "$DATA_HOME" "$CONFIG_HOME" "$@"
+      su -s /bin/sh -c 'export HOME="$1" XDG_DATA_HOME="$2" XDG_CONFIG_HOME="$3"; shift 3; exec "$@"' -- "$TARGET_USER" _ "$TARGET_HOME" "$DATA_HOME" "$CONFIG_HOME" "$@"
     fi
   else
     "$@"
@@ -100,8 +100,8 @@ if [ "$IMMUTABLE_OS" -eq 0 ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; the
 fi
 
 pipu(){
-  run_as_user python3 -m pip install --user "$@" 2>/dev/null \
-    || run_as_user python3 -m pip install --user --break-system-packages "$@" 2>/dev/null
+  run_as_user env -u VIRTUAL_ENV python3 -m pip install --user "$@" 2>/dev/null \
+    || run_as_user env -u VIRTUAL_ENV python3 -m pip install --user --break-system-packages "$@" 2>/dev/null
 }
 
 # Bildverarbeitung (Pillow)
@@ -213,9 +213,11 @@ done
 
 cp cargodeck-scanner.png "$ICON_PATH"
 
+DEST_PY="$DEST/cargodeck-scanner.py"
+DEST_SH="'${DEST_PY//\'/\'\\\'\'}'"
 cat > "$BIN/$APP" <<EOF
 #!/bin/sh
-exec python3 "$DEST/cargodeck-scanner.py" "\$@"
+exec python3 $DEST_SH "\$@"
 EOF
 chmod 0755 "$BIN/$APP" "$DEST/cargodeck-scanner.py"
 [ -f "$DEST/uninstall.sh" ] && chmod 0755 "$DEST/uninstall.sh"

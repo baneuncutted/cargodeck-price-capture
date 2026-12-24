@@ -119,14 +119,16 @@ class Config
                 var raw = File.ReadAllText(FilePath);
                 var c = JsonSerializer.Deserialize<Config>(raw) ?? new Config();
                 c.Url = (c.Url ?? "").Trim().TrimEnd('/');
-                if (string.IsNullOrWhiteSpace(c.Url) || c.Url.Equals("https://cargodeck.onrender.com", StringComparison.OrdinalIgnoreCase))
-                    c.Url = "https://sccargodeck.com";
                 if (c.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(c.Url, UriKind.Absolute, out var cu))
                 {
                     var ch = (cu.Host ?? "").ToLowerInvariant();
                     if (ch != "127.0.0.1" && ch != "localhost" && ch != "::1")
                         c.Url = "https://" + c.Url[7..];
                 }
+                if (string.IsNullOrWhiteSpace(c.Url)
+                    || c.Url.Equals("https://cargodeck.onrender.com", StringComparison.OrdinalIgnoreCase)
+                    || c.Url.Equals("https://www.sccargodeck.com", StringComparison.OrdinalIgnoreCase))
+                    c.Url = "https://sccargodeck.com";
                 if (!c.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !c.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
                     c.Url = "https://sccargodeck.com";
                 c.Code = CleanCodeRe.Replace((c.Code ?? "").ToUpperInvariant(), "");

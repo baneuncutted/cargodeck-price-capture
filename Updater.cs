@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,7 +30,7 @@ static class Updater
     const long MaxDownloadBytes = 250L * 1024 * 1024;
     static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(15) };
     static readonly Regex ExeNameRe = new(@"^CargoDeck(PriceCapture|Scanner).*\.exe$", RegexOptions.IgnoreCase);
-    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.14.0";
+    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.14.1";
 
     static Updater()
     {
@@ -40,7 +42,7 @@ static class Updater
         string cur = url;
         for (int hop = 0; hop < 6; hop++)
         {
-            if (!IsTrustedDownloadUrl(cur)) throw new InvalidOperationException("Untrusted download URL");
+            if (!IsTrustedDownloadUrl(cur, allowCdn: hop > 0)) throw new InvalidOperationException("Untrusted download URL");
             using var req = new HttpRequestMessage(HttpMethod.Get, cur);
             if (acceptJson) req.Headers.Accept.ParseAdd("application/json");
             var res = await client.SendAsync(req, opt);
@@ -57,16 +59,23 @@ static class Updater
         throw new InvalidOperationException("Too many redirects");
     }
 
-    public static bool IsTrustedDownloadUrl(string url)
+    public static bool IsTrustedDownloadUrl(string url, bool allowCdn = false)
     {
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
         if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
         var host = (uri.Host ?? "").ToLowerInvariant();
-        return host == "github.com"
-            || host == "api.github.com"
-            || host.EndsWith(".githubusercontent.com")
-            || host == "sccargodeck.com"
-            || host.EndsWith(".sccargodeck.com");
+        var path = (uri.AbsolutePath ?? "").ToLowerInvariant();
+        var repo = GithubRepo.ToLowerInvariant();
+        if (host == "github.com")
+            return path.StartsWith($"/{repo}/releases/download/", StringComparison.Ordinal);
+        if (host == "api.github.com")
+            return path.StartsWith($"/repos/{repo}/releases/", StringComparison.Ordinal);
+        if (host is "sccargodeck.com" or "www.sccargodeck.com")
+            return true;
+        if (allowCdn && host is "objects.githubusercontent.com" or "release-assets.githubusercontent.com")
+            return true;
+        return false;
     }
 
     public static List<string> DefaultWhatsNew(string lang) => lang switch
@@ -96,15 +105,16 @@ static class Updater
 
     public static string CleanVer(string raw)
     {
-        var m = Regex.Match(raw ?? "", @"(\d+\.\d+(?:\.\d+)?)");
+        var m = Regex.Match(raw ?? "", @"(\d+\.\d+(?:\.\d+){0,2})");
         return m.Success ? m.Groups[1].Value : "";
     }
 
-    public static (int, int, int) VerTuple(string raw)
+    public static (int, int, int, int) VerTuple(string raw)
     {
-        var m = Regex.Match(raw ?? "", @"(\d+)\.(\d+)(?:\.(\d+))?");
-        if (!m.Success) return (0, 0, 0);
-        return (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0);
+        var m = Regex.Match(raw ?? "", @"(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?");
+        if (!m.Success) return (0, 0, 0, 0);
+        static int ParsePart(Group g) => g.Success && int.TryParse(g.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : 0;
+        return (ParsePart(m.Groups[1]), ParsePart(m.Groups[2]), ParsePart(m.Groups[3]), ParsePart(m.Groups[4]));
     }
 
     public static bool VerGt(string a, string b)
@@ -113,7 +123,8 @@ static class Updater
         var y = VerTuple(b);
         if (x.Item1 != y.Item1) return x.Item1 > y.Item1;
         if (x.Item2 != y.Item2) return x.Item2 > y.Item2;
-        return x.Item3 > y.Item3;
+        if (x.Item3 != y.Item3) return x.Item3 > y.Item3;
+        return x.Item4 > y.Item4;
     }
 
     public static List<string> ParseReleaseNotes(string body, string lang = "de")
@@ -190,7 +201,7 @@ static class Updater
                             assets.Add(new ReleaseAsset { Name = nm, Url = dl, Size = sz });
                     }
                 }
-                if (assets.Count == 0 && !isGh) continue;
+                if (!isGh && !assets.Any(a => a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))) continue;
                 return new ReleaseInfo
                 {
                     Ver = ver,
@@ -324,8 +335,23 @@ static class Updater
         var self = Path.GetFullPath(Environment.ProcessPath ?? throw new InvalidOperationException("Process path unknown"));
         var dir = Path.GetDirectoryName(self);
         if (string.IsNullOrEmpty(dir)) throw new InvalidOperationException("Install directory unknown");
-        var tmpExe = Path.Combine(dir, "CargoDeckPriceCapture.new.exe");
-        if (File.Exists(tmpExe)) try { File.Delete(tmpExe); } catch { }
+
+        bool dirWritable = false;
+        try
+        {
+            var probe = Path.Combine(dir, $".cd-write-test-{Guid.NewGuid():N}.tmp");
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            try { File.Delete(probe); } catch { }
+            dirWritable = true;
+        }
+        catch (UnauthorizedAccessException) { dirWritable = false; }
+        catch (IOException) { dirWritable = false; }
+
+        string updId = Guid.NewGuid().ToString("N");
+        var tmpExe = dirWritable
+            ? Path.Combine(dir, "CargoDeckPriceCapture.new.exe")
+            : Path.Combine(Path.GetTempPath(), $"cargodeck-upd-{updId}.exe");
+        if (dirWritable && File.Exists(tmpExe)) try { File.Delete(tmpExe); } catch { }
 
         string actualHash;
         try
@@ -341,7 +367,8 @@ static class Updater
                 int lastPct = -1;
                 using var sha = SHA256.Create();
                 using var src = await res.Content.ReadAsStreamAsync();
-                using (var dst = new FileStream(tmpExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+                var dlMode = dirWritable ? FileMode.Create : FileMode.CreateNew;
+                using (var dst = new FileStream(tmpExe, dlMode, FileAccess.Write, FileShare.None, 65536, true))
                 {
                     var buf = new byte[65536];
                     int n;
@@ -400,18 +427,41 @@ static class Updater
 
         // Zielname immer sauber "CargoDeckPriceCapture.exe" im selben Ordner
         var targetExe = Path.Combine(dir, "CargoDeckPriceCapture.exe");
-        var psPath = Path.Combine(Path.GetTempPath(), $"cargodeck-upd-{Environment.ProcessId}.ps1");
-        static string PsEsc(string s) => "'" + (s ?? "").Replace("'", "''") + "'";
-        var argsList = wasRunning ? "'--restart','--updated','--run'" : "'--restart','--updated'";
+        var psPath = Path.Combine(Path.GetTempPath(), $"cargodeck-upd-{updId}.ps1");
+        var cfgPath = psPath + ".json";
+        var argsVal = wasRunning ? "--restart --updated --run" : "--restart --updated";
+        bool hasOldAppx = false;
+        if (!Packaged.IsPackaged)
+        {
+            try
+            {
+                var pkgRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages");
+                hasOldAppx = Directory.Exists(pkgRoot) && Directory.EnumerateDirectories(pkgRoot, "*CargoDeck*").Any();
+            }
+            catch { }
+        }
+
+        // Paths and args are passed via environment variables (normal) or companion JSON (elevated runas), never interpolated into PS source.
         var ps = new StringBuilder();
         ps.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
-        ps.AppendLine($"$pid0 = {Environment.ProcessId}");
-        ps.AppendLine($"$self = {PsEsc(self)}");
-        ps.AppendLine($"$newExe = {PsEsc(tmpExe)}");
-        ps.AppendLine($"$target = {PsEsc(targetExe)}");
+        ps.AppendLine("$cfgPath = $MyInvocation.MyCommand.Path + '.json'");
+        ps.AppendLine("if (-not [string]::IsNullOrEmpty($env:CD_UPD_SRC)) {");
+        ps.AppendLine("  $newExe = $env:CD_UPD_SRC");
+        ps.AppendLine("  $target = $env:CD_UPD_DST");
+        ps.AppendLine("  $self = if (-not [string]::IsNullOrEmpty($env:CD_UPD_SELF)) { $env:CD_UPD_SELF } else { $target }");
+        ps.AppendLine("  $argStr = $env:CD_UPD_ARGS");
+        ps.AppendLine("  $pid0 = [int]$env:CD_UPD_PID");
+        ps.AppendLine("} elseif (Test-Path -LiteralPath $cfgPath) {");
+        ps.AppendLine("  $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json");
+        ps.AppendLine("  $newExe = [string]$cfg.src");
+        ps.AppendLine("  $target = [string]$cfg.dst");
+        ps.AppendLine("  $self = if (-not [string]::IsNullOrEmpty([string]$cfg.self)) { [string]$cfg.self } else { $target }");
+        ps.AppendLine("  $argStr = [string]$cfg.args");
+        ps.AppendLine("  $pid0 = [int]$cfg.pid");
+        ps.AppendLine("} else { exit 1 }");
+        ps.AppendLine("$argArr = @($argStr -split '\\s+' | Where-Object { $_ })");
         ps.AppendLine("for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $pid0)) { break }; Start-Sleep -Milliseconds 250 }");
-        if (!Packaged.IsPackaged && Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages"))
-            && Directory.EnumerateDirectories(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages"), "*CargoDeck*").Any())
+        if (hasOldAppx)
             ps.AppendLine("Get-AppxPackage -Name '*CargoDeck*' | Remove-AppxPackage");
         ps.AppendLine("$moved = $false");
         ps.AppendLine("for ($i = 0; $i -lt 30; $i++) {");
@@ -424,18 +474,75 @@ static class Updater
         ps.AppendLine("    }");
         ps.AppendLine("  } catch { Start-Sleep -Milliseconds 300 }");
         ps.AppendLine("}");
-        ps.AppendLine($"if ($moved) {{ Start-Process -FilePath $target -ArgumentList @({argsList}) }} elseif (Test-Path -LiteralPath $newExe) {{ Start-Process -FilePath $newExe -ArgumentList @({argsList}) }}");
+        ps.AppendLine("if ($moved) { Start-Process -FilePath $target -ArgumentList $argArr } elseif (Test-Path -LiteralPath $newExe) { Start-Process -FilePath $newExe -ArgumentList $argArr }");
+        ps.AppendLine("if (Test-Path -LiteralPath $cfgPath) { Remove-Item -LiteralPath $cfgPath -Force }");
         ps.AppendLine("Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force");
-        File.WriteAllText(psPath, ps.ToString(), new UTF8Encoding(false));
 
-        var psi = new ProcessStartInfo("powershell.exe",
-            $"-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{psPath}\"")
+        var utf8NoBom = new UTF8Encoding(false);
+        using (var fs = new FileStream(psPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var sw = new StreamWriter(fs, utf8NoBom))
+            sw.Write(ps.ToString());
+
+        if (dirWritable)
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-        };
-        Process.Start(psi);
+            var psi = new ProcessStartInfo("powershell.exe",
+                $"-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{psPath}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+            psi.Environment["CD_UPD_SRC"] = tmpExe;
+            psi.Environment["CD_UPD_DST"] = targetExe;
+            psi.Environment["CD_UPD_SELF"] = self;
+            psi.Environment["CD_UPD_ARGS"] = argsVal;
+            psi.Environment["CD_UPD_PID"] = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
+            try { using var p = Process.Start(psi); }
+            catch
+            {
+                try { if (File.Exists(psPath)) File.Delete(psPath); } catch { }
+                try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                throw;
+            }
+        }
+        else
+        {
+            // UseShellExecute=true (required for Verb="runas") forbids psi.Environment; pass params via private GUID JSON file.
+            var cfgJson = new JsonObject
+            {
+                ["src"] = tmpExe,
+                ["dst"] = targetExe,
+                ["self"] = self,
+                ["args"] = argsVal,
+                ["pid"] = Environment.ProcessId,
+            }.ToJsonString();
+            using (var fs = new FileStream(cfgPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var sw = new StreamWriter(fs, utf8NoBom))
+                sw.Write(cfgJson);
+
+            var psi = new ProcessStartInfo("powershell.exe",
+                $"-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{psPath}\"")
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+            try { using var p = Process.Start(psi); }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+            {
+                try { if (File.Exists(cfgPath)) File.Delete(cfgPath); } catch { }
+                try { if (File.Exists(psPath)) File.Delete(psPath); } catch { }
+                try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                throw new InvalidOperationException("Administrator permission required to update in this folder (UAC cancelled).");
+            }
+            catch
+            {
+                try { if (File.Exists(cfgPath)) File.Delete(cfgPath); } catch { }
+                try { if (File.Exists(psPath)) File.Delete(psPath); } catch { }
+                try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                throw;
+            }
+        }
     }
 
     static string ExtractExpectedSha256(string text, string fileName)
@@ -444,7 +551,7 @@ static class Updater
         string single = null, singleLine = null;
         int hashCount = 0;
         var fnRx = !string.IsNullOrEmpty(fileName)
-            ? new Regex(@"(^|[\s*])" + Regex.Escape(fileName) + @"(\s|$)", RegexOptions.IgnoreCase)
+            ? new Regex(@"(^|[\s*/\\])" + Regex.Escape(fileName) + @"(\s|$)", RegexOptions.IgnoreCase)
             : null;
         foreach (var rawLine in text.Replace("\r\n", "\n").Split('\n'))
         {

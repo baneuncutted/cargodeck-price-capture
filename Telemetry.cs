@@ -94,6 +94,7 @@ class ServerHealthTracker
 {
     string tier = "";
     string cand = "";
+    int candDir;
     long candSinceMs;
     string shard = "";
     long graceUntilMs;
@@ -103,7 +104,7 @@ class ServerHealthTracker
 
     public void Reset()
     {
-        tier = ""; cand = ""; candSinceMs = 0; shard = ""; graceUntilMs = 0; prevQt = 0;
+        tier = ""; cand = ""; candDir = 0; candSinceMs = 0; shard = ""; graceUntilMs = 0; prevQt = 0;
         hitchSamples.Clear(); HasDebug = false;
     }
 
@@ -111,8 +112,6 @@ class ServerHealthTracker
 
     public string Update(bool hasDebug, float? serverFps, int? serverHitches, float? lossPct, string shardName, int qtState)
     {
-        if (!hasDebug || !serverFps.HasValue) return HasDebug ? tier : "";
-        HasDebug = true;
         long now = Environment.TickCount64;
         if ((!string.IsNullOrEmpty(shardName) && !string.IsNullOrEmpty(shard) && shardName != shard) || (prevQt == 4 && qtState != 4))
         {
@@ -121,9 +120,11 @@ class ServerHealthTracker
         }
         if (!string.IsNullOrEmpty(shardName)) shard = shardName;
         prevQt = qtState;
+        if (!hasDebug || !serverFps.HasValue) return HasDebug ? tier : "";
+        HasDebug = true;
         if (now < graceUntilMs && !string.IsNullOrEmpty(tier))
         {
-            cand = tier; candSinceMs = now;
+            cand = tier; candDir = 0; candSinceMs = now;
             return tier;
         }
 
@@ -141,23 +142,25 @@ class ServerHealthTracker
         }
         string raw = (fps < 8f || hitch10s >= 5 || loss >= 3f) ? "red"
             : (fps < 15f || hitch10s >= 2 || loss >= 1f) ? "amber" : "green";
-        if (string.IsNullOrEmpty(tier)) { tier = raw; cand = raw; candSinceMs = now; return tier; }
-        if (raw == tier) { cand = raw; candSinceMs = now; return tier; }
+        if (string.IsNullOrEmpty(tier)) { tier = raw; cand = raw; candDir = 0; candSinceMs = now; return tier; }
+        if (raw == tier) { cand = raw; candDir = 0; candSinceMs = now; return tier; }
         if (Rank(raw) < Rank(tier))
         {
             if (raw == "green" && (fps < 16.5f || loss > 0.7f || hitch10s > 0))
             {
                 if (tier == "red") raw = "amber";
-                else { cand = tier; candSinceMs = now; return tier; }
+                else { cand = tier; candDir = 0; candSinceMs = now; return tier; }
             }
             if (raw == "amber" && (fps < 9.5f || loss > 2.5f || hitch10s >= 4))
             {
-                cand = tier; candSinceMs = now; return tier;
+                cand = tier; candDir = 0; candSinceMs = now; return tier;
             }
         }
-        if (raw != cand) { cand = raw; candSinceMs = now; return tier; }
-        long need = Rank(raw) > Rank(tier) ? 3000 : 10000;
-        if (now - candSinceMs >= need) tier = raw;
+        int dir = Rank(raw) > Rank(tier) ? 1 : -1;
+        if (dir != candDir) { cand = raw; candDir = dir; candSinceMs = now; return tier; }
+        cand = raw;
+        long need = dir > 0 ? 3000 : 10000;
+        if (now - candSinceMs >= need) { tier = cand; candDir = 0; candSinceMs = now; }
         return tier;
     }
 }
@@ -170,11 +173,20 @@ class TelemetryClient : IDisposable
     static readonly Regex LocSfxRe = new(@"\b(?:tdd|cbd|admin|terminal|trade|office|division|galleria|plaza)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex GrimAliasRe = new(@"green\s+imperial\s+housing\s+exchange", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex LocParenSysRe = new(@"\((stanton|pyro|nyx)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    static readonly Regex SysGwStripRe = new(@"\b(?:stanton|pyro|nyx)\s+(?:gateway|jump\s*point)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex LocParenSuffixRe = new(@"\s*\([^)]*\)", RegexOptions.Compiled);
+    static readonly Regex SysGwStripRe = new(@"\b(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?\s+(?:gateway|jump\s*point)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex NyxWordRe = new(@"\bnyx\b", RegexOptions.Compiled);
     static readonly HashSet<string> BareBodies = new(StringComparer.Ordinal)
     {
         "stanton", "pyro", "nyx", "arccorp", "crusader", "hurston", "microtech",
         "terminus", "bloom", "monox", "delamar", "orbit", "space", "system", "station",
+        "daymar", "cellin", "yela", "lyria", "wala", "arial", "aberdeen", "magda", "ita",
+        "calliope", "clio", "euterpe", "ignis", "vatra", "adir", "fairo", "fuego", "vuur",
+        "pyro i", "pyro ii", "pyro iii", "pyro iv", "pyro v", "pyro vi",
+        "pyro 1", "pyro 2", "pyro 3", "pyro 4", "pyro 5", "pyro 6",
+        "nyx i", "nyx ii", "nyx iii", "nyx 1", "nyx 2", "nyx 3",
+        "pyroi", "pyroii", "pyroiii", "pyroiv", "pyrov", "pyrovi",
+        "nyxi", "nyxii", "nyxiii",
     };
 
     readonly object gate = new();
@@ -284,6 +296,8 @@ class TelemetryClient : IDisposable
     static string CleanLocLeaf(string s)
     {
         var leaf = (s ?? "").Split('>').LastOrDefault() ?? "";
+        var stripped = LocParenSuffixRe.Replace(leaf, " ");
+        if (!string.IsNullOrWhiteSpace(stripped)) leaf = stripped;
         leaf = GrimAliasRe.Replace(leaf, "grim hex");
         leaf = LocSfxRe.Replace(leaf, " ");
         return LocCleanRe.Replace(leaf.ToLowerInvariant(), " ").Trim();
@@ -355,13 +369,13 @@ class TelemetryClient : IDisposable
             if (st.PingMs.HasValue) o["pingMs"] = st.PingMs.Value;
             if (st.LossPct.HasValue) o["lossPct"] = Math.Round(st.LossPct.Value, 1);
             if (!string.IsNullOrEmpty(st.Shard)) o["shard"] = st.Shard;
-            if (st.SpeedMs.HasValue) o["speedMs"] = (int)Math.Round(st.SpeedMs.Value);
-            if (st.AltM.HasValue) o["altM"] = (int)Math.Round(st.AltM.Value);
+            if (st.SpeedMs.HasValue && float.IsFinite(st.SpeedMs.Value)) o["speedMs"] = SafeInt(st.SpeedMs.Value);
+            if (st.AltM.HasValue && float.IsFinite(st.AltM.Value)) o["altM"] = SafeInt(st.AltM.Value);
             if (st.H2Pct.HasValue) o["h2Pct"] = st.H2Pct.Value;
             if (st.QtPct.HasValue) o["qtPct"] = st.QtPct.Value;
             if (!string.IsNullOrEmpty(st.QtDest)) o["qtDest"] = st.QtDest;
-            if (st.QtEta.HasValue) o["qtEta"] = (int)Math.Round(st.QtEta.Value);
-            if (st.QtDistM.HasValue) o["qtDistM"] = (long)Math.Round(st.QtDistM.Value);
+            if (st.QtEta.HasValue && float.IsFinite(st.QtEta.Value)) o["qtEta"] = SafeInt(st.QtEta.Value);
+            if (st.QtDistM.HasValue && double.IsFinite(st.QtDistM.Value)) o["qtDistM"] = SafeLong(st.QtDistM.Value);
             any = true;
         }
         if (cfg.TelSyncSession && st.SessionProfit.HasValue) { o["sessionProfit"] = st.SessionProfit.Value; any = true; }
@@ -385,6 +399,9 @@ class TelemetryClient : IDisposable
         return any ? o : null;
     }
 
+    static int SafeInt(double v) => double.IsFinite(v) ? (int)Math.Clamp(Math.Round(v), (double)int.MinValue, (double)int.MaxValue) : 0;
+    static long SafeLong(double v) => double.IsFinite(v) ? (long)Math.Clamp(Math.Round(v), -9_000_000_000_000_000_000d, 9_000_000_000_000_000_000d) : 0L;
+
     public void Configure(bool isEnabled, string passphrase, string address = "127.0.0.1:2942")
     {
         var cleanPass = ValidatePassphrase(passphrase);
@@ -402,6 +419,7 @@ class TelemetryClient : IDisposable
             if (changed)
             {
                 oldSession = sessionCts;
+                sessionCts = null;
             }
             if (!isEnabled)
             {
@@ -409,13 +427,16 @@ class TelemetryClient : IDisposable
             }
             else if (worker == null || worker.IsCompleted)
             {
-                stopCts?.Dispose();
+                try { stopCts?.Dispose(); } catch { }
                 stopCts = new CancellationTokenSource();
                 var tok = stopCts.Token;
                 worker = Task.Run(() => LoopAsync(tok));
             }
         }
-        try { oldSession?.Cancel(); } catch { }
+        if (oldSession != null)
+        {
+            try { oldSession.Cancel(); } catch (ObjectDisposedException) { } catch { }
+        }
         if (!isEnabled)
         {
             bool stillOff;
@@ -712,7 +733,7 @@ class TelemetryClient : IDisposable
         while (pos < buf.Length && ReadVarint(buf, ref pos, out var tag))
         {
             int fn = (int)(tag >> 3), wt = (int)(tag & 7);
-            if (wt == 0 && fn == 2 && ReadVarint(buf, ref pos, out var v)) act = v != 0;
+            if (wt == 0 && fn == 2) { if (!ReadVarint(buf, ref pos, out var v)) break; act = v != 0; }
             else if (!SkipField(buf, ref pos, wt)) break;
         }
         return act;
@@ -725,7 +746,7 @@ class TelemetryClient : IDisposable
         while (pos < buf.Length && ReadVarint(buf, ref pos, out var tag))
         {
             int fn = (int)(tag >> 3), wt = (int)(tag & 7);
-            if (wt == 5 && (fn == 1 || fn == 2) && pos + 4 <= buf.Length) { var v = ReadF32(buf, ref pos); if (fn == 1) cur = v; else mx = v; }
+            if (wt == 5 && (fn == 1 || fn == 2)) { if (pos + 4 > buf.Length) break; var v = ReadF32(buf, ref pos); if (fn == 1) cur = v; else mx = v; }
             else if (!SkipField(buf, ref pos, wt)) break;
         }
         if (!cur.HasValue && mx.HasValue && mx.Value > 0f) cur = 0f;
@@ -859,7 +880,7 @@ class TelemetryClient : IDisposable
                 while (p < sl.Length && ReadVarint(sl, ref p, out var ht))
                 {
                     int hfn = (int)(ht >> 3), hwt = (int)(ht & 7);
-                    if (hfn == 1 && hwt == 0 && ReadVarint(sl, ref p, out var seq)) f.Seq = seq;
+                    if (hfn == 1 && hwt == 0) { if (!ReadVarint(sl, ref p, out var seq)) break; f.Seq = seq; }
                     else if (!SkipField(sl, ref p, hwt)) break;
                 }
             }
@@ -877,13 +898,18 @@ class TelemetryClient : IDisposable
         while (pos < buf.Length && ReadVarint(buf, ref pos, out var tag))
         {
             int fn = (int)(tag >> 3), wt = (int)(tag & 7);
-            if (fn == 5 && wt == 2 && ReadBytes(buf, ref pos, out var sl))
+            if (fn == 5 && wt == 2)
             {
+                if (!ReadBytes(buf, ref pos, out var sl)) break;
                 int p = 0, ct = 0, amt = 0;
                 while (p < sl.Length && ReadVarint(sl, ref p, out var ctTag))
                 {
                     int cfn = (int)(ctTag >> 3), cwt = (int)(ctTag & 7);
-                    if (cwt == 0 && (cfn == 1 || cfn == 2) && ReadVarint(sl, ref p, out var v)) { if (cfn == 1) ct = (int)v; else amt = (int)v; }
+                    if (cwt == 0 && (cfn == 1 || cfn == 2))
+                    {
+                        if (!ReadVarint(sl, ref p, out var v)) break;
+                        if (cfn == 1) ct = (int)v; else amt = (int)v;
+                    }
                     else if (!SkipField(sl, ref p, cwt)) break;
                 }
                 if (ct == 1) f.Decoy = amt;
@@ -903,6 +929,7 @@ class TelemetryClient : IDisposable
             {
                 if (!ReadBytes(buf, ref pos, out var sl)) break;
                 f.HasVehicle = true;
+                f.Health ??= 0f;
                 int p = 0;
                 while (p < sl.Length && ReadVarint(sl, ref p, out var st))
                 {
@@ -913,8 +940,9 @@ class TelemetryClient : IDisposable
                         var str = Encoding.UTF8.GetString(sv);
                         if (sfn == 1) f.Ship = str; else f.ShipClass = str;
                     }
-                    else if (swt == 0 && sfn == 4 && ReadVarint(sl, ref p, out var stv))
+                    else if (swt == 0 && sfn == 4)
                     {
+                        if (!ReadVarint(sl, ref p, out var stv)) break;
                         f.ShipType = (int)stv;
                     }
                     else if (swt == 2 && sfn == 6)
@@ -924,8 +952,8 @@ class TelemetryClient : IDisposable
                         while (dp < sv.Length && ReadVarint(sv, ref dp, out var dt))
                         {
                             int dfn = (int)(dt >> 3), dwt = (int)(dt & 7);
-                            if (dfn == 1 && dwt == 0 && ReadVarint(sv, ref dp, out var dv)) f.DoorsOpen = dv == 1;
-                            else if (dfn == 2 && dwt == 0 && ReadVarint(sv, ref dp, out var lv)) f.DoorsLocked = lv == 2;
+                            if (dfn == 1 && dwt == 0) { if (!ReadVarint(sv, ref dp, out var dv)) break; f.DoorsOpen = dv == 1; }
+                            else if (dfn == 2 && dwt == 0) { if (!ReadVarint(sv, ref dp, out var lv)) break; f.DoorsLocked = lv == 2; }
                             else if (!SkipField(sv, ref dp, dwt)) break;
                         }
                     }
@@ -936,8 +964,9 @@ class TelemetryClient : IDisposable
                         while (ap < sv.Length && ReadVarint(sv, ref ap, out var at))
                         {
                             int afn = (int)(at >> 3), awt = (int)(at & 7);
-                            if (awt == 0 && (afn == 8 || afn == 9 || afn == 10) && ReadVarint(sv, ref ap, out var av))
+                            if (awt == 0 && (afn == 8 || afn == 9 || afn == 10))
                             {
+                                if (!ReadVarint(sv, ref ap, out var av)) break;
                                 if (afn == 8) f.AnnProx = (int)av;
                                 else if (afn == 9) f.AnnHit = (int)av;
                                 else f.AnnMisl = (int)av;
@@ -960,14 +989,16 @@ class TelemetryClient : IDisposable
                         while (pp < sv.Length && ReadVarint(sv, ref pp, out var pt))
                         {
                             int pfn = (int)(pt >> 3), pwt = (int)(pt & 7);
-                            if (pwt == 0 && ReadVarint(sv, ref pp, out var pv))
+                            if (pwt == 0)
                             {
+                                if (!ReadVarint(sv, ref pp, out var pv)) break;
                                 if (pfn == 2) f.EnginesOn = pv != 0;
                                 else if (pfn == 3) f.WeaponsOn = pv != 0;
                                 else if (pfn is 8 or 9 && pv != 0) f.ShieldsOn = true;
                             }
-                            else if (pwt == 2 && ReadBytes(sv, ref pp, out var ev))
+                            else if (pwt == 2)
                             {
+                                if (!ReadBytes(sv, ref pp, out var ev)) break;
                                 if (pfn == 2) f.EnginesOn = DecAvailActive(ev);
                                 else if (pfn == 3) f.ShieldsOn = DecAvailActive(ev);
                                 else if (pfn == 4) f.WeaponsOn = DecAvailActive(ev);
@@ -983,18 +1014,20 @@ class TelemetryClient : IDisposable
                         while (sp < sv.Length && ReadVarint(sv, ref sp, out var sht))
                         {
                             int shfn = (int)(sht >> 3), shwt = (int)(sht & 7);
-                            if (shfn == 1 && shwt == 5 && sp + 4 <= sv.Length) f.Shield = Math.Clamp(ReadF32(sv, ref sp), 0f, 1f);
-                            else if (shfn == 2 && shwt == 5 && sp + 4 <= sv.Length) f.ShieldFaces.Add(Math.Clamp(ReadF32(sv, ref sp), 0f, 1f));
-                            else if (shfn == 2 && shwt == 2 && ReadBytes(sv, ref sp, out var fsl))
+                            if (shfn == 1 && shwt == 5) { if (sp + 4 > sv.Length) break; f.Shield = Math.Clamp(ReadF32(sv, ref sp), 0f, 1f); }
+                            else if (shfn == 2 && shwt == 5) { if (sp + 4 > sv.Length) break; f.ShieldFaces.Add(Math.Clamp(ReadF32(sv, ref sp), 0f, 1f)); }
+                            else if (shfn == 2 && shwt == 2)
                             {
+                                if (!ReadBytes(sv, ref sp, out var fsl)) break;
                                 int fp = 0;
                                 while (fp + 4 <= fsl.Length) f.ShieldFaces.Add(Math.Clamp(ReadF32(fsl, ref fp), 0f, 1f));
                             }
                             else if (!SkipField(sv, ref sp, shwt)) break;
                         }
                     }
-                    else if (swt == 5 && sfn == 11 && p + 4 <= sl.Length)
+                    else if (swt == 5 && sfn == 11)
                     {
+                        if (p + 4 > sl.Length) break;
                         f.Health = Math.Clamp(ReadF32(sl, ref p), 0f, 1f);
                     }
                     else if (swt == 2 && sfn == 12)
@@ -1004,7 +1037,7 @@ class TelemetryClient : IDisposable
                         while (mp < sv.Length && ReadVarint(sv, ref mp, out var mt))
                         {
                             int mfn = (int)(mt >> 3), mwt = (int)(mt & 7);
-                            if (mfn == 1 && mwt == 0 && ReadVarint(sv, ref mp, out var mv)) f.MasterMode = (int)mv;
+                            if (mfn == 1 && mwt == 0) { if (!ReadVarint(sv, ref mp, out var mv)) break; f.MasterMode = (int)mv; }
                             else if (!SkipField(sv, ref mp, mwt)) break;
                         }
                     }
@@ -1035,9 +1068,9 @@ class TelemetryClient : IDisposable
                 while (p < sl.Length && ReadVarint(sl, ref p, out var st))
                 {
                     int sfn = (int)(st >> 3), swt = (int)(st & 7);
-                    if (sfn == 1 && swt == 0 && ReadVarint(sl, ref p, out var v)) f.IsLanded = v != 0;
-                    else if (sfn == 2 && swt == 0 && ReadVarint(sl, ref p, out var gv)) f.GearState = (int)gv;
-                    else if (sfn == 3 && swt == 0 && ReadVarint(sl, ref p, out var vv)) { if (vv != 0) f.Vtol = vv is 2 or 3; }
+                    if (sfn == 1 && swt == 0) { if (!ReadVarint(sl, ref p, out var v)) break; f.IsLanded = v != 0; }
+                    else if (sfn == 2 && swt == 0) { if (!ReadVarint(sl, ref p, out var gv)) break; f.GearState = (int)gv; }
+                    else if (sfn == 3 && swt == 0) { if (!ReadVarint(sl, ref p, out var vv)) break; if (vv != 0) f.Vtol = vv is 2 or 3; }
                     else if (!SkipField(sl, ref p, swt)) break;
                 }
             }
@@ -1047,19 +1080,23 @@ class TelemetryClient : IDisposable
                 while (p < sl.Length && ReadVarint(sl, ref p, out var st))
                 {
                     int sfn = (int)(st >> 3), swt = (int)(st & 7);
-                    if (sfn == 5 && swt == 2 && ReadBytes(sl, ref p, out var cv)) f.Cruise = DecAvailActive(cv);
+                    if (sfn == 5 && swt == 2) { if (!ReadBytes(sl, ref p, out var cv)) break; f.Cruise = DecAvailActive(cv); }
                     else if (!SkipField(sl, ref p, swt)) break;
                 }
             }
             else if (fn == 3)
             {
+                f.SpeedMs ??= 0f;
                 f.H2Fuel ??= 0f;
+                f.QtFuel ??= 0f;
+                f.AltM ??= 0f;
                 int p = 0;
                 while (p < sl.Length && ReadVarint(sl, ref p, out var it))
                 {
                     int ifn = (int)(it >> 3), iwt = (int)(it & 7);
-                    if (iwt == 5 && p + 4 <= sl.Length)
+                    if (iwt == 5)
                     {
+                        if (p + 4 > sl.Length) break;
                         float fv = ReadF32(sl, ref p);
                         if (ifn == 1) f.SpeedMs = Math.Max(0f, fv);
                         else if (ifn == 2) f.H2Fuel = Math.Clamp(fv, 0f, 1f);
@@ -1068,14 +1105,16 @@ class TelemetryClient : IDisposable
                         else if (ifn == 7) f.RadarAltM = fv;
                         else if (ifn == 9) f.Atmo = Math.Max(0f, fv);
                     }
-                    else if (ifn == 5 && iwt == 2 && ReadBytes(sl, ref p, out var bsl))
+                    else if (ifn == 5 && iwt == 2)
                     {
+                        if (!ReadBytes(sl, ref p, out var bsl)) break;
                         int bp = 0;
                         while (bp < bsl.Length && ReadVarint(bsl, ref bp, out var bt))
                         {
                             int bfn = (int)(bt >> 3), bwt = (int)(bt & 7);
-                            if (bfn == 3 && bwt == 5 && bp + 4 <= bsl.Length)
+                            if (bfn == 3 && bwt == 5)
                             {
+                                if (bp + 4 > bsl.Length) break;
                                 var bv = ReadF32(bsl, ref bp);
                                 f.BoostPct = Math.Clamp(bv <= 1.05f ? bv * 100f : bv, 0f, 100f);
                             }
@@ -1094,12 +1133,12 @@ class TelemetryClient : IDisposable
         while (pos < buf.Length && ReadVarint(buf, ref pos, out var tag))
         {
             int fn = (int)(tag >> 3), wt = (int)(tag & 7);
-            if (fn == 1 && wt == 0 && ReadVarint(buf, ref pos, out var v)) f.QtState = (int)v;
-            else if (fn == 2 && wt == 5 && pos + 4 <= buf.Length) f.QtSpool = Math.Clamp(ReadF32(buf, ref pos), 0f, 1f);
-            else if (fn == 3 && wt == 5 && pos + 4 <= buf.Length) f.QtCalib = Math.Clamp(ReadF32(buf, ref pos), 0f, 1f);
-            else if (fn == 4 && wt == 2 && ReadBytes(buf, ref pos, out var sl)) f.QtDest = DecLocName(sl);
-            else if (fn == 5 && wt == 5 && pos + 4 <= buf.Length) f.QtEta = Math.Max(0f, ReadF32(buf, ref pos));
-            else if (fn == 6 && wt == 1 && pos + 8 <= buf.Length) f.QtDistM = Math.Max(0d, ReadF64(buf, ref pos));
+            if (fn == 1 && wt == 0) { if (!ReadVarint(buf, ref pos, out var v)) break; f.QtState = (int)v; }
+            else if (fn == 2 && wt == 5) { if (pos + 4 > buf.Length) break; f.QtSpool = Math.Clamp(ReadF32(buf, ref pos), 0f, 1f); }
+            else if (fn == 3 && wt == 5) { if (pos + 4 > buf.Length) break; f.QtCalib = Math.Clamp(ReadF32(buf, ref pos), 0f, 1f); }
+            else if (fn == 4 && wt == 2) { if (!ReadBytes(buf, ref pos, out var sl)) break; f.QtDest = DecLocName(sl); }
+            else if (fn == 5 && wt == 5) { if (pos + 4 > buf.Length) break; f.QtEta = Math.Max(0f, ReadF32(buf, ref pos)); }
+            else if (fn == 6 && wt == 1) { if (pos + 8 > buf.Length) break; f.QtDistM = Math.Max(0d, ReadF64(buf, ref pos)); }
             else if (!SkipField(buf, ref pos, wt)) break;
         }
     }
@@ -1110,78 +1149,97 @@ class TelemetryClient : IDisposable
         while (pos < buf.Length && ReadVarint(buf, ref pos, out var tag))
         {
             int fn = (int)(tag >> 3), wt = (int)(tag & 7);
-            if (fn == 1 && wt == 2 && ReadBytes(buf, ref pos, out var vsl))
+            if (fn == 1 && wt == 2)
             {
+                if (!ReadBytes(buf, ref pos, out var vsl)) break;
                 int vp = 0;
                 while (vp < vsl.Length && ReadVarint(vsl, ref vp, out var vt))
                 {
                     int vfn = (int)(vt >> 3), vwt = (int)(vt & 7);
-                    if (vfn == 2 && vwt == 2 && ReadBytes(vsl, ref vp, out var osl)) f.O2Pct = DecGaugePct(osl);
-                    else if (vfn == 7 && vwt == 5 && vp + 4 <= vsl.Length) f.Grav = ReadF32(vsl, ref vp);
+                    if (vfn == 2 && vwt == 2) { if (!ReadBytes(vsl, ref vp, out var osl)) break; f.O2Pct = DecGaugePct(osl); }
+                    else if (vfn == 7 && vwt == 5) { if (vp + 4 > vsl.Length) break; f.Grav = ReadF32(vsl, ref vp); }
                     else if (!SkipField(vsl, ref vp, vwt)) break;
                 }
             }
-            else if (fn == 2 && wt == 2 && ReadBytes(buf, ref pos, out var sl))
+            else if (fn == 2 && wt == 2)
             {
+                if (!ReadBytes(buf, ref pos, out var sl)) break;
                 f.HasActor = true;
+                f.Uec ??= 0L;
                 int p = 0;
                 while (p < sl.Length && ReadVarint(sl, ref p, out var st))
                 {
                     int sfn = (int)(st >> 3), swt = (int)(st & 7);
-                    if (swt == 0 && ReadVarint(sl, ref p, out var v))
+                    if (swt == 0)
                     {
+                        if (!ReadVarint(sl, ref p, out var v)) break;
                         if (sfn == 1) f.Locomotion = (int)v;
                         else if (sfn == 2) f.CrewRole = (int)v;
                         else if (sfn == 4) f.Uec = unchecked((long)v);
                         else if (sfn == 5) f.OpMode = (int)v;
                         else if (sfn == 8) f.CrimeStat = (int)v;
                     }
-                    else if (swt == 2 && sfn == 6 && ReadBytes(sl, ref p, out var lsl))
+                    else if (swt == 2 && sfn == 6)
                     {
+                        if (!ReadBytes(sl, ref p, out var lsl)) break;
                         int lp = 0;
                         while (lp < lsl.Length && ReadVarint(lsl, ref lp, out var lt))
                         {
                             int lfn = (int)(lt >> 3), lwt = (int)(lt & 7);
-                            if (lfn == 1 && lwt == 2 && ReadBytes(lsl, ref lp, out var nsl))
+                            if (lfn == 1 && lwt == 2)
                             {
+                                if (!ReadBytes(lsl, ref lp, out var nsl)) break;
                                 var nm = DecLocName(nsl);
                                 if (!string.IsNullOrEmpty(nm)) f.LocPath.Add(nm);
                             }
-                            else if (lfn == 2 && lwt == 2 && ReadBytes(lsl, ref lp, out var jsl))
+                            else if (lfn == 2 && lwt == 2)
+                            {
+                                if (!ReadBytes(lsl, ref lp, out var jsl)) break;
                                 f.Jurisdiction = DecLocName(jsl);
-                            else if (lfn == 3 && lwt == 0 && ReadVarint(lsl, ref lp, out var av))
+                            }
+                            else if (lfn == 3 && lwt == 0)
+                            {
+                                if (!ReadVarint(lsl, ref lp, out var av)) break;
                                 f.Armistice = av != 0;
+                            }
                             else if (!SkipField(lsl, ref lp, lwt)) break;
                         }
                     }
-                    else if (swt == 2 && sfn == 7 && ReadBytes(sl, ref p, out var csl))
+                    else if (swt == 2 && sfn == 7)
                     {
+                        if (!ReadBytes(sl, ref p, out var csl)) break;
                         f.HasContract = true;
                         int cp = 0;
                         while (cp < csl.Length && ReadVarint(csl, ref cp, out var ct))
                         {
                             int cfn = (int)(ct >> 3), cwt = (int)(ct & 7);
-                            if (cfn == 1 && cwt == 0 && ReadVarint(csl, ref cp, out var cv)) f.ContractRev = (uint)cv;
-                            else if (cfn == 2 && cwt == 2 && ReadBytes(csl, ref cp, out var dsl)) f.ContractDetails = DecContractDetails(dsl);
+                            if (cfn == 1 && cwt == 0) { if (!ReadVarint(csl, ref cp, out var cv)) break; f.ContractRev = (uint)cv; }
+                            else if (cfn == 2 && cwt == 2) { if (!ReadBytes(csl, ref cp, out var dsl)) break; f.ContractDetails = DecContractDetails(dsl); }
                             else if (!SkipField(csl, ref cp, cwt)) break;
                         }
                     }
                     else if (!SkipField(sl, ref p, swt)) break;
                 }
             }
-            else if (fn == 3 && wt == 2 && ReadBytes(buf, ref pos, out var esl))
+            else if (fn == 3 && wt == 2)
             {
+                if (!ReadBytes(buf, ref pos, out var esl)) break;
+                bool envPresent = true;
                 bool breath = false;
                 int ep = 0;
                 while (ep < esl.Length && ReadVarint(esl, ref ep, out var et))
                 {
                     int efn = (int)(et >> 3), ewt = (int)(et & 7);
-                    if (efn == 1 && ewt == 5 && ep + 4 <= esl.Length) f.ExtTemp = ReadF32(esl, ref ep);
-                    else if (efn == 2 && ewt == 5 && ep + 4 <= esl.Length) f.RadRate = ReadF32(esl, ref ep);
-                    else if (efn == 3 && ewt == 0 && ReadVarint(esl, ref ep, out var bv)) breath = bv != 0;
+                    if (efn == 1 && ewt == 5) { if (ep + 4 > esl.Length) break; f.ExtTemp = ReadF32(esl, ref ep); }
+                    else if (efn == 2 && ewt == 5) { if (ep + 4 > esl.Length) break; f.RadRate = ReadF32(esl, ref ep); }
+                    else if (efn == 3 && ewt == 0) { if (!ReadVarint(esl, ref ep, out var bv)) break; breath = bv != 0; }
                     else if (!SkipField(esl, ref ep, ewt)) break;
                 }
-                if (breath || (f.ExtTemp.HasValue && f.ExtTemp.Value > -265f)) f.Breathable = breath;
+                if (envPresent)
+                {
+                    f.ExtTemp ??= 0f;
+                    if (breath || f.ExtTemp.Value > -265f) f.Breathable = breath;
+                }
             }
             else if (!SkipField(buf, ref pos, wt)) break;
         }
@@ -1193,43 +1251,51 @@ class TelemetryClient : IDisposable
         while (pos < buf.Length && ReadVarint(buf, ref pos, out var tag))
         {
             int fn = (int)(tag >> 3), wt = (int)(tag & 7);
-            if (wt == 0 && (fn == 1 || fn == 2) && ReadVarint(buf, ref pos, out var v))
+            if (wt == 0 && (fn == 1 || fn == 2))
             {
+                if (!ReadVarint(buf, ref pos, out var v)) break;
                 if (fn == 1) f.GameState = (int)v;
                 else if (fn == 2) f.MenuOpen = v != 0;
             }
-            else if (fn == 5 && wt == 2 && ReadBytes(buf, ref pos, out var dsl))
+            else if (fn == 5 && wt == 2)
             {
+                if (!ReadBytes(buf, ref pos, out var dsl)) break;
                 f.HasDebug = true;
                 int dp = 0;
                 while (dp < dsl.Length && ReadVarint(dsl, ref dp, out var dt))
                 {
                     int dfn = (int)(dt >> 3), dwt = (int)(dt & 7);
-                    if (dfn == 7 && dwt == 2 && ReadBytes(dsl, ref dp, out var nsl))
+                    if (dfn == 7 && dwt == 2)
                     {
+                        if (!ReadBytes(dsl, ref dp, out var nsl)) break;
+                        if (nsl.Length > 0) f.LossPct ??= 0f;
                         int np = 0;
                         while (np < nsl.Length && ReadVarint(nsl, ref np, out var nt))
                         {
                             int nfn = (int)(nt >> 3), nwt = (int)(nt & 7);
-                            if (nfn == 1 && nwt == 5 && np + 4 <= nsl.Length) f.PingMs = ReadF32(nsl, ref np);
-                            else if (nfn == 2 && nwt == 5 && np + 4 <= nsl.Length) f.LossPct = ReadF32(nsl, ref np);
+                            if (nfn == 1 && nwt == 5) { if (np + 4 > nsl.Length) break; f.PingMs = ReadF32(nsl, ref np); }
+                            else if (nfn == 2 && nwt == 5) { if (np + 4 > nsl.Length) break; f.LossPct = ReadF32(nsl, ref np); }
                             else if (!SkipField(nsl, ref np, nwt)) break;
                         }
                     }
-                    else if (dfn == 8 && dwt == 2 && ReadBytes(dsl, ref dp, out var svsl))
+                    else if (dfn == 8 && dwt == 2)
                     {
-                        if (svsl.Length > 0) { f.ServerFps ??= 0f; f.ServerHitches ??= 0; }
+                        if (!ReadBytes(dsl, ref dp, out var svsl)) break;
+                        f.ServerFps ??= 0f; f.ServerHitches ??= 0;
                         int svp = 0;
                         while (svp < svsl.Length && ReadVarint(svsl, ref svp, out var svt))
                         {
                             int svfn = (int)(svt >> 3), svwt = (int)(svt & 7);
-                            if (svfn == 1 && svwt == 5 && svp + 4 <= svsl.Length) f.ServerFps = ReadF32(svsl, ref svp);
-                            else if (svfn == 4 && svwt == 0 && ReadVarint(svsl, ref svp, out var hv)) f.ServerHitches = (int)hv;
+                            if (svfn == 1 && svwt == 5) { if (svp + 4 > svsl.Length) break; f.ServerFps = ReadF32(svsl, ref svp); }
+                            else if (svfn == 4 && svwt == 0) { if (!ReadVarint(svsl, ref svp, out var hv)) break; f.ServerHitches = (int)hv; }
                             else if (!SkipField(svsl, ref svp, svwt)) break;
                         }
                     }
-                    else if (dfn == 11 && dwt == 2 && ReadBytes(dsl, ref dp, out var shsl))
+                    else if (dfn == 11 && dwt == 2)
+                    {
+                        if (!ReadBytes(dsl, ref dp, out var shsl)) break;
                         f.ShardName = Encoding.UTF8.GetString(shsl);
+                    }
                     else if (!SkipField(dsl, ref dp, dwt)) break;
                 }
             }
@@ -1248,7 +1314,7 @@ class TelemetryClient : IDisposable
                 if (s.Length == 0 || s.Contains("gateway") || s.Contains("jump point") || s.Contains("jumppoint")) continue;
                 if (s.Contains("stanton")) return "Stanton";
                 if (s.Contains("pyro")) return "Pyro";
-                if (s.Contains("nyx") || s.Contains("levski") || s.Contains("delamar")) return "Nyx";
+                if (NyxWordRe.IsMatch(s) || s.Contains("levski") || s.Contains("delamar")) return "Nyx";
             }
         }
         var joined = (string.Join(" ", path ?? new List<string>()) + " " + (jur ?? "")).ToLowerInvariant();
@@ -1256,7 +1322,7 @@ class TelemetryClient : IDisposable
         if (cleaned.Contains("stanton") || cleaned.Contains("hurston") || cleaned.Contains("crusader") || cleaned.Contains("arccorp") || cleaned.Contains("microtech"))
             return "Stanton";
         if (cleaned.Contains("pyro")) return "Pyro";
-        if (cleaned.Contains("nyx") || cleaned.Contains("levski") || cleaned.Contains("delamar")) return "Nyx";
+        if (NyxWordRe.IsMatch(cleaned) || cleaned.Contains("levski") || cleaned.Contains("delamar")) return "Nyx";
         return "";
     }
 

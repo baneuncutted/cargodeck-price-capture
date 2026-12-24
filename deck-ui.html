@@ -1144,6 +1144,22 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     return out;
   }
   function inferMaxBox(cm, shipName) {
+    const expMb = Number(cm && cm.maxBox) || 0;
+    if (expMb > 0) return Math.max(1, Math.min(32, expMb));
+    if (cm && Array.isArray(cm.seq) && cm.seq.length) {
+      let mx = 0;
+      for (const q of cm.seq) {
+        const raw = String((q && q.bx) || "").replace(/\bSCU\b/gi, "").trim();
+        if (!raw) continue;
+        for (const part of raw.split(/\s*\+\s*/)) {
+          const m = /^(?:\d+\s*[×x*]\s*)?(\d+)$/i.exec(part.trim());
+          if (!m) continue;
+          const sz = Number(m[1]) || 0;
+          if (sz > mx && sz <= 32) mx = sz;
+        }
+      }
+      if (mx > 0) return mx;
+    }
     if (cm && Array.isArray(cm.blocks) && cm.blocks.length) {
       let mx = 0;
       for (const bl of cm.blocks) {
@@ -1192,7 +1208,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
   let state = null, grid3d = null, loadStage = 0, loadStageManual = false, lastMapId = "", lastNavIdx = -1, lastNavAt = false, wasAtStart = false, autoGridSwitched = false, failCnt = 0, tmSeq = 0;
   let demoKind = "deck", themeManual = lsGet("cd_deck_theme_man", "") === "1", appliedTheme = "";
   let oledOn = lsGet("cd_deck_oled", "0") === "1";
-  let lastTouch = Date.now(), shiftTick = 0, wakeLock = null, wakeWant = false;
+  let lastTouch = Date.now(), shiftTick = 0, wakeLock = null, wakeWant = false, wakePending = false;
 
   // Built-in 3D Demo Maps (only used when no active route cargoMap exists)
   const DEMO_MAPS = {
@@ -1221,9 +1237,9 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       ],
       stops:[{n:1,lbl:"Everus",col:"#8fa6bc"},{n:2,lbl:"Pyro Gate",col:"#7cc6e0"}],
       blocks:[
-        [0,0,0,0,2,2,2,128,1,1,""],[1,0,0,0,2,2,2,128,1,1,""],
-        [2,0,0,0,2,2,2,128,1,1,""],[3,0,0,0,2,2,2,128,1,1,""],
-        [4,0,0,0,2,2,2,128,2,2,""],[5,0,0,0,2,2,2,128,2,2,""]
+        [0,0,0,0,4,2,4,128,1,1,""],[1,0,0,0,4,2,4,128,1,1,""],
+        [2,0,0,0,4,2,4,128,1,1,""],[3,0,0,0,4,2,4,128,1,1,""],
+        [4,0,0,0,4,2,4,128,2,2,""],[5,0,0,0,4,2,4,128,2,2,""]
       ],
       seq:[
         {s:1,st:1,col:"#8fa6bc",item:"Titanium",dest:"Everus",scu:512,bx:"16×32 SCU",pos:"Ring 1",z:""},
@@ -1316,15 +1332,26 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
   if (!wakeSupported()) $("btnWake").style.display = "none";
   async function toggleWake(forceOn) {
     if (!wakeSupported()) { $("btnWake").style.display = "none"; return; }
-    if (wakeLock && forceOn) return;
+    if (!forceOn && (wakeLock || wakePending || wakeWant)) {
+      wakeWant = false;
+      $("btnWake").classList.remove("on");
+      if (wakeLock) { const wl = wakeLock; wakeLock = null; try { await wl.release(); } catch {} }
+      return;
+    }
+    if (wakeLock || wakePending) return;
+    wakeWant = true;
+    wakePending = true;
     try {
-      if (wakeLock && !forceOn) { wakeWant = false; const wl = wakeLock; wakeLock = null; await wl.release(); $("btnWake").classList.remove("on"); return; }
       const wl = await navigator.wakeLock.request("screen");
+      if (!wakeWant || wakeLock) { try { await wl.release(); } catch {} return; }
       wakeLock = wl;
-      wakeWant = true;
       $("btnWake").classList.add("on");
       wl.addEventListener("release", () => { if (wakeLock === wl) wakeLock = null; if (!wakeWant) $("btnWake").classList.remove("on"); });
-    } catch {}
+    } catch {
+      if (!forceOn && !wakeLock) { wakeWant = false; $("btnWake").classList.remove("on"); }
+    } finally {
+      wakePending = false;
+    }
   }
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
@@ -2301,30 +2328,46 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       ringKeys.forEach((rk, ri) => {
         const z0 = ri * ringSpan - cz;
         const ringList = rings.get(rk);
+        const armUsed = new Set();
+        const armNext = new Map();
         ringList.forEach(({ b, bi }, posInRing) => {
           const rawArm = Number(b.arm);
           // Diagonal Hull arms (arm === 4) or unset (< 0) map round-robin across 4 spindle arms without colliding
           const arm = (rawArm >= 0 && rawArm <= 3) ? rawArm : (posInRing % 4);
-          const bw = 3.6, bh = 2.6, blen = armLen - 0.16;
+          let bayCol = b.col != null && b.col !== "" ? Math.max(0, Number(b.col) || 0) : (armNext.get(arm) || 0);
+          while (armUsed.has(`${arm}:${bayCol}`)) bayCol++;
+          armUsed.add(`${arm}:${bayCol}`);
+          armNext.set(arm, Math.max(armNext.get(arm) || 0, bayCol + 1));
+          const bw = 3.6, bh = 2.6, blen = armLen - 0.16, colGap = 0.35;
+          const radOff = armOff + bayCol * (bh + colGap);
           let ox, oy, w, h;
-          if (arm === 0) { ox = -bw * 0.5; oy = cy + armOff; w = bw; h = bh; }
-          else if (arm === 1) { ox = armOff; oy = cy - bw * 0.5; w = bh; h = bw; }
-          else if (arm === 2) { ox = -bw * 0.5; oy = cy - armOff - bh; w = bw; h = bh; }
-          else { ox = -armOff - bh; oy = cy - bw * 0.5; w = bh; h = bw; }
-          const o = { bi, ox, oy, oz: z0 + 0.08, w, h, l: blen, lbl: b.lbl || "", arm, ring: rk };
+          if (arm === 0) { ox = -bw * 0.5; oy = cy + radOff; w = bw; h = bh; }
+          else if (arm === 1) { ox = radOff; oy = cy - bw * 0.5; w = bh; h = bw; }
+          else if (arm === 2) { ox = -bw * 0.5; oy = cy - radOff - bh; w = bw; h = bh; }
+          else { ox = -radOff - bh; oy = cy - bw * 0.5; w = bh; h = bw; }
+          const o = { bi, ox, oy, oz: z0 + 0.08, w, h, l: blen, lbl: b.lbl || "", arm, ring: rk, bayCol };
           inst.push(o);
           const list = [];
           const bBlks = byBay.get(bi) || [];
           const bwB = Math.max(1, Number(b.w) || 4), bhB = Math.max(1, Number(b.h) || 2), blB = Math.max(1, Number(b.l) || 4);
           const g = 0.08;
-          if (bBlks.length === 1 && (Number(bBlks[0][7]) || 0) >= 128) {
-            const bl = bBlks[0], st = Number(bl[8]) || 1, step = Number(bl[9]) || 1, col = colOf(st, step), si = stepIndexOf(step);
+          const bl0 = bBlks[0];
+          const isFullArm128 = bBlks.length === 1 && (Number(bl0[7]) || 0) >= 128
+            && (Number(bl0[1]) || 0) <= 0.05 && (Number(bl0[2]) || 0) <= 0.05 && (Number(bl0[3]) || 0) <= 0.05
+            && (Number(bl0[4]) || 0) >= bwB - 0.1 && (Number(bl0[5]) || 0) >= bhB - 0.1 && (Number(bl0[6]) || 0) >= blB - 0.1;
+          if (isFullArm128) {
+            const bl = bl0, st = Number(bl[8]) || 1, step = Number(bl[9]) || 1, col = colOf(st, step), si = stepIndexOf(step);
             for (let a = 0; a < 2; a++) for (let c = 0; c < 2; c++) {
               const sw = w * 0.5, sh = h * 0.5;
               list.push({ a1: [ox + a * sw + g, oy + c * sh + g, o.oz + g], a2: [ox + (a + 1) * sw - g, oy + (c + 1) * sh - g, o.oz + blen - g], sz: 32, st, step, si, col });
             }
           } else {
-            const hasCoords = bBlks.length > 1 && bBlks.some(bl => Number(bl[1]) > 0 || Number(bl[2]) > 0 || Number(bl[3]) > 0 || Number(bl[4]) < bwB || Number(bl[6]) < blB);
+            const hasCoords = bBlks.length >= 1 && bBlks.some(bl =>
+              Number(bl[1]) > 0 || Number(bl[2]) > 0 || Number(bl[3]) > 0 ||
+              (Number(bl[4]) > 0 && Number(bl[4]) < bwB) ||
+              (Number(bl[5]) > 0 && Number(bl[5]) < bhB) ||
+              (Number(bl[6]) > 0 && Number(bl[6]) < blB)
+            );
             bBlks.forEach((bl, bIdx) => {
               const scu = Number(bl[7]) || 32, st = Number(bl[8]) || 1, step = Number(bl[9]) || 1, col = colOf(st, step), si = stepIndexOf(step);
               if (hasCoords) {
@@ -2408,7 +2451,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     let h = 2166136261;
     const mix = s => { for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } };
     mix(`${cm.id || ""}|${cm.ship || ""}|${cm.kind || ""}|${cm.used || 0}|${cm.cap || 0}|${(cm.ramps || []).join(",")}`);
-    for (const b of bays) mix(`|${b.x},${b.z},${b.w},${b.l},${b.h},${b.lvl},${b.arm},${b.ring}`);
+    for (const b of bays) mix(`|${b.x},${b.z},${b.w},${b.l},${b.h},${b.lvl},${b.arm},${b.ring},${b.col ?? ""}`);
     for (const bl of blks) mix(`|${bl[0]},${bl[1]},${bl[2]},${bl[3]},${bl[4]},${bl[5]},${bl[6]},${bl[7]},${bl[8]},${bl[9]}`);
     for (const q of seq) mix(`|${q.s},${q.st},${q.item || ""},${q.col || ""},${q.scu || 0},${q.bx || ""}`);
     for (const st of stops) mix(`|${st.n},${st.col || ""}`);
@@ -2437,6 +2480,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
         const tw = Math.PI * 2, k = Math.round((from.y - BAY_FRONT) / tw);
         to = { y: BAY_FRONT + k * tw, p: BAY_PITCH_DEF };
         this.zoom = bayZoomInit();
+        if (this.svg.dataset.vb) this.svg.setAttribute("viewBox", bayApplyZoom(this.zoom, this.svg.dataset.vb));
       } else if (name === "rear") {
         const target = BAY_FRONT + Math.PI, tw = Math.PI * 2, k = Math.round((from.y - target) / tw);
         to = { y: target + k * tw, p: BAY_PITCH_DEF };
@@ -2548,7 +2592,10 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       const yaw = this.yaw, pitch = bayClampPitch(this.pitch);
       const isLight = document.documentElement.getAttribute("data-theme") === "light";
       const sig = `${this._scKey}|${loadStage}|${isLight ? 1 : 0}|${yaw.toFixed(4)}|${pitch.toFixed(4)}|${this.hoverStep}`;
-      if (!force && sig === this._drawSig) return;
+      if (!force && sig === this._drawSig) {
+        if (svg.dataset.vb) svg.setAttribute("viewBox", bayApplyZoom(this.zoom, svg.dataset.vb));
+        return;
+      }
       this._drawSig = sig;
       const cyw = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch), S = BAY_UNIT_S;
       const P = (x, y, z) => [(x * cyw - z * sy) * S, ((x * sy + z * cyw) * sp - y * cp) * S];
@@ -2987,16 +3034,12 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     const routeMaxBox = inferMaxBox(ovl.cargoMap, act.ship || tel.ship);
     const bxFor = (item, qty) => {
       const kClean = cleanItemName(item).toLowerCase();
-      let loose = "";
       for (const q of cmSeq) {
         if (!q || !q.bx) continue;
         const qClean = cleanItemName(q.item).toLowerCase();
-        if (qClean === kClean) {
-          if (Math.abs((Number(q.scu) || 0) - (Number(qty) || 0)) <= 2) return q.bx;
-          if (!loose) loose = q.bx;
-        }
+        if (qClean === kClean && Math.abs((Number(q.scu) || 0) - (Number(qty) || 0)) <= 2) return q.bx;
       }
-      return loose;
+      return "";
     };
     const renderMove = (m, isSell) => {
       const inlineBx = extractInlineCrates(m.item);
@@ -3078,18 +3121,25 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       });
       if (r.status === 401) { $("authGate").classList.add("show"); return; }
       const d = await r.json().catch(() => ({}));
-      toast(d.msg || T("sent"));
+      if (!r.ok) { toast((d && (d.error || d.msg)) || T("err")); return; }
+      toast((d && d.msg) || T("sent"));
       pollNow();
     } catch { toast(T("err")); }
   }
 
-  let pollTimer = null, pollSeq = 0;
+  let pollTimer = null, pollSeq = 0, pollCtrl = null;
   async function pollNow() {
     const seq = ++pollSeq;
     clearTimeout(pollTimer);
+    if (pollCtrl) { try { pollCtrl.abort(); } catch {} pollCtrl = null; }
     if (!token) { $("authGate").classList.add("show"); renderGridPanel(); return; }
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    pollCtrl = ctrl;
+    const abortTm = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch {} }, 6000) : null;
     try {
-      const r = await fetch("/api/deck/state", { headers: { "X-Deck-Token": token }, cache: "no-store" });
+      const opts = { headers: { "X-Deck-Token": token }, cache: "no-store" };
+      if (ctrl) opts.signal = ctrl.signal;
+      const r = await fetch("/api/deck/state", opts);
       if (seq !== pollSeq) return;
       if (r.status === 401) { $("authGate").classList.add("show"); return; }
       if (!r.ok) throw new Error("http");
@@ -3105,6 +3155,9 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       $("connPill").className = "pill hide-p bad";
       $("hdrSub").textContent = T("disc");
       renderGridPanel();
+    } finally {
+      clearTimeout(abortTm);
+      if (pollCtrl === ctrl) pollCtrl = null;
     }
     if (seq !== pollSeq) return;
     const ms = document.hidden ? 3500 : (failCnt > 3 ? 3000 : 800);

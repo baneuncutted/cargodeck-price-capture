@@ -227,6 +227,7 @@ class NumBox : Control
         get => _val;
         set
         {
+            _typed = null;
             value = Math.Clamp(value, Minimum, Math.Max(Minimum, Maximum));
             if (_val == value) { Invalidate(); return; }
             _val = value; AccessibleDescription = value.ToString(); Invalidate(); ValueChanged?.Invoke(this, EventArgs.Empty);
