@@ -1,0 +1,3237 @@
+<!doctype html>
+<html lang="de" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070708">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="CargoDeck">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon.svg">
+<title>Cargo Deck · Flight Deck</title>
+<style>
+@font-face{font-family:"Inter";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/inter-400.woff2") format("woff2")}
+@font-face{font-family:"Inter";font-style:normal;font-weight:500;font-display:swap;src:url("/fonts/inter-500.woff2") format("woff2")}
+@font-face{font-family:"Inter";font-style:normal;font-weight:600;font-display:swap;src:url("/fonts/inter-600.woff2") format("woff2")}
+@font-face{font-family:"Inter";font-style:normal;font-weight:700;font-display:swap;src:url("/fonts/inter-700.woff2") format("woff2")}
+@font-face{font-family:"Inter Fallback";src:local("Arial"),local("Helvetica Neue"),local("Roboto"),local("Segoe UI");size-adjust:107%;ascent-override:90%;descent-override:22%;line-gap-override:0%}
+@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/jbmono-400.woff2") format("woff2")}
+@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:600;font-display:swap;src:url("/fonts/jbmono-600.woff2") format("woff2")}
+
+:root{
+  /* LOCKED Obsidian Dark Tokens (DESIGN_SYSTEM.md §0.2) */
+  --bg:#070708;--bg2:#0c0c0d;--panel:#101012;--panel2:#161619;--panel3:#1e1e22;
+  --line:#202024;--line2:#2e2e34;--line3:#3f3f47;
+  --text:#f3f3f4;--muted:#b2b2ba;--dim:#86868f;
+  --accent:#e2a84b;--accent2:#c5892b;--accent-fg:#070708;
+  --good:#38c97a;--warn:#fbbf24;--bad:#e05a5a;
+  --stanton:#84b6cc;--pyro:#d98757;--nyx:#9da4c4;
+  --stage-bg:#09090a;
+  --stage-glow:rgba(226,168,75,.05);
+  --stage-mid:rgba(28,28,31,.20);
+  --stage-dot:rgba(243,243,244,.055);
+  /* Exact 1:1 Website 3D CargoGrid SVG Tokens (index.html) */
+  --sp-t:#3c3c42;--sp-bh:#505058;--sp-l:#2d2d32;--sp-r:#202024;--sp-b:#161619;--sp-bb:#1b1b1f;--sp-cap:#27272c;--sp-inset:#111114;
+  --sp-edge:rgba(243,243,244,.14);--sp-seam:rgba(7,7,8,.48);
+  --sp-ct:#313136;--sp-cbh:#46464d;--sp-cl:#232327;--sp-cr:#19191c;--sp-cb:#111114;
+  --sp-cedge:rgba(226,168,75,.24);--sp-gold:rgba(226,168,75,.82);
+  --slot-plate:rgba(226,168,75,.055);--slot-fill:rgba(226,168,75,.022);--slot-edge:rgba(226,168,75,.34);
+  --slot-bk:rgba(243,243,244,.10);--slot-dv:rgba(226,168,75,.16);--slot-brk:rgba(226,168,75,.78);--slot-lbl:rgba(226,168,75,.72);
+  --bx-hi:rgba(255,252,245,.34);--bx-rib:rgba(7,7,8,.26);--bx-lbl-inv:rgba(248,248,250,.88);
+  --dk-top:#141416;--dk-rim-l:#222226;--dk-rim-r:#18181b;--dk-edge:rgba(243,243,244,.15);--dk-in:rgba(243,243,244,.07);
+  --dk-bulk:rgba(226,168,75,.28);--dk-aisle:rgba(243,243,244,.04);--dk-ramp:rgba(56,201,122,.56);--dk-lbl:rgba(243,243,244,.46);
+  --bfl-brk:rgba(226,168,75,.52);
+  --r-card:12px;--r-ctl:8px;--r-tag:6px;
+  --ctl-h:36px;--ico-s:36px;
+  --sans:"Inter","Inter Fallback",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+html[data-theme="light"]{
+  /* LOCKED ROG Cyberpunk White Tokens (DESIGN_SYSTEM.md §0.2) */
+  --bg:#f2f5f9;--bg2:#e9eef5;--panel:#ffffff;--panel2:#e4eaf2;--panel3:#d8e0ec;
+  --line:#d4dce7;--line2:#b8c4d4;--line3:#94a3b8;
+  --text:#0d1117;--muted:#475569;--dim:#556479;
+  --accent:#9a5a06;--accent2:#7c4704;--accent-fg:#ffffff;
+  --good:#0c7540;--warn:#9a4a08;--bad:#c23030;
+  --stanton:#255d78;--pyro:#ad4e20;--nyx:#495275;
+  --stage-bg:#eef2f7;
+  --stage-glow:rgba(255,255,255,.80);
+  --stage-mid:rgba(226,232,240,.34);
+  --stage-dot:rgba(13,17,23,.085);
+  --sp-t:#d6dfe9;--sp-bh:#e9eef5;--sp-l:#bcc8d8;--sp-r:#9aa9bd;--sp-b:#7d8da3;--sp-bb:#8a9ab0;--sp-cap:#94a3b8;--sp-inset:#475569;
+  --sp-edge:rgba(13,17,23,.20);--sp-seam:rgba(13,17,23,.16);
+  --sp-ct:#8d9db3;--sp-cbh:#aebcd0;--sp-cl:#728298;--sp-cr:#5b6a80;--sp-cb:#465368;
+  --sp-cedge:rgba(154,90,6,.34);--sp-gold:rgba(154,90,6,.88);
+  --slot-plate:rgba(154,90,6,.075);--slot-fill:rgba(154,90,6,.03);--slot-edge:rgba(154,90,6,.44);
+  --slot-bk:rgba(13,17,23,.13);--slot-dv:rgba(154,90,6,.22);--slot-brk:rgba(154,90,6,.86);--slot-lbl:rgba(154,90,6,.78);
+  --bx-hi:rgba(255,255,255,.58);--bx-rib:rgba(13,17,23,.18);--bx-lbl-inv:rgba(255,255,255,.92);
+  --dk-top:#e2e8f0;--dk-rim-l:#c2cedd;--dk-rim-r:#a7b6c9;--dk-edge:rgba(13,17,23,.22);--dk-in:rgba(13,17,23,.09);
+  --dk-bulk:rgba(154,90,6,.34);--dk-aisle:rgba(13,17,23,.045);--dk-ramp:rgba(12,117,64,.58);--dk-lbl:rgba(13,17,23,.48);
+  --bfl-brk:rgba(154,90,6,.58);
+}
+
+*,*::before,*::after{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+svg{display:block;flex-shrink:0}
+html{margin:0;padding:0;background:var(--bg);color:var(--text);color-scheme:dark;font-family:var(--sans);font-size:14px;line-height:1.4;-webkit-text-size-adjust:100%}
+html[data-theme="light"]{color-scheme:light}
+html.no-trans *,html.no-trans *::before,html.no-trans *::after{transition:none!important}
+body{margin:0;padding:0;background:var(--bg);color:var(--text);min-height:100dvh;overflow-x:clip}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.num{font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;color:inherit}
+
+/* Neutral CargoDeck Controls (Rule #9: no muddy colored pill backgrounds) */
+button{
+  cursor:pointer;border:1px solid var(--line2);background:var(--panel2);color:var(--text);
+  border-radius:var(--r-ctl);height:var(--ctl-h);padding:0 12px;line-height:1;
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;
+  transition:background-color .12s,border-color .12s,color .12s;
+}
+@media (hover:hover) and (pointer:fine){
+  button:hover{border-color:var(--line3);background:var(--panel3)}
+  button.pri:hover{background:var(--accent2);border-color:var(--accent2)}
+}
+button:active{opacity:.88}
+button:disabled{opacity:.42;cursor:not-allowed}
+button.pri{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}
+button.ghost{background:var(--bg2);border-color:var(--line);color:var(--muted)}
+button.on{background:var(--panel2);border-color:var(--line2);color:var(--accent);font-weight:600}
+button.bad-txt{color:var(--bad)}
+button.sm{height:30px;padding:0 10px;font-size:12px;border-radius:var(--r-tag)}
+button.ico{width:var(--ico-s);height:var(--ico-s);padding:0;display:inline-grid;place-items:center}
+button.ico.sm{width:30px;height:30px;border-radius:var(--r-tag)}
+button.ico svg{width:16px;height:16px}
+
+/* Neutral Pills & Badges (Rule #9) */
+.pill{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  height:24px;padding:0 8px;border-radius:var(--r-tag);font-size:12px;font-weight:600;line-height:1;
+  border:1px solid var(--line2);background:var(--panel2);color:var(--text);white-space:nowrap;
+}
+.pill.muted{color:var(--muted);border-color:var(--line)}
+.pill.acc{color:var(--accent)}
+.pill.ok{color:var(--good)}
+.pill.warn{color:var(--warn)}
+.pill.bad{color:var(--bad)}
+.pill.sys-stanton{color:var(--stanton)}
+.pill.sys-pyro{color:var(--pyro)}
+.pill.sys-nyx{color:var(--nyx)}
+
+/* Segmented Bar (matches CargoDeck Website .seg3) */
+.seg{
+  display:inline-flex;align-items:center;gap:2px;padding:2px;
+  border-radius:var(--r-ctl);background:var(--bg2);border:1px solid var(--line);
+}
+.seg:empty{display:none}
+.seg button{
+  height:28px;padding:0 10px;border:1px solid transparent;background:transparent;
+  color:var(--muted);font-size:12px;font-weight:500;border-radius:var(--r-tag);
+}
+.seg button.on{
+  background:var(--panel2);border-color:var(--line2);color:var(--text);font-weight:600;
+}
+.seg button.on.acc{color:var(--accent)}
+
+/* Header (exact CargoDeck Wordmark §0.1) */
+.top{
+  position:sticky;top:0;z-index:30;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 16px;padding-top:calc(10px + env(safe-area-inset-top));
+  background:var(--panel);border-bottom:1px solid var(--line);
+}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand-ico{
+  width:32px;height:32px;border-radius:var(--r-ctl);background:var(--bg2);border:1px solid var(--line);
+  display:inline-grid;place-items:center;flex:none;
+}
+.brand-ico svg{width:20px;height:20px}
+.brand-meta{min-width:0;display:flex;flex-direction:column;gap:2px}
+.brand-row{display:flex;align-items:center;gap:8px;min-width:0}
+.ltxt{display:inline-flex;align-items:center;gap:4px;font-size:16px;font-weight:700;letter-spacing:-0.02em;line-height:1;color:var(--text);white-space:nowrap}
+.ltxt span{color:var(--accent)}
+.bsub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.2}
+.top-mid{display:none;align-items:center}
+.top-r{display:flex;align-items:center;gap:6px;flex:none}
+
+/* Fullscreen / Crash Notice Bars (strict neutral Rule #9) */
+.banner{
+  display:none;margin:10px calc(14px + env(safe-area-inset-right)) 0 calc(14px + env(safe-area-inset-left));padding:10px 12px;border-radius:var(--r-card);
+  border:1px solid var(--line2);background:var(--panel);
+  align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+}
+.banner.show{display:flex}
+.banner-txt{font-size:13px;color:var(--muted);min-width:0;flex:1}
+.banner-txt b{color:var(--bad);margin-right:6px}
+.fs-tip{
+  display:none;margin:10px calc(14px + env(safe-area-inset-right)) 0 calc(14px + env(safe-area-inset-left));padding:8px 12px;border-radius:var(--r-ctl);
+  border:1px solid var(--line);background:var(--panel);
+  align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);
+}
+.fs-tip.show{display:flex}
+.fs-tip-acts{display:flex;align-items:center;gap:6px;flex:none}
+
+/* Auth Gate */
+.gate{position:fixed;inset:0;z-index:100;background:var(--bg);display:none;align-items:center;justify-content:center;padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+.gate.show{display:flex}
+.gate-card{
+  width:100%;max-width:380px;background:var(--panel);border:1px solid var(--line2);
+  border-radius:var(--r-card);padding:20px;display:flex;flex-direction:column;gap:12px;
+}
+.gate-card h2{margin:0;font-size:17px;font-weight:700}
+.gate-card p{margin:0;color:var(--muted);font-size:13px}
+.gate-card input{
+  width:100%;height:42px;padding:0 12px;border-radius:var(--r-ctl);
+  border:1px solid var(--line2);background:var(--bg2);font-family:var(--mono);font-size:14px;outline:none;
+}
+.gate-card input:focus{border-color:var(--accent)}
+
+/* Main Workspace */
+#deckWrap{
+  padding:14px 16px 24px;display:grid;gap:14px;align-items:start;
+  transition:transform .8s ease,filter .6s ease;
+}
+#deckWrap.oled-dim,.top.oled-dim,.bnav.oled-dim{filter:brightness(.46)}
+.top,.bnav{transition:transform .8s ease,filter .6s ease}
+.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+
+/* Cards */
+.card{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r-card);
+  padding:14px;display:flex;flex-direction:column;gap:12px;min-width:0;
+}
+.card.folded{gap:0;padding-top:11px;padding-bottom:11px}
+.card.folded > :not(.chd){display:none!important}
+.chd{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
+.chd-r{display:inline-flex;align-items:center;gap:6px;flex:none}
+.card[data-fold] > .chd{cursor:pointer;user-select:none}
+.fold-btn{
+  width:26px;height:26px;padding:0;border-radius:var(--r-tag);display:inline-grid;place-items:center;
+  background:transparent;border:1px solid transparent;color:var(--dim);flex:none;
+}
+.fold-btn svg{width:14px;height:14px;transition:transform .14s ease}
+.card.folded .fold-btn svg{transform:rotate(-90deg)}
+@media (hover:hover) and (pointer:fine){
+  .fold-btn:hover{background:var(--panel2);border-color:var(--line);color:var(--text)}
+}
+.cdd-stage.tall .baysvg{height:min(76dvh,640px)!important}
+.ctitle{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);line-height:1;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.stage-stepbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.step-nav{display:inline-flex;align-items:center;gap:4px}
+.step-nav button{height:30px;padding:0 9px;font-size:12px;border-radius:var(--r-tag)}
+.step-pills{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.step-pill{
+  display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;border-radius:var(--r-tag);
+  border:1px solid var(--line);background:var(--bg2);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;
+}
+.step-pill.on{background:var(--panel2);border-color:var(--line2);color:var(--text);font-weight:600}
+.step-pill.past{color:var(--text);border-color:var(--line)}
+.csub{font-size:12px;color:var(--dim)}
+
+/* Live Progress Flight Director Timeline (Standort Knoten 0 -> gestrichelte Bahn + grüner Live-Punkt -> Ziel 1 -> Ziel 2) */
+.fd-box{
+  background:var(--bg2);border:1px solid var(--line2);border-radius:10px;
+  padding:10px 12px 11px;display:flex;flex-direction:column;gap:0;
+}
+.fd-box.good-edge{border-color:var(--good)}
+.fd-tl{display:grid;grid-template-columns:18px 1fr;column-gap:10px;align-items:center}
+.fd-rc{display:flex;align-items:center;justify-content:center;height:22px;position:relative}
+.fd-m0{
+  width:9px;height:9px;border-radius:50%;background:var(--good);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--good) 24%,transparent);
+  position:relative;z-index:2;
+}
+.fd-m0.anc{
+  width:7px;height:7px;background:var(--bg2);
+  border:1.5px solid color-mix(in srgb,var(--good) 60%,transparent);
+  box-shadow:none;
+}
+.fd-seg01{position:relative;height:28px;width:18px}
+.fd-d-ok,.fd-d-rem{
+  position:absolute;left:50%;transform:translateX(-50%);width:0;
+}
+.fd-d-ok{top:0;height:0;border-left:1.6px dashed var(--good);display:none}
+.fd-d-rem{top:0;bottom:0;border-left:1.6px dashed color-mix(in srgb,var(--dim) 68%,transparent)}
+.fd-live-dot{
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  width:9px;height:9px;border-radius:50%;background:var(--good);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--good) 24%,transparent);
+  z-index:3;display:none;transition:top .28s ease;
+}
+.fd-m1{
+  width:8px;height:8px;transform:rotate(45deg);
+  background:var(--bg2);border:1.6px solid var(--accent);
+  position:relative;z-index:2;
+}
+.fd-m1.near{border-color:var(--good)}
+.fd-seg12{position:relative;height:14px;width:18px}
+.fd-seg12::before{
+  content:"";position:absolute;left:50%;top:0;bottom:0;transform:translateX(-50%);
+  border-left:1.6px dashed color-mix(in srgb,var(--dim) 68%,transparent);
+}
+.fd-m2{
+  width:7px;height:7px;border-radius:50%;background:var(--bg2);
+  border:1.4px solid var(--dim);position:relative;z-index:2;
+}
+.fd-row0,.fd-row1,.fd-row2{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;min-height:22px}
+.fd-s0-name{font-size:14px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.2;min-width:0}
+.fd-s0-name.past{font-size:13px;color:var(--muted);font-weight:500}
+.fd-transit{font-size:11.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.2;min-height:28px;display:flex;align-items:center}
+.fd-transit.live{color:var(--good)}
+.fd-s1-l{display:flex;align-items:center;gap:7px;min-width:0;flex:1}
+.fd-s1-name{font-size:14px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.2}
+.fd-s2-name{font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.fd-row-r{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex:none;font-size:12px;color:var(--dim)}
+.fd-row-r .fd-val{font-size:12.5px;font-weight:600;color:var(--accent)}
+.fd-row-r .fd-val.good{color:var(--good)}
+.fd-row-r .fd-val.muted{color:var(--muted);font-weight:500}
+.fd-tip{margin-top:6px;padding-left:28px;font-size:12px;color:var(--dim);line-height:1.35}
+.fd-qtbar{margin-top:9px;height:4px;border-radius:2px;background:var(--panel3);overflow:hidden}
+.fd-qtbar i{display:block;height:100%;background:var(--good);border-radius:2px;transition:width .25s}
+.leg-hd-r{display:inline-flex;align-items:center;gap:5px;flex:none}
+
+/* KPI Grid & Fuel Bars */
+.kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.kpi{background:var(--bg2);border:1px solid var(--line);border-radius:var(--r-ctl);padding:8px 10px;min-width:0}
+.kpi small{display:block;font-size:11px;color:var(--dim);line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi b{display:block;font-size:14px;font-weight:600;margin-top:3px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi b.ok{color:var(--good)}.kpi b.acc{color:var(--accent)}.kpi b.bad{color:var(--bad)}
+.bars{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.bar-box{background:var(--bg2);border:1px solid var(--line);border-radius:var(--r-ctl);padding:8px 10px}
+.bar-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);margin-bottom:6px;line-height:1}
+.bar-top b{color:var(--text);font-weight:600}
+.bar-trk{height:5px;border-radius:3px;background:var(--panel3);overflow:hidden}
+.bar-trk i{display:block;height:100%;background:var(--stanton);border-radius:3px;transition:width .25s}
+.bar-trk i.qt{background:var(--accent)}
+.bar-trk i.low{background:var(--bad)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+
+/* Contract Card (matches Overlay multi-line contract) */
+.ctr-box{
+  background:var(--bg2);border:1px solid var(--line);border-radius:10px;
+  padding:10px 12px;display:flex;flex-direction:column;gap:6px;
+}
+.ctr-hd{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ctr-hl{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.ctr-hl b{font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ctr-obj{font-size:12px;color:var(--muted);line-height:1.4}
+.ctr-obj2{font-size:12px;color:var(--dim);line-height:1.35}
+.ctr-act{font-size:12px;font-weight:600;color:var(--good)}
+
+/* Route Stops */
+.rbox{display:flex;flex-direction:column;gap:8px}
+.leg{
+  padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg2);
+  display:flex;flex-direction:column;gap:6px;
+}
+.leg.cur{border-color:var(--line2);background:var(--panel2)}
+.leg-hd{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.leg-name{display:flex;align-items:center;gap:8px;min-width:0;font-size:14px;font-weight:600;color:var(--text)}
+.leg-name span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.leg-dot{width:8px;height:8px;border-radius:50%;flex:none}
+.leg-moves{display:flex;flex-direction:column;gap:3px}
+.leg-mv{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+.leg-mv-wrap{display:flex;flex-direction:column;gap:4px}
+.leg-mv-l{display:flex;align-items:center;gap:8px;min-width:0}
+.leg-mv-act{font-weight:600;min-width:48px;color:var(--muted)}
+.leg-mv-act.sell{color:var(--good)}
+.leg-mv-it{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cdot{display:inline-block;width:8px;height:8px;border-radius:2px;flex:none}
+.leg-mv-qty{font-weight:600;color:var(--text);white-space:nowrap;flex:none}
+.leg-crates{display:flex;flex-wrap:wrap;gap:4px;padding-left:56px}
+.ship-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.ship-chip{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  height:30px;padding:0 9px;border-radius:var(--r-ctl);
+  border:1px solid var(--line);background:var(--bg2);font-size:12px;min-width:0;
+}
+.ship-chip small{color:var(--dim);font-size:11px;font-weight:600}
+.ship-chip b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.acts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.acts button{height:40px;font-size:13px;font-weight:600}
+
+/* Interactive 3D CargoDeck CargoGrid Stage (exact .cdd-stage from index.html) */
+.grid-head-r{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.grid-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.cdd-stage{
+  position:relative;width:100%;border-radius:10px;border:1px solid var(--line2);overflow:hidden;
+  contain:layout style paint;
+  background-color:var(--stage-bg);
+  background-image:
+    radial-gradient(ellipse 76% 68% at 50% 48%,var(--stage-glow) 0%,var(--stage-mid) 54%,transparent 84%),
+    radial-gradient(circle,var(--stage-dot) 1px,transparent 1px);
+  background-size:100% 100%,22px 22px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.035),inset 0 -18px 28px -18px rgba(0,0,0,.45);
+  user-select:none;-webkit-user-select:none;
+}
+html[data-theme="light"] .cdd-stage{box-shadow:inset 0 1px 2px rgba(13,17,23,.05)}
+.cdd-stage .baysvg{
+  display:block;width:100%;height:340px;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;
+}
+.cdd-stage.dragging .baysvg{cursor:grabbing}
+.cdd-stage.dragging .baysvg *{cursor:grabbing;pointer-events:none}
+/* Exact 1:1 Website 3D CargoGrid SVG classes (index.html) */
+.bfl{pointer-events:none}
+.bfl .bt{fill:color-mix(in srgb,var(--panel2) 92%,var(--accent) 4%);stroke:color-mix(in srgb,var(--text) 34%,transparent);stroke-width:1}
+html[data-theme="light"] .bfl .bt{fill:#e4eaf2;stroke:rgba(13,17,23,.28)}
+.bfl path{fill:none;stroke:color-mix(in srgb,var(--text) 14%,transparent);stroke-width:.6}
+.bfl .be{fill:color-mix(in srgb,var(--text) 22%,var(--bg));stroke:none}
+.bfl .bfl-brk{fill:none;stroke:var(--bfl-brk);stroke-width:1.15;stroke-linecap:square}
+.bdeck-g,.bspine,.bcollar,.bclamp,.bslot{pointer-events:none}
+.bdeck-top{fill:var(--dk-top);stroke:var(--dk-edge);stroke-width:.95;stroke-linejoin:round}
+.bdeck-rim-l{fill:var(--dk-rim-l);stroke:var(--dk-edge);stroke-width:.65;stroke-linejoin:round}
+.bdeck-rim-r{fill:var(--dk-rim-r);stroke:var(--dk-edge);stroke-width:.65;stroke-linejoin:round}
+.bdeck-in{fill:none;stroke:var(--dk-in);stroke-width:.7}
+.bdeck-bow{fill:none;stroke:var(--sp-gold);stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
+.bdeck-ramp{fill:none;stroke:var(--dk-ramp);stroke-width:1.25;stroke-linecap:round;stroke-linejoin:round}
+.bdeck-bulk{fill:none;stroke:var(--dk-bulk);stroke-width:1.05;stroke-dasharray:4 2.5}
+.bdeck-aisle{fill:var(--dk-aisle);stroke:var(--dk-in);stroke-width:.6}
+.bdeck-lbl{font-family:var(--sans);font-weight:600;fill:var(--dk-lbl);text-anchor:middle;dominant-baseline:central}
+.bspine polygon{stroke:var(--sp-edge);stroke-width:.65;stroke-linejoin:round}
+.bspine .sp-t{fill:var(--sp-t)}.bspine .sp-bh{fill:var(--sp-bh)}.bspine .sp-l{fill:var(--sp-l)}.bspine .sp-r{fill:var(--sp-r)}.bspine .sp-b{fill:var(--sp-b)}.bspine .sp-bb{fill:var(--sp-bb)}
+.bspine .sp-cap{fill:var(--sp-cap);stroke:var(--sp-edge);stroke-width:.75}
+.bspine .sp-inset{fill:var(--sp-inset);stroke:var(--sp-cedge);stroke-width:.7}
+.bspine .sp-seam{fill:none;stroke:var(--sp-seam);stroke-width:.65}
+.bspine .sp-bow{fill:none;stroke:var(--sp-gold);stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+.bcollar polygon,.bclamp polygon{stroke:var(--sp-cedge);stroke-width:.7;stroke-linejoin:round}
+.bcollar .sp-t,.bclamp .sp-t{fill:var(--sp-ct)}.bcollar .sp-bh{fill:var(--sp-cbh)}.bcollar .sp-l,.bclamp .sp-l{fill:var(--sp-cl)}.bcollar .sp-r,.bclamp .sp-r{fill:var(--sp-cr)}.bcollar .sp-b,.bclamp .sp-b{fill:var(--sp-cb)}.bcollar .sp-bb{fill:var(--sp-cr)}
+.bcollar .sp-cap{fill:var(--sp-cl);stroke:var(--sp-cedge);stroke-width:.75}
+.bcollar .sp-trim,.bclamp .sp-trim{fill:none;stroke:var(--sp-gold);stroke-width:1.15;stroke-linecap:round}
+.bslot .bslot-f{fill:var(--slot-fill);stroke:none}
+.bslot .bslot-bk{fill:none;stroke:var(--slot-bk);stroke-width:.6;stroke-dasharray:2.5 3.5}
+.bslot .bslot-ed{fill:none;stroke:var(--slot-edge);stroke-width:.8;stroke-dasharray:4.5 3.5}
+.bslot .bslot-brk{fill:none;stroke:var(--slot-brk);stroke-width:1.35;stroke-linecap:square}
+.bslot .bslot-lbl{font-family:var(--sans);font-weight:600;fill:var(--slot-lbl);text-anchor:middle;dominant-baseline:central}
+.bay .bx{cursor:pointer}
+.bay .bx polygon.ft,.bay .bx polygon.fs{stroke-width:.7;stroke-linejoin:round}
+html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx polygon.fs{stroke-opacity:.68}
+.bay .bx .bx-hi{fill:none;stroke:var(--bx-hi);stroke-width:.85;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+.bay .bx .bx-rib{fill:none;stroke:var(--bx-rib);stroke-width:.65;pointer-events:none}
+.bay .bx.ghost polygon{fill:color-mix(in srgb,var(--c) 5%,transparent);stroke:var(--c);stroke-dasharray:3 2.5;stroke-opacity:.48;stroke-width:.85;stroke-linejoin:round}
+.bay .bx.ghost .bx-hi,.bay .bx.ghost .bx-rib,.bay .bx.ghost .bx-lbl-g{display:none}
+.bay .bx.dimmed{opacity:.54}
+.bay:not(.dragging) .bx:not(.ghost):hover polygon{stroke:#fff;stroke-width:1.1}
+.bay:not(.dragging) .bx.ghost:hover polygon{fill:color-mix(in srgb,var(--c) 18%,transparent);stroke-opacity:.85}
+.bx-lbl-g{pointer-events:none;user-select:none;text-rendering:geometricPrecision;shape-rendering:geometricPrecision}
+.bx-scu{font-family:var(--sans);font-weight:600;fill:rgba(10,12,16,.84);text-anchor:middle;dominant-baseline:central}
+.bx-scu.bx-lbl-inv{fill:var(--bx-lbl-inv);opacity:.9}
+.stage-top-r{
+  position:absolute;top:10px;right:10px;z-index:5;display:flex;align-items:center;gap:4px;
+}
+.baycomp{
+  position:absolute;left:10px;bottom:10px;z-index:5;
+  display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px 0 6px;border-radius:var(--r-tag);
+  background:color-mix(in srgb,var(--panel) 92%,transparent);border:1px solid var(--line2);
+  color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;backdrop-filter:blur(6px);
+}
+.baycomp svg{width:16px;height:16px}
+.stage-hint{
+  position:absolute;right:10px;bottom:10px;z-index:4;pointer-events:none;
+  font-size:11px;color:var(--dim);padding:3px 7px;border-radius:var(--r-tag);
+  background:color-mix(in srgb,var(--panel) 84%,transparent);border:1px solid var(--line);
+}
+@media (max-width:520px),(hover:none){.stage-hint{display:none}}
+.crate-tip{
+  position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:6;pointer-events:none;
+  display:none;align-items:center;gap:7px;height:28px;padding:0 10px;border-radius:var(--r-tag);
+  background:var(--panel);border:1px solid var(--line2);font-size:12px;font-weight:600;color:var(--text);
+  white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis;
+}
+.crate-tip.show{display:inline-flex}
+.legend{display:flex;flex-wrap:wrap;gap:6px;font-size:12px}
+.lg-i{
+  display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 8px;border-radius:var(--r-tag);
+  background:var(--bg2);border:1px solid var(--line);color:var(--text);font-weight:500;
+}
+.lg-sw{width:9px;height:9px;border-radius:2px;flex:none}
+.seq-list{display:flex;flex-direction:column;gap:6px;max-height:230px;overflow-y:auto}
+.seq-row{
+  display:flex;flex-direction:column;gap:6px;
+  padding:9px 10px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--bg2);
+  font-size:13px;cursor:pointer;min-height:42px;
+}
+.seq-row.next{border-color:var(--line2);background:var(--panel2)}
+.seq-top{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%}
+.seq-l{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.seq-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;color:var(--text)}
+.seq-sub{color:var(--muted);font-weight:400}
+.seq-r{font-size:12px;color:var(--muted);flex:none;display:inline-flex;align-items:center;gap:6px}
+.bx-chips{display:flex;flex-wrap:wrap;gap:5px;padding-left:17px}
+.bx-chip{
+  display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:var(--r-tag);
+  border:1px solid var(--line);background:var(--panel);color:var(--muted);
+  font-size:11px;font-weight:600;line-height:1;white-space:nowrap;
+}
+.seq-row.next .bx-chip{background:var(--bg2);border-color:var(--line2);color:var(--text)}
+.demo-bar{
+  display:none;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:8px 10px;border-radius:var(--r-ctl);background:var(--bg2);border:1px solid var(--line);
+  font-size:12px;color:var(--muted);
+}
+.demo-bar.show{display:flex}
+
+/* Escape / Combat Card (only on real hit / missile) */
+.esc-card{border-color:var(--bad)}
+.sh-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.sh-face{text-align:center;padding:8px 6px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--bg2)}
+.sh-face small{display:block;font-size:11px;color:var(--dim)}
+.sh-face b{font-size:14px;font-weight:600}
+
+/* Lists, Forms & Tools */
+.list{display:flex;flex-direction:column;gap:6px}
+.row{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:8px 10px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--bg2);font-size:13px;
+}
+.row-l{min-width:0;flex:1}
+.row-l b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-l small{color:var(--muted);font-size:12px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.form-row{display:flex;gap:6px;flex-wrap:wrap}
+.form-row input{
+  flex:1;min-width:74px;height:34px;padding:0 10px;border-radius:var(--r-ctl);
+  border:1px solid var(--line);background:var(--bg2);font-size:13px;outline:none;
+}
+.form-row input:focus{border-color:var(--line2)}
+.cmat-box{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted);
+  padding:8px 10px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--bg2);
+}
+.cmat-box input{
+  width:68px;height:28px;padding:0 8px;border-radius:var(--r-tag);
+  border:1px solid var(--line2);background:var(--panel);color:var(--text);font-family:var(--mono);font-size:13px;
+}
+.cmat-box b{color:var(--accent);font-size:13px}
+
+/* Mobile Portrait Bottom Navigation Dock */
+.bnav{
+  display:none;position:fixed;left:0;right:0;bottom:0;z-index:35;
+  background:color-mix(in srgb,var(--panel) 96%,transparent);border-top:1px solid var(--line);
+  padding:6px 10px calc(6px + env(safe-area-inset-bottom));gap:6px;backdrop-filter:blur(10px);
+}
+.bnav button{
+  flex:1;height:44px;border-radius:var(--r-ctl);background:transparent;border-color:transparent;
+  color:var(--muted);font-size:12px;font-weight:600;flex-direction:column;gap:3px;padding:4px 6px;
+}
+.bnav button svg{width:17px;height:17px}
+.bnav button.on{background:var(--panel2);border-color:var(--line2);color:var(--accent)}
+
+/* Toast */
+.toast{
+  position:fixed;left:50%;bottom:calc(74px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:80;
+  background:var(--panel);border:1px solid var(--line2);color:var(--text);
+  padding:9px 14px;border-radius:var(--r-ctl);font-size:13px;font-weight:600;
+  display:none;max-width:90vw;text-align:center;
+}
+.toast.show{display:block}
+
+/* ===== 1. TOUCH DEVICE NATURAL FULLSCREEN SCROLL (collapses Chrome bottom/top URL bar) ===== */
+@media (pointer:coarse){
+  body{min-height:calc(100lvh + 1px)}
+}
+
+/* ===== 2. PHONE PORTRAIT (<= 767px portrait) ===== */
+@media (max-width:767px) and (orientation:portrait), (max-width:600px){
+  :root{--ctl-h:44px;--ico-s:40px}
+  .top{position:relative;padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top))}
+  .ltxt{font-size:15px}
+  .hide-p{display:none!important}
+  #deckWrap{grid-template-columns:1fr;padding:10px 12px calc(74px + env(safe-area-inset-bottom));gap:10px}
+  .card{padding:12px;gap:10px}
+  .col{display:none}
+  .col.mob-on{display:flex}
+  .bnav{display:flex}
+  .cdd-stage .baysvg{height:min(54vh,380px)}
+  .cdd-stage.tall .baysvg{height:min(60dvh,460px)!important}
+  .acts button{height:44px;font-size:13px}
+  .seg button{height:34px;padding:0 11px;font-size:12px}
+}
+
+/* ===== 3. PHONE LANDSCAPE (short screen height <= 540px & landscape, e.g. 844x390 / 915x412) ===== */
+@media (max-height:540px) and (orientation:landscape){
+  :root{--ctl-h:36px;--ico-s:34px}
+  .top{
+    position:relative;padding:6px 12px;
+    padding-top:calc(6px + env(safe-area-inset-top));
+    padding-left:calc(12px + env(safe-area-inset-left));
+    padding-right:calc(12px + env(safe-area-inset-right));
+  }
+  .brand-ico{width:28px;height:28px}
+  .brand-ico svg{width:18px;height:18px}
+  .ltxt{font-size:14px}
+  .bsub{font-size:11px}
+  .top-mid{display:flex}
+  .hide-l{display:none!important}
+  .bnav{display:none!important}
+  #deckWrap{
+    padding:8px calc(12px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+    gap:10px;
+    grid-template-columns:minmax(290px,46%) 1fr;
+  }
+  #deckWrap.ls-mode-cockpit #colFlight{display:flex}
+  #deckWrap.ls-mode-cockpit #colGrid{display:flex}
+  #deckWrap.ls-mode-cockpit #colTools{display:none}
+  #deckWrap.ls-mode-grid{grid-template-columns:1fr}
+  #deckWrap.ls-mode-grid #colFlight,#deckWrap.ls-mode-grid #colTools{display:none}
+  #deckWrap.ls-mode-grid #colGrid{display:flex}
+  #deckWrap.ls-mode-tools{grid-template-columns:1fr 1fr}
+  #deckWrap.ls-mode-tools #colFlight,#deckWrap.ls-mode-tools #colGrid{display:none}
+  #deckWrap.ls-mode-tools #colTools{display:contents}
+  .card{padding:10px 12px;gap:9px}
+  .cdd-stage .baysvg{height:max(210px,calc(100dvh - 150px))}
+  #deckWrap.ls-mode-grid .cdd-stage .baysvg{height:max(240px,calc(100dvh - 130px))}
+  .toast{bottom:calc(16px + env(safe-area-inset-bottom))}
+}
+
+/* ===== 4. TABLET / IPAD (768px..1199px, tall enough) ===== */
+@media (min-width:768px) and (max-width:1199px) and (min-height:541px){
+  #deckWrap{grid-template-columns:minmax(320px,41%) 1fr}
+  #colTools{grid-column:1 / -1;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .cdd-stage .baysvg{height:380px}
+}
+
+/* ===== 5. DESKTOP / SECOND MONITOR (>= 1200px, tall enough) ===== */
+@media (min-width:1200px) and (min-height:541px){
+  #deckWrap{grid-template-columns:356px minmax(460px,1fr) 332px;max-width:1880px;margin:0 auto;width:100%}
+  .cdd-stage .baysvg{height:430px}
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="brand-ico" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none">
+        <rect x="2.5" y="2.5" width="8.5" height="8.5" rx="2" fill="currentColor"/>
+        <rect x="13" y="2.5" width="8.5" height="8.5" rx="2" fill="var(--accent)"/>
+        <rect x="2.5" y="13" width="8.5" height="8.5" rx="2" fill="currentColor"/>
+        <rect x="13.25" y="13.25" width="8" height="8" rx="1.8" stroke="currentColor" stroke-opacity=".38" stroke-width="1.5"/>
+      </svg>
+    </span>
+    <div class="brand-meta">
+      <div class="brand-row">
+        <b class="ltxt">Cargo<span>Deck</span></b>
+        <span class="pill muted hide-p" id="connPill">Standby</span>
+      </div>
+      <div class="bsub" id="hdrSub">Verbinde mit Capture…</div>
+    </div>
+  </div>
+
+  <!-- Landscape Phone inline mode switch (replaces bottom dock so zero height is wasted) -->
+  <div class="top-mid">
+    <div class="seg" id="lsSeg">
+      <button type="button" class="on acc" data-ls="cockpit" id="lsCockpit">Cockpit</button>
+      <button type="button" data-ls="grid" id="lsGrid">3D Frachtraum</button>
+      <button type="button" data-ls="tools" id="lsTools">Tools</button>
+    </div>
+  </div>
+
+  <div class="top-r">
+    <span class="pill mono hide-p hide-l" id="srvPill" style="display:none">SRV</span>
+    <button type="button" class="ico" id="btnFs" title="Vollbild" aria-label="Vollbild">
+      <svg id="icoFs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+    </button>
+    <button type="button" class="ico" id="btnWake" title="Display wach halten" aria-label="Display wach halten">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-4 12.7V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.3A7 7 0 0 0 12 2Z"/><path d="M9 21h6"/></svg>
+    </button>
+    <button type="button" class="ico hide-p hide-l" id="btnOled" title="OLED Schutz" aria-label="OLED Schutz">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    </button>
+    <button type="button" class="ico" id="btnTheme" title="Dark / ROG White" aria-label="Theme wechseln">
+      <svg id="icoTheme" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="fs-tip" id="fsTip">
+  <span id="fsTipTxt">Für echtes Vollbild ohne Browserleiste einfach antippen</span>
+  <div class="fs-tip-acts">
+    <button type="button" class="sm pri" id="btnFsGo">Vollbild</button>
+    <button type="button" class="ico sm ghost" id="btnFsClose" aria-label="Schließen">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+</div>
+
+<div class="banner" id="crashBanner">
+  <div class="banner-txt"><b id="crashTitle">DO NOT CLAIM!</b><span id="crashDesc">Abrupter Abbruch mit Fracht erkannt. Erst Shard Recovery abwarten.</span></div>
+  <button type="button" class="sm bad-txt" id="btnCrashAck">Verstanden</button>
+</div>
+
+<div class="gate" id="authGate">
+  <div class="gate-card">
+    <div style="display:flex;align-items:center;gap:10px">
+      <span class="brand-ico" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none"><rect x="2.5" y="2.5" width="8.5" height="8.5" rx="2" fill="currentColor"/><rect x="13" y="2.5" width="8.5" height="8.5" rx="2" fill="var(--accent)"/><rect x="2.5" y="13" width="8.5" height="8.5" rx="2" fill="currentColor"/><rect x="13.25" y="13.25" width="8" height="8" rx="1.8" stroke="currentColor" stroke-opacity=".38" stroke-width="1.5"/></svg>
+      </span>
+      <h2 id="gateH">Flight Deck verbinden</h2>
+    </div>
+    <p id="gateP">Scanne den QR Code in CargoDeck Capture oder gib den Sitzungs Token ein.</p>
+    <input type="text" id="tokIn" placeholder="Token (z.B. a8f2c9…)" autocomplete="off" spellcheck="false">
+    <button type="button" class="pri" id="btnTokGo">Verbinden</button>
+  </div>
+</div>
+
+<main id="deckWrap" class="ls-mode-cockpit">
+  <!-- COLUMN 1: 2-STEP FLIGHT DIRECTOR, TELEMETRY & ACTIVE ROUTE -->
+  <section class="col mob-on" id="colFlight" data-tab="flight">
+    <!-- Combat / Escape Strip (strictly only on real hit / missile) -->
+    <article class="card esc-card" id="escCard" style="display:none">
+      <div class="chd"><span class="ctitle" style="color:var(--bad)" id="tEsc">FLUCHT · SCHILDE</span><span class="pill bad" id="escMode">HIT</span></div>
+      <div class="sh-grid" id="shGrid"></div>
+      <div class="kpis">
+        <div class="kpi"><small>Boost</small><b class="mono" id="escBoost">-</b></div>
+        <div class="kpi"><small>Decoy / Noise</small><b class="mono" id="escCm">-</b></div>
+      </div>
+    </article>
+
+    <!-- 2-Step Cockpit Flight Director + Live SC 5.0 Telemetry -->
+    <article class="card" data-fold="flight">
+      <div class="chd">
+        <span class="ctitle" id="tFlight">FLUG &amp; NAVIGATION</span>
+        <span class="pill muted" id="sysPill">Standby</span>
+      </div>
+
+      <!-- In-Ship Compact Status Strip (Shields · Weapons/Mode · CM, right above route like Overlay) -->
+      <div class="ship-strip" id="shipStrip" style="display:none">
+        <div class="ship-chip"><small>SHD</small><b class="mono" id="ssShd">-</b></div>
+        <div class="ship-chip"><small id="ssWpnL">MOD</small><b class="mono" id="ssWpn">-</b></div>
+        <div class="ship-chip"><small>CM</small><b class="mono" id="ssCm">-</b></div>
+      </div>
+
+      <div class="fd-box" id="fdBox">
+        <div class="fd-tl" id="fdTl">
+          <div class="fd-rc"><span class="fd-m0" id="fdM0"></span></div>
+          <div class="fd-row0" id="fdRow0">
+            <span class="fd-s0-name" id="fdStep0">Warte auf Star Citizen Telemetrie</span>
+            <span class="fd-row-r" id="fdRight0"></span>
+          </div>
+
+          <div class="fd-seg01" id="fdSeg01" style="display:none">
+            <span class="fd-d-ok" id="fdDashOk"></span>
+            <span class="fd-d-rem" id="fdDashRem"></span>
+            <span class="fd-live-dot" id="fdLiveDot"></span>
+          </div>
+          <div class="fd-transit mono" id="fdTransit" style="display:none"></div>
+
+          <div class="fd-rc" id="fdRc1" style="display:none"><span class="fd-m1" id="fdM1"></span></div>
+          <div class="fd-row1" id="fdRow1" style="display:none">
+            <div class="fd-s1-l">
+              <span class="pill acc" id="fdBadge" style="display:none">Sprung</span>
+              <span class="fd-s1-name" id="fdStep1"></span>
+            </div>
+            <span class="fd-row-r" id="fdRight1"></span>
+          </div>
+
+          <div class="fd-seg12" id="fdSeg12" style="display:none"></div>
+          <div id="fdSp12" style="display:none;height:14px"></div>
+
+          <div class="fd-rc" id="fdRc2" style="display:none"><span class="fd-m2" id="fdM2"></span></div>
+          <div class="fd-row2" id="fdRow2" style="display:none">
+            <span class="fd-s2-name" id="fdStep2"></span>
+            <span class="fd-row-r" id="fdRight2"></span>
+          </div>
+        </div>
+        <div class="fd-tip" id="fdTip" style="display:none"></div>
+        <div class="fd-qtbar" id="fdQtBar" style="display:none"><i id="fdQtFill" style="width:0%"></i></div>
+      </div>
+
+      <!-- Live Tracked SC 5.0 Contract -->
+      <div class="ctr-box" id="ctrBox" style="display:none">
+        <div class="ctr-hd">
+          <div class="ctr-hl">
+            <span class="pill ok mono" id="ctrProg">SC</span>
+            <b id="ctrTitle">-</b>
+          </div>
+          <span class="pill acc mono" id="ctrLeft" style="display:none"></span>
+        </div>
+        <div class="ctr-obj" id="ctrObj"></div>
+        <div class="ctr-obj2" id="ctrObj2" style="display:none"></div>
+        <div class="ctr-act" id="ctrAct" style="display:none"></div>
+      </div>
+
+      <div class="kpis">
+        <div class="kpi"><small id="kSpdL">Tempo</small><b class="mono" id="kSpd">0 km/h</b></div>
+        <div class="kpi"><small id="kAltL">Höhe / Modus</small><b class="mono" id="kAlt">-</b></div>
+      </div>
+      <div class="bars">
+        <div class="bar-box"><div class="bar-top"><span>H2</span><b class="mono" id="h2Pct">-</b></div><div class="bar-trk"><i id="h2Bar" style="width:0%"></i></div></div>
+        <div class="bar-box"><div class="bar-top"><span>QT</span><b class="mono" id="qtPct">-</b></div><div class="bar-trk"><i class="qt" id="qtBar" style="width:0%"></i></div></div>
+      </div>
+      <div class="chips" id="safetyChips" style="display:none"></div>
+    </article>
+
+    <!-- Active Route & Quick Controls -->
+    <article class="card" data-fold="route">
+      <div class="chd">
+        <span class="ctitle" id="tRoute">AKTIVE ROUTE</span>
+        <span class="mono" style="font-size:13px;color:var(--good);font-weight:600" id="rtProfit"></span>
+      </div>
+      <div class="rbox" id="routeBox">
+        <div class="row"><div class="row-l"><b id="noRouteT">Keine aktive Route</b><small id="noRouteS">Starte auf sccargodeck.com eine Handels oder Hauling Route.</small></div></div>
+      </div>
+      <div class="acts">
+        <button type="button" class="pri" data-cmd="scan" id="cmdScan">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2m10 0h2a2 2 0 0 1 2 2v2m0 10v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+          <span id="cmdScanT">Scannen</span>
+        </button>
+        <button type="button" data-cmd="recalc" id="cmdRecalc">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+          <span id="cmdRecalcT">Neu rechnen</span>
+        </button>
+        <button type="button" data-cmd="prev" id="cmdPrev">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+          <span id="cmdPrevT">Zurück</span>
+        </button>
+        <button type="button" data-cmd="next" id="cmdNext">
+          <span id="cmdNextT">Weiter</span>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+    </article>
+  </section>
+
+  <!-- COLUMN 2: REAL INTERACTIVE 3D CARGODECK CARGO GRID -->
+  <section class="col" id="colGrid" data-tab="grid">
+    <article class="card" data-fold="grid">
+      <div class="chd">
+        <span class="ctitle" id="tGrid">3D FRACHTRAUM</span>
+        <div class="grid-head-r">
+          <span class="pill ok" id="gridAutoPill" style="display:none">Auto Load</span>
+          <span class="pill mono" id="gridMeta">0 / 0 SCU</span>
+        </div>
+      </div>
+
+      <div class="demo-bar" id="demoBar">
+        <span id="demoLbl">3D Vorschau (ohne aktive Route)</span>
+        <div class="seg" id="demoSeg">
+          <button type="button" class="on" data-demo="deck">C2 Hercules</button>
+          <button type="button" data-demo="hull">Hull C</button>
+          <button type="button" data-demo="cat">Caterpillar</button>
+        </div>
+      </div>
+
+      <div class="grid-toolbar">
+        <div class="stage-stepbar">
+          <div class="step-nav">
+            <button type="button" class="ico sm" id="btnStepPrev" title="Schritt zurück" aria-label="Schritt zurück">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+            <button type="button" class="ico sm" id="btnStepNext" title="Nächster Ladeschritt" aria-label="Nächster Ladeschritt">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+          </div>
+          <div class="step-pills" id="stepBtns"></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <div class="seg" id="camBtns">
+            <button type="button" class="on" data-cam="iso" id="camIso">Iso</button>
+            <button type="button" data-cam="rear" id="camRear">Heck</button>
+            <button type="button" data-cam="top" id="camTop">Oben</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="cdd-stage bay" id="gridStage">
+        <svg class="baysvg" id="cargoSvg" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="crate-tip" id="crateTip"></div>
+        <div class="stage-top-r">
+          <button type="button" class="ico sm" id="btnZOut" title="Herauszoomen" aria-label="Herauszoomen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="12" x2="18" y2="12"/></svg>
+          </button>
+          <button type="button" class="ico sm" id="btnZIn" title="Hereinzoomen" aria-label="Hereinzoomen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="6" x2="12" y2="18"/><line x1="6" y1="12" x2="18" y2="12"/></svg>
+          </button>
+          <button type="button" class="ico sm" id="btnGridTall" title="3D Ansicht vergrößern" aria-label="3D Ansicht vergrößern">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </button>
+          <button type="button" class="ico sm" id="btnCamReset" title="Ansicht einpassen" aria-label="Ansicht einpassen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
+        </div>
+        <button type="button" class="baycomp" id="btnCompass" title="Bug Ansicht zurücksetzen">
+          <svg id="compSvg" viewBox="0 0 24 24" fill="none"><polygon points="12,3 16,13 12,11 8,13" fill="var(--accent)"/><polygon points="12,21 15,13 12,14.5 9,13" fill="var(--dim)"/></svg>
+          <span id="compLbl">BUG</span>
+        </button>
+        <div class="stage-hint" id="stageHint">Ziehen zum Drehen · Tippen = verladen</div>
+      </div>
+
+      <div class="legend" id="gridLegend"></div>
+
+      <div class="chd" style="margin-top:2px">
+        <span class="ctitle" id="tSeq">LADEPLAN REIHENFOLGE</span>
+        <span class="mono csub" id="gridProg">0 / 0</span>
+      </div>
+      <div class="seq-list" id="seqList"></div>
+    </article>
+  </section>
+
+  <!-- COLUMN 3: SESSION LEDGER, SCHIFFE, TIMER & BLUEPRINTS -->
+  <section class="col" id="colTools" data-tab="tools">
+    <article class="card" data-fold="ledger">
+      <div class="chd">
+        <span class="ctitle" id="tLedger">SESSION LEDGER</span>
+        <span class="mono" style="font-size:13px;font-weight:600" id="ledNet">0 aUEC</span>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><small id="kRealH">Echte aUEC/h</small><b class="mono ok" id="ledPerH">-</b></div>
+        <div class="kpi"><small id="kRuns">Flüge / Verluste</small><b class="mono" id="ledRuns">0 / 0</b></div>
+      </div>
+      <div class="form-row">
+        <button type="button" class="sm bad-txt" data-loss="bug" id="btnLossBug">Verlust Bug</button>
+        <button type="button" class="sm bad-txt" data-loss="crash" id="btnLossCrash">Verlust Crash</button>
+        <button type="button" class="sm bad-txt" data-loss="pirate" id="btnLossPir">Verlust Pirat</button>
+      </div>
+      <div class="list" id="ledgerList"></div>
+    </article>
+
+    <article class="card" data-fold="ships">
+      <div class="chd">
+        <span class="ctitle" id="tShips">WO STEHT MEIN SCHIFF?</span>
+        <span class="pill muted mono" id="shipCnt">0</span>
+      </div>
+      <div class="list" id="shipLocList"></div>
+    </article>
+
+    <article class="card" data-fold="timers">
+      <div class="chd">
+        <span class="ctitle" id="tTimers">TIMER · RAFFINERIE · CMAT 5.0</span>
+        <button type="button" class="sm" id="btnAuto5">Autoload 5m</button>
+      </div>
+      <div class="form-row">
+        <input type="text" id="tmName" placeholder="CRU-L1 · Quantainium" maxlength="40">
+        <input type="number" id="tmMin" min="1" max="4320" value="45" style="max-width:74px">
+        <button type="button" class="sm pri" id="btnTmAdd">Start</button>
+      </div>
+      <div class="list" id="timerList"></div>
+      <div class="cmat-box">
+        <span id="tCmat">SC 5.0 CMAT (~82 % Verlust):</span>
+        <input type="number" id="cmatIn" min="1" max="5000" value="100">
+        <span>SCU →</span>
+        <b class="mono" id="cmatOut">~18 SCU</b>
+      </div>
+    </article>
+
+    <article class="card" id="bpCard" data-fold="bp">
+      <div class="chd">
+        <span class="ctitle" id="tBp">ANGEPINNTE BLUEPRINTS</span>
+        <span class="pill muted mono" id="bpCnt">0</span>
+      </div>
+      <div class="chips" id="bpList"></div>
+    </article>
+  </section>
+</main>
+
+<!-- Phone Portrait Bottom Dock -->
+<nav class="bnav" id="mobNav" aria-label="Navigation">
+  <button type="button" class="on" data-tab="flight" id="navFlight">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+    <span id="navFlightT">Flug &amp; Route</span>
+  </button>
+  <button type="button" data-tab="grid" id="navGrid">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+    <span id="navGridT">3D Frachtraum</span>
+  </button>
+  <button type="button" data-tab="tools" id="navTools">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+    <span id="navToolsT">Schiff &amp; Tools</span>
+  </button>
+</nav>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const STOP_COLS = ["#38c97a","#e2a84b","#5ba4cf","#96bd68","#e07a5f","#d97736","#84b6cc","#d98290"];
+  // 1:1 permanente Industrie-Farben je Ware wie auf sccargodeck.com (index.html COMMODITY_COLORS)
+  const COMMODITY_COLORS = {
+    "medical supplies":"#df626e","lifecure medsticks":"#cf5b8f","stims":"#e37b54","detatrine":"#b86cc4","dcsr2":"#c97488",
+    "thermalfoam":"#49b4c4","compboard":"#58a4b0","audio-visual equipment":"#6594c7","audio visual equipment":"#6594c7",
+    "consumer goods":"#7299bf","bioplastic":"#68b59a","dynaflex":"#5da68a","omnapoxy":"#c79458","carbon-silk":"#7c8ea6",
+    "diamond laminate":"#75b5d9","hexapolymesh coating":"#5e9eb8","construction materials":"#6d8ea8",
+    "recycled material composite":"#d89648","neograph":"#74869c",
+    "gold":"#e2b444","laranite":"#d98245","agricium":"#7ea84c","titanium":"#8fa6bc","aluminum":"#adb8c4","aluminium":"#adb8c4",
+    "tungsten":"#828ea1","copper":"#cf7b52","iron":"#a87665","steel":"#7892ad","tin":"#8cb8b2","cobalt":"#5e89c7",
+    "mercury":"#9ea2c2","silicon":"#9ca298","carbon":"#798594","potassium":"#c49464","atlasium":"#6d98c2","dymantium":"#9685bf",
+    "lindinium":"#b5856c","savrilium":"#c27d57","stileron":"#8295c4","riccite":"#c78e52","partillium":"#9d82c7","torite":"#a38c6d",
+    "ouratite":"#b08f5c","aslarite":"#7e9cb0","sadaryx":"#b57489","elespo":"#7ea39b","jaclium":"#c2865e","saldynium":"#6fa6c7",
+    "beryl":"#46b582","beryllium":"#46b582","diamond":"#7cc6e0","quartz":"#c4a8d4","corundum":"#d46a72","quantainium":"#e69138",
+    "bexalite":"#d66b56","taranite":"#5fb5a8","hephaestanite":"#db7d3b","borase":"#60a8c7","hadanite":"#b86ec2","aphorite":"#5bb37e",
+    "dolivine":"#88b354","janalite":"#4fb0c9","feynmaline":"#7aa8d4","glacosite":"#79c2cf","beradom":"#b8945e",
+    "marok gem":"#c47498","carinite":"#58a8c7","inert materials":"#88919c",
+    "hydrogen":"#5ca8db","hydrogen fuel":"#4e98cc","quantum fuel":"#57b8c9","nitrogen":"#6e90d4","helium":"#70c2bc",
+    "argon":"#7e90cc","methane":"#6ca88a","ammonia":"#56b59b","chlorine":"#9cb84f","fluorine":"#c2be4a","iodine":"#a870b8",
+    "astatine":"#8d7dc9","tritium":"#53b8a6","pressurized ice":"#8ecae0",
+    "processed food":"#73b868","fresh food":"#5cb86a","human food bars":"#94b362","agricultural supplies":"#50ab72",
+    "ck13-gid seed blend":"#6bb364","distilled spirits":"#b37352","sunset berries":"#d66b78","golden medmon":"#d9a94c",
+    "pitambu":"#d49844","prota":"#82ad5e","degnous root":"#a8875a","heart of the woods":"#5b9e6d","revenant pod":"#8d9c56",
+    "revenant tree pollen":"#b8ad54","organics":"#6aa368","osoian hides":"#ad8563","kopion horn":"#a89d76","ranta dung":"#917d5c",
+    "widow":"#b464cf","slam":"#e05e7c","neon":"#45c4b0","e'tam":"#cca443","etam":"#cca443","maze":"#d4729f",
+    "altruciatoxin":"#88b84a","gasping weevil eggs":"#cc7d62","amioshi plague":"#b86678","xa'pyen":"#9b72c9",
+    "glow":"#7ec45a","freeze":"#66b2d6","scrap":"#968878","waste":"#7f8c68",
+    "ship ammunition":"#c98b44","ship decoy countermeasures":"#6c8db8","ship noise countermeasures":"#7f8eb8",
+    "luminalia gift":"#d46a6a","party favors":"#d484b0","souvenirs":"#c99b5d","year of the rat envelope":"#d6635c"
+  };
+  const _commCache = new Map();
+  const safeHex = c => (/^#[0-9a-f]{3,8}$/i.test(String(c || "").trim()) ? String(c).trim() : "#94a3b8");
+  const cleanItemName = name => String(name || "").replace(/\s*\([^)]*\)\s*$/g, "").trim();
+  const extractInlineCrates = name => {
+    const m = /\(([^)]*\bSCU\b[^)]*)\)\s*$/i.exec(String(name || ""));
+    return m ? m[1].trim() : "";
+  };
+  function hslToHex(h, s, l) {
+    s /= 100; l /= 100;
+    const a = s * Math.min(l, 1 - l);
+    const f = n => { const k = (n + h / 30) % 12; const c = l - a * max01(k); return Math.round(255 * c).toString(16).padStart(2, "0"); };
+    const max01 = k => Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return `#${f(0)}${f(8)}${f(4)}`;
+  }
+  function commodityColor(name) {
+    const raw = cleanItemName(name).toLowerCase() || String(name || "").trim().toLowerCase();
+    if (!raw) return "#94a3b8";
+    const hit = _commCache.get(raw);
+    if (hit) return hit;
+    let col = Object.prototype.hasOwnProperty.call(COMMODITY_COLORS, raw) ? COMMODITY_COLORS[raw] : "";
+    if (!col) {
+      const base = raw.replace(/\s*\((ore|raw)\)\s*$/i, "").replace(/\s*-\s*size\s*\d+$/i, "").trim();
+      col = Object.prototype.hasOwnProperty.call(COMMODITY_COLORS, base) ? COMMODITY_COLORS[base] : "";
+    }
+    if (!col) {
+      let h = 2166136261;
+      for (let i = 0; i < raw.length; i++) { h ^= raw.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+      const hue = (h * 137.50776405) % 360, sat = 45 + (h % 13);
+      const baseL = (hue >= 210 && hue <= 295) ? 66 : (hue >= 48 && hue <= 100) ? 48 : (hue > 100 && hue <= 170) ? 51 : (hue > 170 && hue < 210) ? 54 : 59;
+      col = hslToHex(hue, sat, baseL + ((h >>> 8) % 5) - 2);
+    }
+    if (_commCache.size >= 512) _commCache.clear();
+    _commCache.set(raw, col);
+    return col;
+  }
+  const I18N = {
+    de: {
+      disc:"Getrennt · warte auf Capture", live:"Live", standby:"Standby",
+      flight:"FLUG & NAVIGATION", route:"AKTIVE ROUTE", grid:"3D FRACHTRAUM", seq:"LADEPLAN REIHENFOLGE",
+      ledger:"SESSION LEDGER", ships:"WO STEHT MEIN SCHIFF?", timers:"TIMER · RAFFINERIE · CMAT 5.0",
+      bp:"ANGEPINNTE BLUEPRINTS", esc:"FLUCHT · SCHILDE",
+      spd:"Tempo", alt:"Höhe / Modus", realH:"Echte aUEC/h", runs:"Flüge / Verluste",
+      scan:"Scannen", prev:"Zurück", next:"Weiter", recalc:"Neu rechnen",
+      noRouteT:"Keine aktive Route", noRouteS:"Starte auf sccargodeck.com eine Handels oder Hauling Route.",
+      noShip:"Noch keine geparkten Schiffe erfasst.",
+      noBp:"Keine Blueprints angepinnt.",
+      bow:"BUG", empty:"Leer", ready:"FERTIG",
+      tabF:"Flug & Route", tabG:"3D Frachtraum", tabT:"Schiff & Tools",
+      lsC:"Cockpit", lsG:"3D Frachtraum", lsT:"Tools",
+      camIso:"Iso", camRear:"Heck", camTop:"Oben",
+      stageHint:"Ziehen zum Drehen · Tippen = verladen",
+      demoLbl:"3D Vorschau (ohne aktive Route)",
+      fsTip:"Für echtes Vollbild ohne Browserleiste einfach antippen", fsBtn:"Vollbild",
+      go:"Anfliegen", goal:"Ziel", climb:"Steigen", autoLoad:"Auto Load", then:"danach", jump:"Sprung", atDest:"Vor Ort", nearDest:"Anflug",
+      nextStop:"Aktuelles Ziel", buy:"Kauf", sell:"Verkauf",
+      unlocked:"Unverriegelt", rampOpen:"Rampe offen", engOn:"Triebwerke an", cruise:"Cruise", vtol:"VTOL", prox:"Prox Warnung",
+      waitTel:"Warte auf Star Citizen Telemetrie",
+      sent:"Befehl gesendet", err:"Verbindungsfehler",
+      crashTitle:"DO NOT CLAIM!", crashDesc:"Abrupter Abbruch mit Fracht erkannt. Erst Shard Recovery abwarten.", crashDescLoc:"{ship} @ {loc}: Abbruch mit Fracht erkannt. Nicht sofort claimen, erst Shard Recovery abwarten.", crashAck:"Verstanden",
+      lossBug:"Verlust Bug", lossCrash:"Verlust Crash", lossPir:"Verlust Pirat",
+      auto5:"Autoload 5m", tmStart:"Start", tmDef:"Raffinerie", tmPh:"CRU-L1 · Quantainium", tCmat:"SC 5.0 CMAT (~82 % Verlust):",
+      hit:"TREFFER", missile:"RAKETE",
+      gateH:"Flight Deck verbinden", gateP:"Scanne den QR Code in CargoDeck Capture oder gib den Sitzungs Token ein.", gatePh:"Token (z.B. a8f2c9…)", gateGo:"Verbinden",
+      iosFsTip:"Tipp: Zum Startbildschirm hinzufügen", foldAria:"Ein / Ausklappen", delAria:"Löschen", closeAria:"Schließen",
+      btnFs:"Vollbild", btnWake:"Display wach halten", btnOled:"OLED Schutz", btnTheme:"Dark / ROG White",
+      stepPrev:"Schritt zurück", stepNext:"Nächster Ladeschritt", zOut:"Herauszoomen", zIn:"Hereinzoomen", tall:"3D Ansicht vergrößern", fit:"Ansicht einpassen", bowReset:"Bug Ansicht zurücksetzen"
+    },
+    en: {
+      disc:"Disconnected · waiting for Capture", live:"Live", standby:"Standby",
+      flight:"FLIGHT & NAVIGATION", route:"ACTIVE ROUTE", grid:"3D CARGO HOLD", seq:"LOADING ORDER",
+      ledger:"SESSION LEDGER", ships:"WHERE IS MY SHIP?", timers:"TIMERS · REFINERY · CMAT 5.0",
+      bp:"PINNED BLUEPRINTS", esc:"ESCAPE · SHIELDS",
+      spd:"Speed", alt:"Altitude / Mode", realH:"True aUEC/h", runs:"Runs / Losses",
+      scan:"Scan", prev:"Prev", next:"Next", recalc:"Recalc",
+      noRouteT:"No active route", noRouteS:"Start a trade or hauling route on sccargodeck.com.",
+      noShip:"No parked ships recorded yet.",
+      noBp:"No pinned blueprints.",
+      bow:"BOW", empty:"Empty", ready:"READY",
+      tabF:"Flight & Route", tabG:"3D Cargo Hold", tabT:"Ship & Tools",
+      lsC:"Cockpit", lsG:"3D Cargo Hold", lsT:"Tools",
+      camIso:"Iso", camRear:"Rear", camTop:"Top",
+      stageHint:"Drag to rotate · Tap crate = loaded",
+      demoLbl:"3D preview (no active route)",
+      fsTip:"Tap for true fullscreen without browser bar", fsBtn:"Fullscreen",
+      go:"Fly to", goal:"Goal", climb:"Climb", autoLoad:"Auto Load", then:"next", jump:"Jump", atDest:"On site", nearDest:"Approach",
+      nextStop:"Current target", buy:"Buy", sell:"Sell",
+      unlocked:"Unlocked", rampOpen:"Ramp open", engOn:"Engines on", cruise:"Cruise", vtol:"VTOL", prox:"Prox warn",
+      waitTel:"Waiting for Star Citizen telemetry",
+      sent:"Command sent", err:"Connection error",
+      crashTitle:"DO NOT CLAIM!", crashDesc:"Abrupt disconnect with cargo detected. Wait for shard recovery first.", crashDescLoc:"{ship} @ {loc}: Disconnect with cargo detected. Do not claim immediately, wait for shard recovery.", crashAck:"Got it",
+      lossBug:"Loss Bug", lossCrash:"Loss Crash", lossPir:"Loss Pirate",
+      auto5:"Autoload 5m", tmStart:"Start", tmDef:"Refinery", tmPh:"CRU-L1 · Quantainium", tCmat:"SC 5.0 CMAT (~82% loss):",
+      hit:"HIT", missile:"MISSILE",
+      gateH:"Connect Flight Deck", gateP:"Scan the QR code in CargoDeck Capture or enter the session token.", gatePh:"Token (e.g. a8f2c9…)", gateGo:"Connect",
+      iosFsTip:"Tip: Add to Home Screen", foldAria:"Collapse / Expand", delAria:"Delete", closeAria:"Close",
+      btnFs:"Fullscreen", btnWake:"Keep display awake", btnOled:"OLED Protection", btnTheme:"Dark / ROG White",
+      stepPrev:"Previous step", stepNext:"Next loading step", zOut:"Zoom out", zIn:"Zoom in", tall:"Enlarge 3D view", fit:"Reset view", bowReset:"Reset bow view"
+    },
+    fr: {
+      disc:"Déconnecté · attente Capture", live:"En direct", standby:"Veille",
+      flight:"VOL & NAVIGATION", route:"ROUTE ACTIVE", grid:"SOUTE 3D", seq:"ORDRE DE CHARGEMENT",
+      ledger:"JOURNAL SESSION", ships:"OÙ EST MON VAISSEAU ?", timers:"CHRONOS · RAFFINERIE · CMAT 5.0",
+      bp:"PLANS ÉPINGLÉS", esc:"FUITE · BOUCLIERS",
+      spd:"Vitesse", alt:"Altitude / Mode", realH:"aUEC/h réel", runs:"Vols / Pertes",
+      scan:"Scanner", prev:"Préc", next:"Suiv", recalc:"Recalculer",
+      noRouteT:"Aucune route active", noRouteS:"Démarre une route sur sccargodeck.com.",
+      noShip:"Aucun vaisseau garé enregistré.",
+      noBp:"Aucun plan épinglé.",
+      bow:"PROUE", empty:"Vide", ready:"PRÊT",
+      tabF:"Vol & Route", tabG:"Soute 3D", tabT:"Vaisseau & Outils",
+      lsC:"Cockpit", lsG:"Soute 3D", lsT:"Outils",
+      camIso:"Iso", camRear:"Arrière", camTop:"Haut",
+      stageHint:"Glisser pour tourner · Toucher = chargé",
+      demoLbl:"Aperçu 3D (aucune route active)",
+      fsTip:"Toucher pour plein écran sans barre navigateur", fsBtn:"Plein écran",
+      go:"Cap sur", goal:"Cible", climb:"Monter", autoLoad:"Auto Load", then:"ensuite", jump:"Saut", atDest:"Sur place", nearDest:"Approche",
+      nextStop:"Cible actuelle", buy:"Achat", sell:"Vente",
+      unlocked:"Déverrouillé", rampOpen:"Rampe ouverte", engOn:"Moteurs actifs", cruise:"Cruise", vtol:"VTOL", prox:"Alerte prox",
+      waitTel:"En attente de télémétrie Star Citizen",
+      sent:"Commande envoyée", err:"Erreur réseau",
+      crashTitle:"DO NOT CLAIM!", crashDesc:"Déconnexion brutale avec fret détectée. Attends la récupération du shard.", crashDescLoc:"{ship} @ {loc} : Déconnexion avec fret. Ne réclame pas tout de suite, attends la récupération du shard.", crashAck:"Compris",
+      lossBug:"Perte Bug", lossCrash:"Perte Crash", lossPir:"Perte Pirate",
+      auto5:"Autoload 5m", tmStart:"Démarrer", tmDef:"Raffinerie", tmPh:"CRU-L1 · Quantainium", tCmat:"SC 5.0 CMAT (~82 % perte) :",
+      hit:"TOUCHÉ", missile:"MISSILE",
+      gateH:"Connecter Flight Deck", gateP:"Scanne le QR code dans CargoDeck Capture ou saisis le jeton de session.", gatePh:"Jeton (ex. a8f2c9…)", gateGo:"Connecter",
+      iosFsTip:"Astuce : Ajouter à l'écran d'accueil", foldAria:"Replier / Déplier", delAria:"Supprimer", closeAria:"Fermer",
+      btnFs:"Plein écran", btnWake:"Garder l'écran allumé", btnOled:"Protection OLED", btnTheme:"Dark / ROG White",
+      stepPrev:"Étape précédente", stepNext:"Étape suivante", zOut:"Dézoomer", zIn:"Zoomer", tall:"Agrandir la vue 3D", fit:"Ajuster la vue", bowReset:"Réinitialiser la vue proue"
+    }
+  };
+
+  let lang = "de";
+  const T = k => (I18N[lang] || I18N.de)[k] || I18N.de[k] || k;
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" })[c]);
+  const fmtLocale = () => lang === "en" ? "en-US" : (lang === "fr" ? "fr-FR" : "de-CH");
+  const fmt = n => Math.round(Number(n) || 0).toLocaleString(fmtLocale());
+  const fmtK = n => { const a = Math.abs(Number(n) || 0), s = n < 0 ? "-" : ""; return s + (a >= 1e6 ? (a / 1e6).toFixed(2) + "M" : a >= 1e3 ? (a / 1e3).toFixed(1) + "k" : Math.round(a)); };
+  const fmtDist = m => {
+    const v = Math.abs(Number(m) || 0);
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + " Gm";
+    if (v >= 1e6) return (v / 1e6).toFixed(1) + " Mm";
+    if (v >= 1000) return (v / 1000).toFixed(1) + " km";
+    return Math.round(v) + " m";
+  };
+  const fmtSpd = (ms, unit) => {
+    const v = Math.max(0, Number(ms) || 0);
+    if (v >= 3e6) return (v / 299792458).toFixed(2) + " c";
+    if (unit === "ms") return Math.round(v) + " m/s";
+    return fmt(v * 3.6) + " km/h";
+  };
+  const fmtEta = sec => {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const m = Math.floor(s / 60), r = s % 60;
+    return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m` : `${m}:${String(r).padStart(2, "0")}`;
+  };
+  function fallbackCrateChips(scu, maxBox = 32) {
+    let rem = Math.round(Number(scu) || 0);
+    if (rem <= 0) return [];
+    const cap = Math.max(1, Math.min(32, Number(maxBox) || 32));
+    const sizes = [32, 24, 16, 8, 4, 2, 1].filter(s => s <= cap);
+    const out = [];
+    for (const sz of sizes) {
+      const cnt = Math.floor(rem / sz);
+      if (cnt > 0) { out.push(`${cnt}× ${sz} SCU`); rem -= cnt * sz; }
+    }
+    if (rem > 0) out.push(`${rem}× 1 SCU`);
+    return out;
+  }
+  function inferMaxBox(cm, shipName) {
+    if (cm && Array.isArray(cm.blocks) && cm.blocks.length) {
+      let mx = 0;
+      for (const bl of cm.blocks) {
+        const sz = Number(bl && bl[7]) || 0;
+        if (sz > mx && sz <= 32) mx = sz;
+      }
+      if (mx > 0) return mx;
+    }
+    const sn = String(shipName || (cm && cm.ship) || "").toLowerCase();
+    if (/\b(?:hull a|cutlass|freelancer|zeus|nomad|avenger|cutter|pisces|reliant|315p|135c|syulen|intrepid|vulture|prospector|fortune)\b/.test(sn)) return 16;
+    return 32;
+  }
+  function parseCrateChips(bx, scu, maxBox = 32) {
+    const raw = String(bx || "").replace(/\bSCU\b/gi, "").trim();
+    if (!raw) return fallbackCrateChips(scu, maxBox);
+    const parts = raw.split(/\s*\+\s*/).map(s => s.trim()).filter(Boolean);
+    const out = [];
+    for (const part of parts) {
+      const m = /^(\d+)\s*[×x*]\s*(\d+)$/i.exec(part);
+      if (m) out.push(`${m[1]}× ${m[2]} SCU`);
+      else if (/^\d+$/.test(part)) out.push(`1× ${part} SCU`);
+      else out.push(part + (/\bSCU\b/i.test(part) ? "" : " SCU"));
+    }
+    return out;
+  }
+  const lsGet = (k, fb = "") => { try { const v = localStorage.getItem(k); return v == null ? fb : v; } catch { return fb; } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+
+  // Token handling (fragment #t=... keeps token out of HTTP request lines)
+  const hs = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+  const urlTok = hs.get("t") || "";
+  let token = urlTok || lsGet("cd_deck_tok", "");
+  if (urlTok) {
+    lsSet("cd_deck_tok", token);
+    try { history.replaceState(null, "", location.pathname); } catch {}
+  }
+
+  const _htmlCache = new Map();
+  function setHtml(id, html) {
+    if (_htmlCache.get(id) === html) return;
+    _htmlCache.set(id, html);
+    const el = $(id);
+    if (el) el.innerHTML = html;
+  }
+
+  let state = null, grid3d = null, loadStage = 0, loadStageManual = false, lastMapId = "", lastNavIdx = -1, lastNavAt = false, wasAtStart = false, autoGridSwitched = false, failCnt = 0, tmSeq = 0;
+  let demoKind = "deck", themeManual = lsGet("cd_deck_theme_man", "") === "1", appliedTheme = "";
+  let oledOn = lsGet("cd_deck_oled", "0") === "1";
+  let lastTouch = Date.now(), shiftTick = 0, wakeLock = null, wakeWant = false;
+
+  // Built-in 3D Demo Maps (only used when no active route cargoMap exists)
+  const DEMO_MAPS = {
+    deck: {
+      v:1, id:"demo-c2", ship:"C2 Hercules", kind:"deck", cap:696, used:312, maxH:3, ramps:["front","rear"],
+      bays:[{lbl:"Main",x:0,z:0,w:6,l:12,h:3,lvl:0,arm:-1,ring:0}],
+      stops:[{n:1,lbl:"Area18",col:"#e2b444"},{n:2,lbl:"Orison",col:"#46b582"}],
+      blocks:[
+        [0,0,0,0,2,2,4,32,2,1,"A"],[0,2,0,0,2,2,4,32,2,1,"B"],[0,4,0,0,2,2,4,32,2,1,"B"],
+        [0,0,2,0,2,1,4,16,2,1,"A"],[0,2,2,0,2,1,4,16,2,1,"B"],
+        [0,0,0,4,2,2,4,32,2,1,"A"],[0,2,0,4,2,2,4,32,1,2,"B"],[0,4,0,4,2,2,4,32,1,2,"B"],
+        [0,0,0,8,2,2,4,32,1,2,"A"],[0,2,0,8,2,2,4,32,1,2,"B"],[0,4,0,8,2,2,2,16,1,2,"B"],[0,4,0,10,2,1,2,8,1,2,"B"]
+      ],
+      seq:[
+        {s:1,st:2,col:"#46b582",item:"Beryl",dest:"Orison",scu:160,bx:"4×32 + 2×16 SCU",pos:"Bug",z:"A/B"},
+        {s:2,st:1,col:"#e2b444",item:"Gold",dest:"Area18",scu:152,bx:"4×32 + 16 + 8 SCU",pos:"Rampe",z:"A/B"}
+      ]
+    },
+    hull: {
+      v:1, id:"demo-hull", ship:"Hull C", kind:"hull", cap:4608, used:768, maxH:2,
+      bays:[
+        {lbl:"R1A0",w:4,l:4,h:2,ring:0,arm:0},{lbl:"R1A1",w:4,l:4,h:2,ring:0,arm:1},
+        {lbl:"R1A2",w:4,l:4,h:2,ring:0,arm:2},{lbl:"R1A3",w:4,l:4,h:2,ring:0,arm:3},
+        {lbl:"R2A0",w:4,l:4,h:2,ring:1,arm:0},{lbl:"R2A1",w:4,l:4,h:2,ring:1,arm:1},
+        {lbl:"R2A2",w:4,l:4,h:2,ring:1,arm:2},{lbl:"R2A3",w:4,l:4,h:2,ring:1,arm:3}
+      ],
+      stops:[{n:1,lbl:"Everus",col:"#8fa6bc"},{n:2,lbl:"Pyro Gate",col:"#7cc6e0"}],
+      blocks:[
+        [0,0,0,0,2,2,2,128,1,1,""],[1,0,0,0,2,2,2,128,1,1,""],
+        [2,0,0,0,2,2,2,128,1,1,""],[3,0,0,0,2,2,2,128,1,1,""],
+        [4,0,0,0,2,2,2,128,2,2,""],[5,0,0,0,2,2,2,128,2,2,""]
+      ],
+      seq:[
+        {s:1,st:1,col:"#8fa6bc",item:"Titanium",dest:"Everus",scu:512,bx:"16×32 SCU",pos:"Ring 1",z:""},
+        {s:2,st:2,col:"#7cc6e0",item:"Diamond",dest:"Pyro Gate",scu:256,bx:"8×32 SCU",pos:"Ring 2",z:""}
+      ]
+    },
+    cat: {
+      v:1, id:"demo-cat", ship:"Caterpillar", kind:"cat", cap:576, used:272, maxH:2,
+      bays:[{lbl:"NOSE",w:4,l:4,h:2},{lbl:"M4",w:4,l:6,h:2},{lbl:"M3",w:4,l:6,h:2},{lbl:"M2",w:4,l:6,h:2},{lbl:"M1",w:4,l:6,h:2}],
+      stops:[{n:1,lbl:"Area18",col:"#db7d3b"},{n:2,lbl:"Lorville",col:"#e2b444"}],
+      blocks:[
+        [0,0,0,0,2,2,4,32,2,1,"A"],[0,2,0,0,2,2,4,32,2,1,"A"],
+        [1,0,0,0,2,2,4,32,2,1,"A"],[1,2,0,0,2,2,4,32,2,1,"A"],[1,0,0,4,2,2,2,16,2,1,"A"],
+        [2,0,0,0,2,2,4,32,1,2,"B"],[2,2,0,0,2,2,4,32,1,2,"B"],
+        [3,0,0,0,2,2,4,32,1,2,"B"],[3,2,0,0,2,2,4,32,1,2,"B"]
+      ],
+      seq:[
+        {s:1,st:2,col:"#e2b444",item:"Gold",dest:"Lorville",scu:144,bx:"4×32 + 16 SCU",pos:"NOSE · M4",z:"A"},
+        {s:2,st:1,col:"#db7d3b",item:"Hephaestanite",dest:"Area18",scu:128,bx:"4×32 SCU",pos:"M3 · M2",z:"B"}
+      ]
+    }
+  };
+
+  function applyTheme(th, manual = false) {
+    const t = th === "light" ? "light" : "dark";
+    if (t === appliedTheme && !manual) return;
+    const changed = t !== appliedTheme;
+    appliedTheme = t;
+    if (changed) {
+      document.documentElement.classList.add("no-trans");
+      document.documentElement.setAttribute("data-theme", t);
+      void document.documentElement.offsetWidth;
+      document.documentElement.classList.remove("no-trans");
+      lsSet("cd_deck_theme", t);
+      const m = document.querySelector('meta[name="theme-color"]');
+      if (m) m.setAttribute("content", t === "light" ? "#f2f5f9" : "#070708");
+      const ico = $("icoTheme");
+      if (ico) {
+        ico.innerHTML = t === "light"
+          ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>'
+          : '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>';
+      }
+      if (grid3d && grid3d.cm) grid3d.draw();
+    }
+    if (manual) { themeManual = true; lsSet("cd_deck_theme_man", "1"); }
+  }
+  applyTheme(lsGet("cd_deck_theme", "dark"));
+
+  function toast(msg) {
+    const el = $("toast"); el.textContent = msg; el.classList.add("show");
+    clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.remove("show"), 2000);
+  }
+
+  // True Fullscreen API + Chrome/Safari Standalone detection
+  const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
+  const isStandalone = () => window.matchMedia("(display-mode: fullscreen),(display-mode: standalone)").matches || window.navigator.standalone === true;
+  function syncFsUi() {
+    const on = !!fsEl();
+    $("btnFs").classList.toggle("on", on);
+    $("icoFs").innerHTML = on
+      ? '<path d="M4 14h6v6m10-10h-6V4m0 6 7-7M3 21l7-7"/>'
+      : '<path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>';
+    if (on || isStandalone()) $("fsTip").classList.remove("show");
+  }
+  async function toggleFullscreen(forceOn) {
+    const root = document.documentElement;
+    const canFs = !!(root.requestFullscreen || root.webkitRequestFullscreen);
+    if (!canFs) { toast(T("iosFsTip")); return; }
+    try {
+      if (fsEl() && !forceOn) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      } else if (!fsEl()) {
+        if (root.requestFullscreen) await root.requestFullscreen({ navigationUI: "hide" });
+        else if (root.webkitRequestFullscreen) root.webkitRequestFullscreen();
+        toggleWake(true);
+      }
+    } catch {}
+    syncFsUi();
+  }
+  document.addEventListener("fullscreenchange", syncFsUi);
+  document.addEventListener("webkitfullscreenchange", syncFsUi);
+  // Subtle fullscreen prompt once on mobile browser (never shown in standalone/desktop)
+  if (window.matchMedia("(pointer:coarse)").matches && !isStandalone() && lsGet("cd_fs_dismiss", "") !== "1" && (document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen)) {
+    $("fsTip").classList.add("show");
+  }
+
+  // WakeLock API (only available in secure contexts; never duplicate sentinels)
+  const wakeSupported = () => window.isSecureContext && ("wakeLock" in navigator);
+  if (!wakeSupported()) $("btnWake").style.display = "none";
+  async function toggleWake(forceOn) {
+    if (!wakeSupported()) { $("btnWake").style.display = "none"; return; }
+    if (wakeLock && forceOn) return;
+    try {
+      if (wakeLock && !forceOn) { wakeWant = false; const wl = wakeLock; wakeLock = null; await wl.release(); $("btnWake").classList.remove("on"); return; }
+      const wl = await navigator.wakeLock.request("screen");
+      wakeLock = wl;
+      wakeWant = true;
+      $("btnWake").classList.add("on");
+      wl.addEventListener("release", () => { if (wakeLock === wl) wakeLock = null; if (!wakeWant) $("btnWake").classList.remove("on"); });
+    } catch {}
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      if (wakeWant && !wakeLock) toggleWake(true);
+      renderTimers();
+    }
+  });
+
+  // OLED Anti-Burn-In (also covers sticky .top and fixed .bnav)
+  const oledTargets = () => [$("deckWrap"), document.querySelector(".top"), $("mobNav")].filter(Boolean);
+  function wakeOled() {
+    lastTouch = Date.now();
+    for (const el of oledTargets()) el.classList.remove("oled-dim");
+  }
+  ["pointerdown","keydown","scroll"].forEach(ev => addEventListener(ev, wakeOled, { passive: true }));
+  setInterval(() => {
+    const tgts = oledTargets();
+    if (!oledOn) { for (const el of tgts) { el.classList.remove("oled-dim"); el.style.transform = ""; } return; }
+    const dim = (Date.now() - lastTouch) > 180000;
+    shiftTick = (shiftTick + 1) % 4;
+    const tr = `translate(${[0,2,0,-2][shiftTick]}px,${[0,1,-1,0][shiftTick]}px)`;
+    for (const el of tgts) {
+      el.classList.toggle("oled-dim", dim);
+      el.style.transform = tr;
+    }
+  }, 90000);
+  $("btnOled").classList.toggle("on", oledOn);
+
+  // Local Timers (in-memory cache avoids localStorage JSON.parse every second)
+  const TM_KEY = "cd_deck_timers_v1";
+  const loadTimers = () => { try { const a = JSON.parse(localStorage.getItem(TM_KEY) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; } };
+  let timersArr = loadTimers();
+  const saveTimers = a => { timersArr = a.slice(0, 15); lsSet(TM_KEY, JSON.stringify(timersArr)); };
+
+  function applyLang() {
+    document.documentElement.lang = lang;
+    const map = [
+      ["tFlight","flight"],["tRoute","route"],["tGrid","grid"],["tSeq","seq"],["tLedger","ledger"],
+      ["tShips","ships"],["tTimers","timers"],["tBp","bp"],["tEsc","esc"],
+      ["kSpdL","spd"],["kAltL","alt"],["kRealH","realH"],["kRuns","runs"],
+      ["cmdScanT","scan"],["cmdPrevT","prev"],["cmdNextT","next"],["cmdRecalcT","recalc"],
+      ["navFlightT","tabF"],["navGridT","tabG"],["navToolsT","tabT"],
+      ["lsCockpit","lsC"],["lsGrid","lsG"],["lsTools","lsT"],
+      ["camIso","camIso"],["camRear","camRear"],["camTop","camTop"],
+      ["stageHint","stageHint"],["demoLbl","demoLbl"],["compLbl","bow"],
+      ["fsTipTxt","fsTip"],["btnFsGo","fsBtn"],
+      ["crashTitle","crashTitle"],["crashDesc","crashDesc"],["btnCrashAck","crashAck"],
+      ["btnLossBug","lossBug"],["btnLossCrash","lossCrash"],["btnLossPir","lossPir"],
+      ["btnAuto5","auto5"],["btnTmAdd","tmStart"],["tCmat","tCmat"],
+      ["gateH","gateH"],["gateP","gateP"],["btnTokGo","gateGo"]
+    ];
+    for (const [id, k] of map) { const el = $(id); if (el) el.textContent = T(k); }
+    if ($("tmName")) $("tmName").placeholder = T("tmPh");
+    if ($("tokIn")) $("tokIn").placeholder = T("gatePh");
+    const attrMap = [
+      ["btnFs","btnFs"],["btnWake","btnWake"],["btnOled","btnOled"],["btnTheme","btnTheme"],
+      ["btnFsClose","closeAria"],["btnStepPrev","stepPrev"],["btnStepNext","stepNext"],
+      ["btnZOut","zOut"],["btnZIn","zIn"],["btnGridTall","tall"],["btnCamReset","fit"],["btnCompass","bowReset"]
+    ];
+    for (const [id, k] of attrMap) {
+      const el = $(id);
+      if (el) { el.title = T(k); el.setAttribute("aria-label", T(k)); }
+    }
+    document.querySelectorAll(".fold-btn").forEach(b => b.setAttribute("aria-label", T("foldAria")));
+  }
+
+  function setTab(tab) {
+    document.querySelectorAll(".col").forEach(c => c.classList.toggle("mob-on", c.dataset.tab === tab));
+    document.querySelectorAll("#mobNav button").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
+  }
+  function setLsMode(mode) {
+    const w = $("deckWrap");
+    w.classList.remove("ls-mode-cockpit","ls-mode-grid","ls-mode-tools");
+    w.classList.add("ls-mode-" + mode);
+    document.querySelectorAll("#lsSeg button").forEach(b => {
+      const on = b.dataset.ls === mode;
+      b.classList.toggle("on", on); b.classList.toggle("acc", on);
+    });
+  }
+
+  // ==================== EXACT 1:1 WEBSITE SVG 3D CARGOGRID ENGINE (copied from index.html) ====================
+  const BAY_FRONT = 0.35, BAY_UNIT_S = 18;
+  const BAY_PITCH_DEF = 0.62, BAY_PITCH_MIN = 0.20, BAY_PITCH_MAX = 1.44;
+  const BAY_CAM_PAD = 1.04, SQR1_2 = Math.SQRT1_2;
+  const bayClampPitch = p => Math.max(BAY_PITCH_MIN, Math.min(BAY_PITCH_MAX, Number.isFinite(p) ? p : BAY_PITCH_DEF));
+
+  function bayDeckBounds(sc) {
+    if (!sc || !sc.inst || !sc.inst.length) return { x1: -2, x2: 2, z1: -2, z2: 2 };
+    const xs = sc.inst.flatMap(o => [o.ox, o.ox + o.w]);
+    const zs = sc.inst.flatMap(o => [o.oz, o.oz + o.l]);
+    const minX = Math.min(...xs), maxX = Math.max(...xs), minZ = Math.min(...zs), maxZ = Math.max(...zs);
+    const spanX = maxX - minX, spanZ = maxZ - minZ;
+    const mx = Math.min(1.15, Math.max(0.65, spanX * 0.22));
+    const mF = Math.min(2.35, Math.max(0.95, spanZ * 0.22));
+    const mB = Math.min(1.65, Math.max(0.75, spanZ * 0.16));
+    return { x1: minX - mx, x2: maxX + mx, z1: minZ - mF, z2: maxZ + mB };
+  }
+
+  function chamferRingPts(r, cy, k, diag) {
+    const c = r * k;
+    const raw = [[r,-c],[r,c],[c,r],[-c,r],[-r,c],[-r,-c],[-c,-r],[c,-r]];
+    const rawN = [[1,0,0],[SQR1_2,SQR1_2,1],[0,1,0],[-SQR1_2,SQR1_2,1],[-1,0,0],[-SQR1_2,-SQR1_2,1],[0,-1,0],[SQR1_2,-SQR1_2,1]];
+    if (!diag) return { v: raw.map(([x, y]) => [x, cy + y]), n: rawN };
+    return {
+      v: raw.map(([u, v]) => [(u + v) * SQR1_2, cy + (u - v) * SQR1_2]),
+      n: rawN.map(([nu, nv, bev]) => [(nu + nv) * SQR1_2, (nu - nv) * SQR1_2, bev])
+    };
+  }
+
+  // Exact website yaw/pitch-invariant 3D bounding envelope -> ZERO zoom drift when rotating!
+  function bayComputeBounds(sc) {
+    const pts = [];
+    for (const o of sc.inst) {
+      const y0 = o.oy || 0;
+      for (const x of [o.ox, o.ox + o.w]) for (const y of [y0, y0 + o.h]) for (const z of [o.oz, o.oz + o.l]) pts.push([x, y, z]);
+    }
+    if (sc.spine) {
+      const sp = sc.spine, k = sp.diag ? 0.78 : 0.72;
+      for (const sl of (sp.slices || [])) {
+        const g1 = chamferRingPts(sl.r1, sp.cy, k, sp.diag), g2 = chamferRingPts(sl.r2, sp.cy, k, sp.diag);
+        for (const v of g1.v) pts.push([v[0], v[1], sl.z1]);
+        for (const v of g2.v) pts.push([v[0], v[1], sl.z2]);
+      }
+    }
+    if (!sc.isHull && sc.inst.length) {
+      const db = bayDeckBounds(sc);
+      for (const x of [db.x1, db.x2]) for (const y of [-0.62, -0.30]) for (const z of [db.z1, db.z2]) pts.push([x, y, z]);
+    }
+    if (!pts.length) return { cx: 0, cy: 0, cz: 0, Rxz: 3, Ymax: 3, pts: [[0,0,0]] };
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const [x, y, z] of pts) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    }
+    const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
+    let Rxz = 0, Ymax = 0;
+    for (const [x, y, z] of pts) {
+      const rxz = Math.hypot(x - cx, z - cz), ady = Math.abs(y - cy);
+      if (rxz > Rxz) Rxz = rxz;
+      const phi = Math.max(BAY_PITCH_MIN, Math.min(BAY_PITCH_MAX, Math.atan2(rxz, ady)));
+      const yv = rxz * Math.sin(phi) + ady * Math.cos(phi);
+      if (yv > Ymax) Ymax = yv;
+    }
+    return { cx, cy, cz, Rxz: Math.max(1.5, Rxz), Ymax: Math.max(1.5, Ymax), pts };
+  }
+
+  function bayViewBoxFromBounds(B, P, pad = BAY_CAM_PAD) {
+    const [pcx, pcy] = P(B.cx, B.cy, B.cz);
+    const vbW = 2 * B.Rxz * pad * BAY_UNIT_S;
+    const vbH = 2 * B.Ymax * pad * BAY_UNIT_S;
+    const vb = [pcx - vbW * 0.5, pcy - vbH * 0.5, vbW, vbH];
+    return {
+      vb,
+      str: vb.map(v => v.toFixed(1)).join(" "),
+      pxScale: 420 / Math.max(160, vbH)
+    };
+  }
+
+  function bayZoomInit() { return { k: 1, nx: 0, ny: 0 }; }
+  function bayApplyZoom(z, baseVbStr) {
+    if (!z || Math.abs((z.k || 1) - 1) < 0.001) return baseVbStr;
+    const v = baseVbStr.split(" ").map(Number);
+    const w = v[2] / z.k, h = v[3] / z.k;
+    const lim = z.k > 1 ? Math.max(0, (1 - 1 / z.k) * 0.5) : 0;
+    const nx = Math.max(-lim, Math.min(lim, z.nx || 0));
+    const ny = Math.max(-lim, Math.min(lim, z.ny || 0));
+    z.nx = nx; z.ny = ny;
+    const cx = v[0] + v[2] * (0.5 + nx), cy = v[1] + v[3] * (0.5 + ny);
+    return [cx - w * 0.5, cy - h * 0.5, w, h].map(n => n.toFixed(1)).join(" ");
+  }
+
+  let bayScrT = -1e4;
+  document.addEventListener("scroll", () => { bayScrT = performance.now(); }, { capture: true, passive: true });
+  function bayHandleWheel(svg, e, z, opts) {
+    const baseStr = svg.dataset.vb || svg.getAttribute("viewBox");
+    if (!baseStr) return false;
+    const r = svg.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    const base = baseStr.split(" ").map(Number);
+    const cur = (svg.getAttribute("viewBox") || baseStr).split(" ").map(Number);
+    const sc2 = Math.min(r.width / cur[2], r.height / cur[3]);
+    const ox = (r.width - cur[2] * sc2) * 0.5, oy = (r.height - cur[3] * sc2) * 0.5;
+    const now = performance.now();
+    if (z.k <= 1.01 && (now - bayScrT < 250)) return false;
+    e.preventDefault();
+    const minK = (opts && opts.minK) || 0.65, maxK = (opts && opts.maxK) || 4;
+    const rawDy = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+    const dy = Math.max(-300, Math.min(300, rawDy));
+    const nk = Math.max(minK, Math.min(maxK, z.k * Math.exp(-dy * 0.0015)));
+    if (Math.abs(nk - z.k) < 1e-4) return false;
+    const mx = cur[0] + (e.clientX - r.left - ox) / sc2;
+    const my = cur[1] + (e.clientY - r.top - oy) / sc2;
+    const cx0 = base[0] + base[2] * 0.5, cy0 = base[1] + base[3] * 0.5;
+    const ccx = cx0 + (z.nx || 0) * base[2], ccy = cy0 + (z.ny || 0) * base[3];
+    const f = z.k / nk;
+    if (nk <= 1.001) { z.k = nk; z.nx = 0; z.ny = 0; }
+    else {
+      z.nx = (mx - (mx - ccx) * f - cx0) / base[2];
+      z.ny = (my - (my - ccy) * f - cy0) / base[3];
+      z.k = nk;
+    }
+    svg.setAttribute("viewBox", bayApplyZoom(z, baseStr));
+    return true;
+  }
+
+  const BayAnim = (() => {
+    const active = new Map();
+    function cancel(key) {
+      const id = active.get(key);
+      if (id) { cancelAnimationFrame(id); active.delete(key); }
+    }
+    function run(key, from, to, onFrame, onDone, dur = 260) {
+      cancel(key);
+      const same = Math.abs(to.y - from.y) < 1e-4 && Math.abs(to.p - from.p) < 1e-4;
+      if (same || matchMedia("(prefers-reduced-motion: reduce)").matches || dur <= 0) {
+        onFrame(to.y, to.p);
+        if (onDone) onDone();
+        return;
+      }
+      const t0 = performance.now();
+      const step = t => {
+        const k = Math.min(1, (t - t0) / dur), e2 = 1 - Math.pow(1 - k, 3);
+        onFrame(from.y + (to.y - from.y) * e2, from.p + (to.p - from.p) * e2);
+        if (k < 1) active.set(key, requestAnimationFrame(step));
+        else { active.delete(key); if (onDone) onDone(); }
+      };
+      active.set(key, requestAnimationFrame(step));
+    }
+    return { cancel, run };
+  })();
+
+  const BayOrbit = (() => {
+    let sess = null, guardStop = null, guardTimer = 0;
+    function clearGuard() {
+      if (guardTimer) { clearTimeout(guardTimer); guardTimer = 0; }
+      if (guardStop) { document.removeEventListener("click", guardStop, true); guardStop = null; }
+    }
+    function armGuard(svg) {
+      clearGuard();
+      guardStop = ev => {
+        if (svg && svg.contains(ev.target)) { ev.stopPropagation(); ev.preventDefault(); }
+        clearGuard();
+      };
+      document.addEventListener("click", guardStop, true);
+      guardTimer = setTimeout(clearGuard, 220);
+    }
+    function applyPinch(s) {
+      const pts = [...s.ptrs.values()];
+      if (pts.length < 2 || !s.pinch) return;
+      const p1 = pts[0], p2 = pts[1];
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      if (dist < 10 || s.pinch.dist < 10) return;
+      const z = s.cfg.getZoom ? s.cfg.getZoom() : null;
+      const baseStr = s.pinch.baseStr, base = s.pinch.base, r = s.pinch.rect;
+      if (!z || !baseStr || !r || !r.width || !r.height) return;
+      const nk = Math.max(0.65, Math.min(4, s.pinch.k * (dist / s.pinch.dist)));
+      const midX = (p1.x + p2.x) * 0.5, midY = (p1.y + p2.y) * 0.5;
+      if (nk <= 1.001) { z.k = nk; z.nx = 0; z.ny = 0; }
+      else {
+        const nw = base[2] / nk, nh = base[3] / nk;
+        const scNew = Math.min(r.width / nw, r.height / nh);
+        const oxN = (r.width - nw * scNew) * 0.5, oyN = (r.height - nh * scNew) * 0.5;
+        const cx0 = base[0] + base[2] * 0.5, cy0 = base[1] + base[3] * 0.5;
+        const newCx = s.pinch.anchorX - ((midX - r.left - oxN) / scNew - nw * 0.5);
+        const newCy = s.pinch.anchorY - ((midY - r.top - oyN) / scNew - nh * 0.5);
+        z.k = nk;
+        z.nx = (newCx - cx0) / base[2];
+        z.ny = (newCy - cy0) / base[3];
+      }
+      s.cfg.svg.setAttribute("viewBox", bayApplyZoom(z, baseStr));
+    }
+    function onBlur() { finish(null); }
+    function onVis() { if (document.hidden) finish(null); }
+    function onMove(e) {
+      if (!sess || !sess.ptrs.has(e.pointerId)) return;
+      if (!sess.cfg.svg.isConnected || (e.pointerType === "mouse" && e.buttons === 0)) { finish(null); return; }
+      sess.ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (sess.ptrs.size >= 2) {
+        sess.moved = true;
+        sess.pinchDirty = true;
+        if (!sess.raf) {
+          const sRef = sess;
+          sess.raf = requestAnimationFrame(() => {
+            sRef.raf = 0;
+            if (sRef.pinchDirty) { sRef.pinchDirty = false; applyPinch(sRef); }
+          });
+        }
+        e.preventDefault();
+        return;
+      }
+      if (e.pointerId !== sess.pid) return;
+      const dx = e.clientX - sess.x, dy = e.clientY - sess.y;
+      if (!sess.moved && Math.hypot(dx, dy) < 5) return;
+      if (!sess.moved) {
+        sess.moved = true;
+        BayAnim.cancel(sess.cfg.animKey);
+        sess.cfg.stage.classList.add("dragging");
+        if (sess.cfg.onStart) sess.cfg.onStart();
+        try { sess.cfg.svg.setPointerCapture(e.pointerId); } catch {}
+      }
+      const nyaw = sess.yaw - dx * 0.010;
+      const npitch = bayClampPitch(sess.pitch + dy * 0.008);
+      sess.cfg.setView(nyaw, npitch);
+      sess.dirty = true;
+      if (!sess.raf) {
+        const sRef = sess;
+        sess.raf = requestAnimationFrame(() => {
+          sRef.raf = 0;
+          if (sRef.dirty) { sRef.dirty = false; sRef.cfg.redraw(); }
+        });
+      }
+      e.preventDefault();
+    }
+    function finish(e) {
+      if (!sess) return;
+      if (e && e.type === "lostpointercapture") {
+        if (e.pointerId != null && !sess.ptrs.has(e.pointerId)) return;
+      } else if (e && !sess.ptrs.has(e.pointerId)) return;
+      if (e && e.pointerId != null) sess.ptrs.delete(e.pointerId);
+      if (e && sess.ptrs.size === 1) {
+        const [[remId, remPos]] = sess.ptrs.entries();
+        const cur = sess.cfg.getView();
+        sess.pid = remId; sess.x = remPos.x; sess.y = remPos.y;
+        sess.yaw = cur.yaw; sess.pitch = cur.pitch; sess.pinch = null; sess.pinchDirty = false;
+        try { sess.cfg.svg.setPointerCapture(remId); } catch {}
+        return;
+      }
+      const s = sess; sess = null;
+      document.removeEventListener("pointermove", onMove, { passive: false });
+      document.removeEventListener("pointerup", finish, true);
+      document.removeEventListener("pointercancel", finish, true);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      s.cfg.svg.removeEventListener("lostpointercapture", finish);
+      if (s.raf) { cancelAnimationFrame(s.raf); s.raf = 0; }
+      if (s.pinchDirty && s.cfg.svg.isConnected) { s.pinchDirty = false; applyPinch(s); }
+      if (s.dirty && s.cfg.svg.isConnected) { s.dirty = false; s.cfg.redraw(); }
+      s.cfg.stage.classList.remove("dragging");
+      if (e && e.pointerId != null) { try { s.cfg.svg.releasePointerCapture(e.pointerId); } catch {} }
+      if (s.moved) armGuard(s.cfg.svg);
+      if (s.cfg.onEnd) s.cfg.onEnd(s.moved);
+    }
+    function begin(e, cfg) {
+      clearGuard();
+      if (e.button > 0) return;
+      if (sess && !sess.cfg.svg.isConnected) finish(null);
+      if (sess && sess.cfg.svg === cfg.svg && e.pointerType === "touch" && sess.ptrs.size === 1) {
+        sess.ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        const pts = [...sess.ptrs.values()];
+        const z = cfg.getZoom ? cfg.getZoom() : null;
+        const baseStr = cfg.svg.dataset.vb || cfg.svg.getAttribute("viewBox") || "";
+        const base = baseStr ? baseStr.split(" ").map(Number) : [0, 0, 100, 100];
+        const cur = (cfg.svg.getAttribute("viewBox") || baseStr || "0 0 100 100").split(" ").map(Number);
+        const r = cfg.svg.getBoundingClientRect();
+        const scC = r.width && r.height ? Math.min(r.width / cur[2], r.height / cur[3]) : 1;
+        const oxC = (r.width - cur[2] * scC) * 0.5, oyC = (r.height - cur[3] * scC) * 0.5;
+        const midX = (pts[0].x + pts[1].x) * 0.5, midY = (pts[0].y + pts[1].y) * 0.5;
+        sess.moved = true;
+        sess.pinch = {
+          dist: Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+          anchorX: cur[0] + (midX - r.left - oxC) / scC,
+          anchorY: cur[1] + (midY - r.top - oyC) / scC,
+          k: z ? z.k : 1, baseStr, base, rect: r
+        };
+        try { cfg.svg.setPointerCapture(e.pointerId); } catch {}
+        BayAnim.cancel(cfg.animKey);
+        cfg.stage.classList.add("dragging");
+        if (cfg.onStart) cfg.onStart();
+        e.preventDefault();
+        return;
+      }
+      if (sess) return;
+      const cur = cfg.getView();
+      const ptrs = new Map([[e.pointerId, { x: e.clientX, y: e.clientY }]]);
+      sess = { cfg, pid: e.pointerId, ptrs, x: e.clientX, y: e.clientY, yaw: cur.yaw, pitch: cur.pitch, moved: false, dirty: false, pinchDirty: false, raf: 0, pinch: null };
+      document.addEventListener("pointermove", onMove, { passive: false });
+      document.addEventListener("pointerup", finish, true);
+      document.addEventListener("pointercancel", finish, true);
+      window.addEventListener("blur", onBlur);
+      document.addEventListener("visibilitychange", onVis);
+      cfg.svg.addEventListener("lostpointercapture", finish);
+    }
+    return { begin, isActive: () => !!sess };
+  })();
+
+  const _crateRgbCache = new Map(), _crateMixCache = new Map();
+  function crateParseHex(hex) {
+    let v = _crateRgbCache.get(hex);
+    if (v) return v;
+    const m = /^#([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+    if (!m) { v = [148,163,184]; _crateRgbCache.set(hex, v); return v; }
+    const n = parseInt(m[1], 16);
+    v = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    if (_crateRgbCache.size >= 512) _crateRgbCache.clear();
+    _crateRgbCache.set(hex, v);
+    return v;
+  }
+  function crateMixHex(hex, pct, bgR, bgG, bgB) {
+    const key = `${hex}|${pct}|${bgR}|${bgG}|${bgB}`;
+    let out = _crateMixCache.get(key);
+    if (out) return out;
+    const [r, g, b] = crateParseHex(hex), w = pct * 0.01, iw = 1 - w;
+    const R = Math.round(r * w + bgR * iw), G = Math.round(g * w + bgG * iw), B = Math.round(b * w + bgB * iw);
+    out = "#" + ((1 << 24) | (R << 16) | (G << 8) | B).toString(16).slice(1);
+    if (_crateMixCache.size > 4096) _crateMixCache.clear();
+    _crateMixCache.set(key, out);
+    return out;
+  }
+  function crateFaceFillHex(col, fc, isLight, isCur) {
+    if (fc.cls === "t") {
+      if (isCur) return crateMixHex(col, 94, 255, 255, 255);
+      return isLight ? crateMixHex(col, 82, 255, 255, 255) : crateMixHex(col, 86, 255, 248, 235);
+    }
+    return isLight ? crateMixHex(col, fc.shl, 23, 27, 36) : crateMixHex(col, fc.sh, 12, 15, 20);
+  }
+  function crateStrokeHex(col, isLight) {
+    return isLight ? crateMixHex(col, 36, 21, 23, 28) : crateMixHex(col, 26, 9, 10, 12);
+  }
+  function crateHexIsDark(hex) {
+    const [r, g, b] = crateParseHex(hex);
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 118;
+  }
+  function crateSmooth(a, b, x) {
+    if (x <= a) return 0;
+    if (x >= b) return 1;
+    const t = (x - a) / (b - a);
+    return t * t * (3 - 2 * t);
+  }
+  function crateFaceMetrics(p0, p1, p2, p3, isSide, preferAxis) {
+    let ux, uy, vx, vy, lenU, lenV;
+    if (isSide) {
+      ux = p1[0] - p0[0]; uy = p1[1] - p0[1]; lenU = Math.hypot(ux, uy);
+      vx = p0[0] - p3[0]; vy = p0[1] - p3[1]; lenV = Math.hypot(vx, vy);
+    } else {
+      const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], l1 = Math.hypot(e1x, e1y);
+      const e2x = p3[0] - p0[0], e2y = p3[1] - p0[1], l2 = Math.hypot(e2x, e2y);
+      const use1 = preferAxis != null ? (preferAxis === 0) : (l1 >= l2);
+      if (use1) { ux = e1x; uy = e1y; lenU = l1; vx = e2x; vy = e2y; lenV = l2; }
+      else { ux = e2x; uy = e2y; lenU = l2; vx = e1x; vy = e1y; lenV = l1; }
+    }
+    if (lenU < 1 || lenV < 1) return null;
+    const sinT = Math.abs((ux / lenU) * (vy / lenV) - (uy / lenU) * (vx / lenV));
+    return { ux: ux / lenU, uy: uy / lenU, vx: vx / lenV, vy: vy / lenV, lenU, lenV, sinT, effV: lenV * sinT };
+  }
+  function crateFaceLabelSvg(p0, p1, p2, p3, code, isSide, isInv, customCls, opt, preferAxis = null) {
+    if (!code) return "";
+    const m = crateFaceMetrics(p0, p1, p2, p3, isSide, preferAxis);
+    if (!m || m.lenU < 13 || m.lenV < 9) return "";
+    const sinLo = isSide ? 0.38 : 0.28, sinHi = isSide ? 0.60 : 0.48;
+    const fadeSin = crateSmooth(sinLo, sinHi, m.sinT);
+    if (fadeSin <= 0.04 || m.effV < 9.5) return "";
+    let fadePx = 1;
+    if (opt && opt.pxScale) {
+      const uPx = m.lenU * opt.pxScale, vPx = m.effV * opt.pxScale;
+      const minU = opt.minU || 15, minV = opt.minEffV || 10.5;
+      fadePx = crateSmooth(minU * 0.9, minU * 1.3, uPx) * crateSmooth(minV * 0.9, minV * 1.3, vPx);
+      if (fadePx <= 0.04) return "";
+    }
+    let { ux, uy, vx, vy } = m;
+    const cx = (p0[0] + p2[0]) * 0.5, cy = (p0[1] + p2[1]) * 0.5;
+    if (isSide) {
+      if (vy < 0) { vx = -vx; vy = -vy; }
+      if (ux * vy - uy * vx < 0) { ux = -ux; uy = -uy; }
+    } else {
+      if (ux < -0.001 || (Math.abs(ux) <= 0.001 && uy < 0)) { ux = -ux; uy = -uy; }
+      if (ux * vy - uy * vx < 0) { vx = -vx; vy = -vy; }
+    }
+    const isScu = customCls === "bx-scu";
+    const refW = Math.max(code.length * 6.0, 11.2), refH = 9.8;
+    const cap = isScu ? 1.32 : 1.05;
+    const s = Math.min((m.lenU * 0.74) / refW, (m.effV * 0.74) / refH, cap);
+    const fadeSize = crateSmooth(0.36, 0.52, s) * crateSmooth(9.5, 13.5, m.effV);
+    const op = fadeSin * fadeSize * fadePx;
+    if (op < 0.08) return "";
+    const a = s * ux, b = s * uy, c = s * vx, d = s * vy;
+    const opAttr = op < 0.98 ? ` opacity="${op.toFixed(2)}"` : "";
+    const xf = `matrix(${a.toFixed(3)} ${b.toFixed(3)} ${c.toFixed(3)} ${d.toFixed(3)} ${cx.toFixed(1)} ${cy.toFixed(1)})`;
+    const c2 = `${customCls || "bx-scu"}${isInv && isScu ? " bx-lbl-inv" : ""}`;
+    return `<g class="bx-lbl-g"${opAttr} transform="${xf}"><text class="${c2}" x="0" y="0.4" font-size="${isScu ? "8.8" : "8.2"}">${esc(code)}</text></g>`;
+  }
+
+  function sortPainterAABBs(items, sy, cyw, sp, cp) {
+    const n = items.length;
+    if (n <= 1) return items.slice();
+    const vx = sy * cp, vy = sp, vz = cyw * cp;
+    const v = [vx, vy, vz], eps = 1e-4;
+    const midD = items.map(it => ((it.a1[0] + it.a2[0]) * v[0] + (it.a1[1] + it.a2[1]) * v[1] + (it.a1[2] + it.a2[2]) * v[2]) * 0.5);
+    if (n > 240) {
+      const idx = Array.from({ length: n }, (_, i) => i);
+      idx.sort((i, j) => (midD[i] - midD[j]) || (items[i].a1[1] - items[j].a1[1]));
+      return idx.map(i => items[i]);
+    }
+    const adj = Array.from({ length: n }, () => []);
+    const indeg = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a1 = items[i].a1, a2 = items[i].a2;
+      for (let j = i + 1; j < n; j++) {
+        const b1 = items[j].a1, b2 = items[j].a2;
+        let aBehind = false, bBehind = false;
+        for (let k = 0; k < 3; k++) {
+          const vk = v[k];
+          if (Math.abs(vk) < 1e-6) continue;
+          if (vk > 0) {
+            if (a2[k] <= b1[k] + eps) aBehind = true;
+            else if (b2[k] <= a1[k] + eps) bBehind = true;
+          } else {
+            if (b2[k] <= a1[k] + eps) aBehind = true;
+            else if (a2[k] <= b1[k] + eps) bBehind = true;
+          }
+        }
+        if (aBehind && !bBehind) { adj[i].push(j); indeg[j]++; }
+        else if (bBehind && !aBehind) { adj[j].push(i); indeg[i]++; }
+      }
+    }
+    const done = new Uint8Array(n), out = [], ready = [];
+    for (let i = 0; i < n; i++) if (indeg[i] === 0) ready.push(i);
+    while (out.length < n) {
+      let bestIdx = -1;
+      if (ready.length) {
+        let pos = 0;
+        for (let r = 1; r < ready.length; r++) if (midD[ready[r]] < midD[ready[pos]]) pos = r;
+        bestIdx = ready.splice(pos, 1)[0];
+      } else {
+        let bestD = Infinity;
+        for (let i = 0; i < n; i++) if (!done[i] && midD[i] < bestD) { bestD = midD[i]; bestIdx = i; }
+      }
+      done[bestIdx] = 1;
+      out.push(items[bestIdx]);
+      for (const nxt of adj[bestIdx]) { if (!done[nxt] && --indeg[nxt] === 0) ready.push(nxt); }
+    }
+    return out;
+  }
+
+  function bayArchMeta(sc) {
+    const name = String(sc && sc.s && sc.s.name || "");
+    const dualRamp = /\b[cm]2\s+hercules\b/i.test(name) || (Array.isArray(sc.ramps) && sc.ramps.includes("front"));
+    const base = sc.inst.filter(o => (o.oy || 0) <= 0.5);
+    const pool = base.length ? base : sc.inst;
+    const sorted = pool.slice().sort((a, b) => a.oz - b.oz);
+    const rows = [];
+    for (const o of sorted) {
+      const z0 = o.oz, z1 = o.oz + o.l, prev = rows[rows.length - 1];
+      if (prev && z0 <= prev.zMax + 0.65) { prev.zMax = Math.max(prev.zMax, z1); prev.grids.push(o); }
+      else rows.push({ zMin: z0, zMax: z1, grids: [o] });
+    }
+    const bulkheads = [];
+    if (rows.length >= 2 && rows.length <= 6) {
+      for (let i = 0; i < rows.length - 1; i++) bulkheads.push((rows[i].zMax + rows[i + 1].zMin) * 0.5);
+    }
+    const labels = [];
+    if (rows.length >= 2 && rows.length <= 6) {
+      const isCat = /\bcaterpillar\b/i.test(name) || sc.kind === "cat";
+      rows.forEach((r, idx) => {
+        const txt = isCat ? (idx === 0 ? "NOSE" : `M${rows.length - idx}`) : (r.grids[0]?.lbl || "");
+        if (txt && isCat && r.zMax - r.zMin >= 1.8) labels.push({ z0: r.zMin, z1: r.zMax, txt: txt.slice(0, 5) });
+      });
+    }
+    const lefts = pool.filter(o => o.ox + o.w <= -0.25);
+    const rights = pool.filter(o => o.ox >= 0.25);
+    const crossesCenter = pool.some(o => o.ox < 0.2 && o.ox + o.w > -0.2);
+    let hasAisle = false, aisleX1 = 0, aisleX2 = 0;
+    if (lefts.length && rights.length && !crossesCenter) {
+      aisleX1 = Math.max(...lefts.map(o => o.ox + o.w)) + 0.14;
+      aisleX2 = Math.min(...rights.map(o => o.ox)) - 0.14;
+      if (aisleX2 - aisleX1 >= 0.45 && aisleX2 - aisleX1 <= 6.5) hasAisle = true;
+    }
+    return { dualRamp, rows, bulkheads, labels, hasAisle, aisleX1, aisleX2 };
+  }
+
+  function enclosedDeckSvg(sc, P, pts, sy, cyw) {
+    const { x1, x2, z1, z2 } = sc._deckBounds || bayDeckBounds(sc);
+    const y = -0.30, yb = -0.62, xMid = (x1 + x2) * 0.5;
+    const meta = sc._archMeta || bayArchMeta(sc), parts = [];
+    const seg = (a, b) => `M${a[0].toFixed(1)},${a[1].toFixed(1)}L${b[0].toFixed(1)},${b[1].toFixed(1)}`;
+    const ch = Math.min(1.45, (x2 - x1) * 0.14, (z2 - z1) * 0.11);
+    const chF = Math.min(ch * 1.35, (x2 - x1) * 0.22), chB = ch * 0.72;
+    const V = [
+      [x1 + chF, z1], [x2 - chF, z1], [x2, z1 + chF], [x2, z2 - chB],
+      [x2 - chB, z2], [x1 + chB, z2], [x1, z2 - chB], [x1, z1 + chF]
+    ];
+    const topPts = V.map(([vx, vz]) => P(vx, y, vz)), botPts = V.map(([vx, vz]) => P(vx, yb, vz));
+    for (let i = 0; i < V.length; i++) {
+      const a = V[i], b = V[(i + 1) % V.length];
+      const ex = b[0] - a[0], ez = b[1] - a[1], len = Math.hypot(ex, ez) || 1;
+      const nx = ez / len, nz = -ex / len;
+      if (nx * sy + nz * cyw > 0.001) {
+        const lit = (-nx * 0.65 + nz * 0.75) >= 0;
+        parts.push(`<polygon class="${lit ? "bdeck-rim-l" : "bdeck-rim-r"}" points="${pts([topPts[i], topPts[(i + 1) % V.length], botPts[(i + 1) % V.length], botPts[i]])}"/>`);
+      }
+    }
+    parts.push(`<polygon class="bdeck-top" points="${pts(topPts)}"/>`);
+    const ins = 0.34;
+    if (x2 - x1 > 3.2 && z2 - z1 > 3.2) {
+      const chI = Math.min(1.1, (x2 - x1 - 2 * ins) * 0.14, (z2 - z1 - 2 * ins) * 0.10);
+      const chIF = Math.min(chI * 1.35, (x2 - x1 - 2 * ins) * 0.20), chIB = chI * 0.72;
+      const VI = [
+        [x1 + ins + chIF, z1 + ins], [x2 - ins - chIF, z1 + ins], [x2 - ins, z1 + ins + chIF], [x2 - ins, z2 - ins - chIB],
+        [x2 - ins - chIB, z2 - ins], [x1 + ins + chIB, z2 - ins], [x1 + ins, z2 - ins - chIB], [x1 + ins, z1 + ins + chIF]
+      ];
+      parts.push(`<polygon class="bdeck-in" points="${pts(VI.map(([vx, vz]) => P(vx, y + 0.01, vz)))}"/>`);
+    }
+    if (meta.hasAisle) {
+      const az1 = z1 + 1.35, az2 = z2 - 1.15;
+      if (az2 > az1 + 1.2) {
+        parts.push(`<polygon class="bdeck-aisle" points="${pts([P(meta.aisleX1, y + 0.01, az1), P(meta.aisleX2, y + 0.01, az1), P(meta.aisleX2, y + 0.01, az2), P(meta.aisleX1, y + 0.01, az2)])}"/>`);
+        const rungs = [];
+        for (let zz = az1 + 1.5; zz < az2 - 0.8; zz += 2.2) rungs.push(seg(P(meta.aisleX1 + 0.1, y + 0.02, zz), P(meta.aisleX2 - 0.1, y + 0.02, zz)));
+        if (rungs.length) parts.push(`<path class="bdeck-in" d="${rungs.join("")}"/>`);
+      }
+    }
+    if (meta.bulkheads.length) {
+      parts.push(`<path class="bdeck-bulk" d="${meta.bulkheads.map(zm => seg(P(x1 + 0.35, y + 0.02, zm), P(x2 - 0.35, y + 0.02, zm))).join("")}"/>`);
+    }
+    const bw = Math.min(1.35, Math.max(0.55, (x2 - x1) * 0.12)), bh = Math.min(0.62, Math.max(0.32, bw * 0.52));
+    const bowA = [P(xMid - bw, y + 0.02, z1 + 0.45 + bh), P(xMid, y + 0.02, z1 + 0.45), P(xMid + bw, y + 0.02, z1 + 0.45 + bh)];
+    const bowB = [P(xMid - bw * 0.68, y + 0.02, z1 + 0.84 + bh * 0.68), P(xMid, y + 0.02, z1 + 0.84), P(xMid + bw * 0.68, y + 0.02, z1 + 0.84 + bh * 0.68)];
+    parts.push(`<polyline class="bdeck-bow" points="${pts(bowA)}"/><polyline class="bdeck-bow" points="${pts(bowB)}"/>`);
+    const rw = Math.min((x2 - x1) * 0.30, 4.2);
+    const rSegs = [seg(P(xMid - rw, y + 0.02, z2 - 0.42), P(xMid + rw, y + 0.02, z2 - 0.42)), seg(P(xMid - rw * 0.76, y + 0.02, z2 - 0.72), P(xMid + rw * 0.76, y + 0.02, z2 - 0.72))];
+    if (meta.dualRamp) rSegs.push(seg(P(xMid - rw * 0.72, y + 0.02, z1 + 0.24), P(xMid + rw * 0.72, y + 0.02, z1 + 0.24)));
+    parts.push(`<path class="bdeck-ramp" d="${rSegs.join("")}"/>`);
+    if (meta.labels.length) {
+      const rx1 = x2 - 0.95, rx2 = x2 - 0.12;
+      for (const lb of meta.labels) {
+        const zc = (lb.z0 + lb.z1) * 0.5, hz = Math.min(1.6, (lb.z1 - lb.z0) * 0.44);
+        const q = [P(rx1, y + 0.03, zc - hz), P(rx2, y + 0.03, zc - hz), P(rx2, y + 0.03, zc + hz), P(rx1, y + 0.03, zc + hz)];
+        const lSvg = crateFaceLabelSvg(q[0], q[1], q[2], q[3], lb.txt, false, false, "bdeck-lbl");
+        if (lSvg) parts.push(lSvg);
+      }
+    }
+    return `<g class="bdeck-g">${parts.join("")}</g>`;
+  }
+
+  function floorGridSvg(o, P, pts, fx, fz) {
+    const x0 = o.ox, y0 = o.oy || 0, z0 = o.oz, t = 0.22;
+    const poly = pts([P(x0, y0, z0), P(x0 + o.w, y0, z0), P(x0 + o.w, y0, z0 + o.l), P(x0, y0, z0 + o.l)]);
+    const cells = [];
+    for (let i = 1; i < o.w; i++) cells.push(`M${pts([P(x0 + i, y0, z0)])}L${pts([P(x0 + i, y0, z0 + o.l)])}`);
+    for (let i = 1; i < o.l; i++) cells.push(`M${pts([P(x0, y0, z0 + i)])}L${pts([P(x0 + o.w, y0, z0 + i)])}`);
+    const ex = fx ? x0 + o.w : x0, ez = fz ? z0 + o.l : z0;
+    const edgeX = pts([P(ex, y0 - t, z0), P(ex, y0 - t, z0 + o.l), P(ex, y0, z0 + o.l), P(ex, y0, z0)]);
+    const edgeZ = pts([P(x0, y0 - t, ez), P(x0 + o.w, y0 - t, ez), P(x0 + o.w, y0, ez), P(x0, y0, ez)]);
+    const bl = Math.min(0.42, o.w * 0.28, o.l * 0.28);
+    const seg = (a, b, c) => `M${a[0].toFixed(1)},${a[1].toFixed(1)}L${b[0].toFixed(1)},${b[1].toFixed(1)}L${c[0].toFixed(1)},${c[1].toFixed(1)}`;
+    const brk = [
+      seg(P(x0 + bl, y0 + 0.02, z0), P(x0, y0 + 0.02, z0), P(x0, y0 + 0.02, z0 + bl)),
+      seg(P(x0 + o.w - bl, y0 + 0.02, z0), P(x0 + o.w, y0 + 0.02, z0), P(x0 + o.w, y0 + 0.02, z0 + bl)),
+      seg(P(x0 + o.w - bl, y0 + 0.02, z0 + o.l), P(x0 + o.w, y0 + 0.02, z0 + o.l), P(x0 + o.w, y0 + 0.02, z0 + o.l - bl)),
+      seg(P(x0 + bl, y0 + 0.02, z0 + o.l), P(x0, y0 + 0.02, z0 + o.l), P(x0, y0 + 0.02, z0 + o.l - bl))
+    ].join("");
+    return `<g class="bfl"><polygon class="be" points="${edgeX}"/><polygon class="be" points="${edgeZ}"/><polygon class="bt" points="${poly}"/><path d="${cells.join("")}"/><path class="bfl-brk" d="${brk}"/></g>`;
+  }
+
+  function drawEnclosedSlotBox(b1, b2, scu, P, pts, sy, cyw, sp, cp) {
+    const f0 = sy * cp >= 0 ? 1 : 0, f1 = sp >= 0 ? 1 : 0, f2 = cyw * cp >= 0 ? 1 : 0;
+    const [x1, y1, z1] = b1, [x2, y2, z2] = b2;
+    const C = [
+      P(x1,y1,z1), P(x2,y1,z1), P(x2,y2,z1), P(x1,y2,z1),
+      P(x1,y1,z2), P(x2,y1,z2), P(x2,y2,z2), P(x1,y2,z2)
+    ];
+    const corner = (i0, i1, i2) => C[(i2 ? 4 : 0) + (i1 ? (i0 ? 2 : 3) : (i0 ? 1 : 0))];
+    const seg = (pa, pb) => `M${pa[0].toFixed(1)},${pa[1].toFixed(1)}L${pb[0].toFixed(1)},${pb[1].toFixed(1)}`;
+    const parts = [
+      `<polygon class="bslot-f" points="${pts([corner(f0,0,0),corner(f0,1,0),corner(f0,1,1),corner(f0,0,1)])}"/>`,
+      `<polygon class="bslot-f" points="${pts([corner(0,f1,0),corner(1,f1,0),corner(1,f1,1),corner(0,f1,1)])}"/>`,
+      `<polygon class="bslot-f" points="${pts([corner(0,0,f2),corner(1,0,f2),corner(1,1,f2),corner(0,1,f2)])}"/>`
+    ];
+    const bk = [
+      seg(corner(1-f0,1-f1,1-f2), corner(f0,1-f1,1-f2)),
+      seg(corner(1-f0,1-f1,1-f2), corner(1-f0,f1,1-f2)),
+      seg(corner(1-f0,1-f1,1-f2), corner(1-f0,1-f1,f2))
+    ];
+    parts.push(`<path class="bslot-bk" d="${bk.join("")}"/>`);
+    const ed = [], edges = [
+      [[0,0,0],[1,0,0]],[[0,1,0],[1,1,0]],[[0,0,1],[1,0,1]],[[0,1,1],[1,1,1]],
+      [[0,0,0],[0,1,0]],[[1,0,0],[1,1,0]],[[0,0,1],[0,1,1]],[[1,0,1],[1,1,1]],
+      [[0,0,0],[0,0,1]],[[1,0,0],[1,0,1]],[[0,1,0],[0,1,1]],[[1,1,0],[1,1,1]]
+    ];
+    for (const [a, b] of edges) {
+      const isBack = (a[0]===1-f0&&a[1]===1-f1&&a[2]===1-f2)||(b[0]===1-f0&&b[1]===1-f1&&b[2]===1-f2);
+      if (!isBack) ed.push(seg(corner(a[0],a[1],a[2]), corner(b[0],b[1],b[2])));
+    }
+    parts.push(`<path class="bslot-ed" d="${ed.join("")}"/>`);
+    const bl = Math.min(0.62, 0.25 * Math.min(x2 - x1, y2 - y1, z2 - z1));
+    const brk = [];
+    for (let ix = 0; ix < 2; ix++) for (let iy = 0; iy < 2; iy++) for (let iz = 0; iz < 2; iz++) {
+      if (ix === 1 - f0 && iy === 1 - f1 && iz === 1 - f2) continue;
+      const cx = ix ? x2 : x1, cy = iy ? y2 : y1, cz = iz ? z2 : z1;
+      const oP = P(cx, cy, cz);
+      const pX = P(cx + (ix ? -bl : bl), cy, cz), pY = P(cx, cy + (iy ? -bl : bl), cz), pZ = P(cx, cy, cz + (iz ? -bl : bl));
+      brk.push(`M${pX[0].toFixed(1)},${pX[1].toFixed(1)}L${oP[0].toFixed(1)},${oP[1].toFixed(1)}L${pY[0].toFixed(1)},${pY[1].toFixed(1)}M${oP[0].toFixed(1)},${oP[1].toFixed(1)}L${pZ[0].toFixed(1)},${pZ[1].toFixed(1)}`);
+    }
+    if (brk.length) parts.push(`<path class="bslot-brk" d="${brk.join("")}"/>`);
+    if (scu >= 16) {
+      const lp = [corner(0,1,0), corner(1,1,0), corner(1,1,1), corner(0,1,1)];
+      const lbl = crateFaceLabelSvg(lp[0], lp[1], lp[2], lp[3], `+${fmt(scu)} SCU`, false, false, "bslot-lbl");
+      if (lbl) parts.push(lbl);
+    }
+    return `<g class="bslot">${parts.join("")}</g>`;
+  }
+
+  function spineFaceCls(nx, ny, isBevel) {
+    if (isBevel) return ny >= 0 ? "sp-bh" : "sp-bb";
+    if (ny > 0.72) return "sp-t";
+    if (ny < -0.72) return "sp-b";
+    if (ny > 0.25) return nx <= 0 ? "sp-t" : "sp-l";
+    if (ny < -0.25) return nx <= 0 ? "sp-r" : "sp-b";
+    return nx <= 0 ? "sp-l" : "sp-r";
+  }
+
+  function hullSpineItems(sc) {
+    if (!sc || !sc.spine) return [];
+    const sp = sc.spine, items = [], k = 0.72;
+    const drawSlice = (sl, P, pts, sy, cyw, sinP, cosP) => {
+      const vx = sy * cosP, vy = sinP, vz = cyw * cosP;
+      const g1 = chamferRingPts(sl.r1, sp.cy, k, false), g2 = chamferRingPts(sl.r2, sp.cy, k, false);
+      const parts = [], seams = [], trim = [];
+      const dz = sl.z2 - sl.z1, isCol = sl.type === "collar", isNose = sl.type === "nose", isStern = sl.type === "stern";
+      for (let i = 0; i < 8; i++) {
+        const j = (i + 1) % 8, [nx, ny, isBev] = g1.n[i];
+        const scF = isBev ? (1 + k) * SQR1_2 : 1, slope = ((sl.r2 - sl.r1) * scF) / (dz || 1);
+        const nlen = Math.hypot(nx, ny, slope) || 1;
+        const ux = nx / nlen, uy = ny / nlen, uz = -slope / nlen;
+        if (ux * vx + uy * vy + uz * vz <= 0.001) continue;
+        const p1 = P(g1.v[i][0], g1.v[i][1], sl.z1), p2 = P(g1.v[j][0], g1.v[j][1], sl.z1);
+        const p3 = P(g2.v[j][0], g2.v[j][1], sl.z2), p4 = P(g2.v[i][0], g2.v[i][1], sl.z2);
+        parts.push(`<polygon class="${spineFaceCls(nx, ny, isBev)}" points="${pts([p1, p2, p3, p4])}"/>`);
+        if (isCol) {
+          const ma = P((g1.v[i][0]+g2.v[i][0])*0.5, (g1.v[i][1]+g2.v[i][1])*0.5, (sl.z1+sl.z2)*0.5);
+          const mb = P((g1.v[j][0]+g2.v[j][0])*0.5, (g1.v[j][1]+g2.v[j][1])*0.5, (sl.z1+sl.z2)*0.5);
+          trim.push(`M${ma[0].toFixed(1)},${ma[1].toFixed(1)}L${mb[0].toFixed(1)},${mb[1].toFixed(1)}`);
+        } else if (sl.type === "beam" && !isBev && dz >= 2.2) {
+          for (const f of [0.34, 0.66]) {
+            const qa = P(g1.v[i][0]+(g1.v[j][0]-g1.v[i][0])*f, g1.v[i][1]+(g1.v[j][1]-g1.v[i][1])*f, sl.z1);
+            const qb = P(g2.v[i][0]+(g2.v[j][0]-g2.v[i][0])*f, g2.v[i][1]+(g2.v[j][1]-g2.v[i][1])*f, sl.z2);
+            seams.push(`M${qa[0].toFixed(1)},${qa[1].toFixed(1)}L${qb[0].toFixed(1)},${qb[1].toFixed(1)}`);
+          }
+        }
+        if (isNose && uy > 0.55 && (ux * vx + uy * vy + uz * vz) > 0.12) {
+          const lerpF = (u, t) => {
+            const xA = g1.v[i][0]+(g1.v[j][0]-g1.v[i][0])*u, yA = g1.v[i][1]+(g1.v[j][1]-g1.v[i][1])*u;
+            const xB = g2.v[i][0]+(g2.v[j][0]-g2.v[i][0])*u, yB = g2.v[i][1]+(g2.v[j][1]-g2.v[i][1])*u;
+            return P(xA + (xB - xA) * t, yA + (yB - yA) * t, sl.z1 + dz * t);
+          };
+          for (const t0 of [0.30, 0.58]) {
+            const cL = lerpF(0.24, t0 + 0.20), cM = lerpF(0.50, t0), cR = lerpF(0.76, t0 + 0.20);
+            trim.push(`M${cL[0].toFixed(1)},${cL[1].toFixed(1)}L${cM[0].toFixed(1)},${cM[1].toFixed(1)}L${cR[0].toFixed(1)},${cR[1].toFixed(1)}`);
+          }
+        }
+      }
+      if (seams.length) parts.push(`<path class="sp-seam" d="${seams.join("")}"/>`);
+      if (trim.length) parts.push(`<path class="${isNose ? "sp-bow" : "sp-trim"}" d="${trim.join("")}"/>`);
+      const drawCap = (g, zc, withInset) => {
+        parts.push(`<polygon class="sp-cap" points="${pts(g.v.map(v => P(v[0], v[1], zc)))}"/>`);
+        if (withInset) parts.push(`<polygon class="sp-inset" points="${pts(g.v.map(v => P(v[0]*0.58, sp.cy+(v[1]-sp.cy)*0.58, zc)))}"/>`);
+      };
+      if (sl.capF && vz < -0.015) drawCap(g1, sl.z1, isNose);
+      if (sl.capB && vz > 0.015) drawCap(g2, sl.z2, isStern);
+      return `<g class="${isCol ? "bcollar" : "bspine"}">${parts.join("")}</g>`;
+    };
+    for (const sl of sp.slices) {
+      const rm = Math.max(sl.r1, sl.r2);
+      items.push({
+        isSpine: true, a1: [-rm, sp.cy - rm, sl.z1], a2: [rm, sp.cy + rm, sl.z2],
+        draw: (P, pts, sy, cyw, sinP, cosP) => drawSlice(sl, P, pts, sy, cyw, sinP, cosP)
+      });
+    }
+    const [c0, c1] = sp.clampSpan || [sp.r, sp.r + 0.45], clA = c0 + 0.01, clB = c1 - 0.01, th = 0.36;
+    if (clB > clA + 0.04 && sp.clampZ) {
+      for (const rz of sp.clampZ) for (const [ax, ay] of sp.clampArms) {
+        const a1 = [ax ? (ax > 0 ? clA : -clB) : -th, sp.cy + (ay ? (ay > 0 ? clA : -clB) : -th), rz - th];
+        const a2 = [ax ? (ax > 0 ? clB : -clA) : th, sp.cy + (ay ? (ay > 0 ? clB : -clA) : th), rz + th];
+        items.push({
+          isSpine: true, a1, a2,
+          draw: (P, pts, sy, cyw, sinP, cosP) => {
+            const f0 = sy * cosP >= 0 ? 1 : 0, f1 = sinP >= 0 ? 1 : 0, f2 = cyw * cosP >= 0 ? 1 : 0;
+            const [x1,y1,z1] = a1, [x2,y2,z2] = a2, fx = f0 ? x2 : x1, fy = f1 ? y2 : y1, fz = f2 ? z2 : z1;
+            const pX = pts([P(fx,y1,z1),P(fx,y2,z1),P(fx,y2,z2),P(fx,y1,z2)]);
+            const pY = pts([P(x1,fy,z1),P(x2,fy,z1),P(x2,fy,z2),P(x1,fy,z2)]);
+            const pZ = pts([P(x1,y1,fz),P(x2,y1,fz),P(x2,y2,fz),P(x1,y2,fz)]);
+            return `<g class="bclamp"><polygon class="sp-r" points="${pX}"/><polygon class="sp-l" points="${pZ}"/><polygon class="sp-t" points="${pY}"/></g>`;
+          }
+        });
+      }
+    }
+    return items;
+  }
+
+  // View-independent 6-bit occlusion mask per crate (bits: 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z) cached per (bay, loadStage)
+  function computeBayOcc6(list, sc, stage) {
+    const spR = sc && sc.spine ? sc.spine.r + 0.45 : 0;
+    const out = new Uint8Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a.si > stage) continue;
+      let mask = 0;
+      for (let k = 0; k < 3; k++) {
+        const o1 = (k + 1) % 3, o2 = (k + 2) % 3;
+        const areaA = Math.max(0.01, (a.a2[o1] - a.a1[o1]) * (a.a2[o2] - a.a1[o2]));
+        for (let dir = 0; dir < 2; dir++) {
+          let blocked = false;
+          if (sc && sc.spine && k < 2) {
+            const cK = k === 1 ? sc.spine.cy : 0, cO = k === 0 ? sc.spine.cy : 0;
+            const facePos = (dir ? a.a2[k] : a.a1[k]) - cK;
+            const perpOv = Math.min(a.a2[1 - k] - cO, spR) - Math.max(a.a1[1 - k] - cO, -spR);
+            if (perpOv > 0.2 && ((dir && facePos < -0.5 && facePos >= -spR - 0.6) || (!dir && facePos > 0.5 && facePos <= spR + 0.6))) {
+              blocked = true;
+            }
+          }
+          if (!blocked) {
+            for (let j = 0; j < list.length; j++) {
+              if (i === j) continue;
+              const b = list[j];
+              if (b.si > stage) continue;
+              const gap = dir ? (b.a1[k] - a.a2[k]) : (a.a1[k] - b.a2[k]);
+              if (gap < -0.05 || gap > 0.35) continue;
+              const d1 = Math.min(a.a2[o1], b.a2[o1]) - Math.max(a.a1[o1], b.a1[o1]);
+              const d2 = Math.min(a.a2[o2], b.a2[o2]) - Math.max(a.a1[o2], b.a1[o2]);
+              if (d1 > 0.25 && d2 > 0.25 && (d1 * d2) >= areaA * 0.48) { blocked = true; break; }
+            }
+          }
+          if (blocked) mask |= (1 << (k * 2 + dir));
+        }
+      }
+      out[i] = mask;
+    }
+    return out;
+  }
+
+  function crateFaces3D(q, P, pts, sy, cyw, sp, cp) {
+    const f0 = sy * cp >= 0 ? 1 : 0, f1 = sp >= 0 ? 1 : 0, f2 = cyw * cp >= 0 ? 1 : 0;
+    const [x1, y1, z1] = q.a1, [x2, y2, z2] = q.a2;
+    const fx = f0 ? x2 : x1, fy = f1 ? y2 : y1, fz = f2 ? z2 : z1;
+    const q0 = [P(fx,y1,z1), P(fx,y1,z2), P(fx,y2,z2), P(fx,y2,z1)];
+    const q1 = [P(x1,fy,z1), P(x2,fy,z1), P(x2,fy,z2), P(x1,fy,z2)];
+    const q2 = [P(x1,y1,fz), P(x2,y1,fz), P(x2,y2,fz), P(x1,y2,fz)];
+    const sideShade = (nx, nz) => {
+      const nR = nx * cyw - nz * sy, nV = nx * sy + nz * cyw;
+      const sh = Math.max(60, Math.min(84, Math.round(71 - nR * 11 + nV * 3)));
+      return { sh, shl: Math.min(92, sh + 8) };
+    };
+    const sh0 = sideShade(f0 ? 1 : -1, 0), sh2 = sideShade(0, f2 ? 1 : -1);
+    const f = [
+      { axis: 0, dir: f0, q: q0, poly: pts(q0), cls: "s", sh: sh0.sh, shl: sh0.shl, ord: sh0.sh },
+      { axis: 1, dir: f1, q: q1, poly: pts(q1), cls: "t", sh: 90, shl: 92, ord: 100 },
+      { axis: 2, dir: f2, q: q2, poly: pts(q2), cls: "s", sh: sh2.sh, shl: sh2.shl, ord: sh2.sh }
+    ];
+    const pMid = P(fx, fy, fz), pA = P(f0 ? x1 : x2, fy, fz), pB = P(fx, fy, f2 ? z1 : z2);
+    return { f, fx, fy, fz, pA, pMid, pB };
+  }
+
+  function renderCrateInner3D(q, isGhost, isCur, occMask, P, pts, sy, cyw, sp, cp, totalCrates, isLight, labelOpt) {
+    const cf = crateFaces3D(q, P, pts, sy, cyw, sp, cp);
+    const col = q.col;
+    const stroke = !isGhost ? crateStrokeHex(col, isLight) : "";
+    const drawOrd = cf.f[0].ord <= cf.f[2].ord ? [cf.f[0], cf.f[2], cf.f[1]] : [cf.f[2], cf.f[0], cf.f[1]];
+    let h = "";
+    for (const fc of drawOrd) {
+      if (!isGhost && (occMask & (1 << (fc.axis * 2 + fc.dir)))) continue;
+      if (!isGhost) {
+        const fill = crateFaceFillHex(col, fc, isLight, isCur);
+        h += `<polygon class="${fc.cls === "t" ? "ft" : "fs"}" fill="${fill}" stroke="${stroke}" points="${fc.poly}"/>`;
+      } else {
+        h += `<polygon class="${fc.cls}" points="${fc.poly}"/>`;
+      }
+    }
+    if (!isGhost && totalCrates <= 520) {
+      h += `<path class="bx-hi" d="M${cf.pA[0].toFixed(1)},${cf.pA[1].toFixed(1)}L${cf.pMid[0].toFixed(1)},${cf.pMid[1].toFixed(1)}L${cf.pB[0].toFixed(1)},${cf.pB[1].toFixed(1)}"/>`;
+      const [x1, y1, z1] = q.a1, [x2, y2, z2] = q.a2, lenZ = z2 - z1;
+      if ((q.sz || 0) >= 8 && totalCrates <= 350 && lenZ >= 3.2) {
+        const ribs = [];
+        const seg = (a, b) => `M${a[0].toFixed(1)},${a[1].toFixed(1)}L${b[0].toFixed(1)},${b[1].toFixed(1)}`;
+        for (const fr of [0.14, 0.86]) {
+          const zz = z1 + lenZ * fr;
+          ribs.push(seg(P(x1, cf.fy, zz), P(x2, cf.fy, zz)));
+        }
+        const nRib = lenZ >= 7.5 ? 3 : 1;
+        for (let r = 1; r <= nRib; r++) {
+          const zz = z1 + lenZ * r / (nRib + 1);
+          ribs.push(seg(P(cf.fx, y1 + (y2 - y1) * 0.14, zz), P(cf.fx, y2 - (y2 - y1) * 0.14, zz)));
+        }
+        if (ribs.length) h += `<path class="bx-rib" d="${ribs.join("")}"/>`;
+      }
+      // Crisp perspective-mapped SCU numbers on top & visible side faces (identical to index.html)
+      const invBase = crateHexIsDark(col);
+      const code = String(q.sz || "");
+      const topPref = (x2 - x1) >= (z2 - z1) ? 0 : 1;
+      for (const fc of cf.f) {
+        if (occMask & (1 << (fc.axis * 2 + fc.dir))) continue;
+        const isVert = fc.axis !== 1;
+        const pref = fc.axis === 1 ? topPref : null;
+        const isInv = invBase && fc.cls !== "t";
+        const piece = crateFaceLabelSvg(fc.q[0], fc.q[1], fc.q[2], fc.q[3], code, isVert, isInv, "bx-scu", labelOpt, pref);
+        if (piece) h += piece;
+      }
+    }
+    return h;
+  }
+
+  // Build exact website `sc` scene structure from compact CargoDeck `cargoMap`
+  function sceneFromCargoMap(cm) {
+    const kind = cm.kind || "deck", bays = Array.isArray(cm.bays) ? cm.bays : [];
+    const rawBlks = Array.isArray(cm.blocks) ? cm.blocks : [];
+    const stopCol = {};
+    for (const st of (cm.stops || [])) stopCol[st.n] = safeHex(st.col);
+    const seq = Array.isArray(cm.seq) ? cm.seq : [];
+    const seqByStep = new Map(), seqIdxByStep = new Map();
+    seq.forEach((sq, si) => {
+      if (!sq) return;
+      const sn = Number(sq.s) || (si + 1);
+      seqByStep.set(sn, sq);
+      seqIdxByStep.set(sn, si + 1);
+    });
+    const stepIndexOf = stepN => {
+      const sn = Number(stepN) || 0;
+      const hit = seqIdxByStep.get(sn);
+      return hit != null ? hit : Math.max(1, sn);
+    };
+    const colOf = (stN, stepN) => {
+      const sq = seqByStep.get(Number(stepN) || 0);
+      if (sq && sq.item) return safeHex(commodityColor(sq.item));
+      if (sq && sq.col) return safeHex(sq.col);
+      return safeHex(stopCol[stN] || STOP_COLS[Math.max(0, (Number(stN) || 1) - 1) % STOP_COLS.length]);
+    };
+    const inst = [], placedByInst = new Map();
+    let spine = null;
+
+    if (kind === "hull") {
+      const rings = new Map();
+      bays.forEach((b, bi) => {
+        const ri = Number(b.ring) || 0;
+        if (!rings.has(ri)) rings.set(ri, []);
+        rings.get(ri).push({ b, bi });
+      });
+      const ringKeys = [...rings.keys()].sort((a, b) => a - b);
+      const maxRing = Math.max(0, ringKeys.length - 1);
+      const spR = 1.65, rc = 1.92, armOff = 2.25, ringSpan = 6.2, armLen = 4.2, cy = 8.0;
+      const totalZ = (maxRing + 1) * armLen + maxRing * (ringSpan - armLen), cz = totalZ * 0.5;
+      const slices = [
+        { z1: -(cz + 3.4), z2: -(cz + 1.8), r1: 1.12, r2: spR, type: "nose", capF: true, capB: false },
+        { z1: -(cz + 1.8), z2: -(cz + 1.1), r1: rc, r2: rc, type: "collar", capF: true, capB: true },
+        { z1: -(cz + 1.1), z2: -cz, r1: spR, r2: spR, type: "beam", capF: false, capB: false }
+      ];
+      const clampZ = [];
+      for (let rg = 0; rg <= maxRing; rg++) {
+        const z0 = rg * ringSpan - cz, z1 = z0 + armLen;
+        slices.push({ z1: z0, z2: z0 + armLen * 0.5, r1: spR, r2: spR, type: "beam", capF: false, capB: false });
+        slices.push({ z1: z0 + armLen * 0.5, z2: z1, r1: spR, r2: spR, type: "beam", capF: false, capB: false });
+        clampZ.push(z0 + armLen * 0.5);
+        if (rg < maxRing) {
+          const mid = z1 + (ringSpan - armLen) * 0.5;
+          slices.push(
+            { z1: z1, z2: mid - 0.35, r1: spR * 0.9, r2: spR * 0.9, type: "beam", capF: false, capB: false },
+            { z1: mid - 0.35, z2: mid + 0.35, r1: rc, r2: rc, type: "collar", capF: true, capB: true },
+            { z1: mid + 0.35, z2: z1 + (ringSpan - armLen), r1: spR * 0.9, r2: spR * 0.9, type: "beam", capF: false, capB: false }
+          );
+        }
+      }
+      slices.push(
+        { z1: cz, z2: cz + 1.1, r1: spR, r2: spR, type: "beam", capF: false, capB: false },
+        { z1: cz + 1.1, z2: cz + 1.8, r1: rc, r2: rc, type: "collar", capF: true, capB: true },
+        { z1: cz + 1.8, z2: cz + 3.2, r1: spR, r2: 1.82, type: "stern", capF: false, capB: true }
+      );
+      spine = { diag: false, cy, r: spR, r0: armOff, slices, clampZ, clampSpan: [spR, armOff], clampArms: [[0,1],[1,0],[0,-1],[-1,0]] };
+
+      const byBay = new Map();
+      rawBlks.forEach(bl => {
+        if (!Array.isArray(bl) || bl.length < 10) return;
+        const bi = Number(bl[0]) || 0;
+        if (!byBay.has(bi)) byBay.set(bi, []);
+        byBay.get(bi).push(bl);
+      });
+      ringKeys.forEach((rk, ri) => {
+        const z0 = ri * ringSpan - cz;
+        const ringList = rings.get(rk);
+        ringList.forEach(({ b, bi }, posInRing) => {
+          const rawArm = Number(b.arm);
+          // Diagonal Hull arms (arm === 4) or unset (< 0) map round-robin across 4 spindle arms without colliding
+          const arm = (rawArm >= 0 && rawArm <= 3) ? rawArm : (posInRing % 4);
+          const bw = 3.6, bh = 2.6, blen = armLen - 0.16;
+          let ox, oy, w, h;
+          if (arm === 0) { ox = -bw * 0.5; oy = cy + armOff; w = bw; h = bh; }
+          else if (arm === 1) { ox = armOff; oy = cy - bw * 0.5; w = bh; h = bw; }
+          else if (arm === 2) { ox = -bw * 0.5; oy = cy - armOff - bh; w = bw; h = bh; }
+          else { ox = -armOff - bh; oy = cy - bw * 0.5; w = bh; h = bw; }
+          const o = { bi, ox, oy, oz: z0 + 0.08, w, h, l: blen, lbl: b.lbl || "", arm, ring: rk };
+          inst.push(o);
+          const list = [];
+          const bBlks = byBay.get(bi) || [];
+          const bwB = Math.max(1, Number(b.w) || 4), bhB = Math.max(1, Number(b.h) || 2), blB = Math.max(1, Number(b.l) || 4);
+          const g = 0.08;
+          if (bBlks.length === 1 && (Number(bBlks[0][7]) || 0) >= 128) {
+            const bl = bBlks[0], st = Number(bl[8]) || 1, step = Number(bl[9]) || 1, col = colOf(st, step), si = stepIndexOf(step);
+            for (let a = 0; a < 2; a++) for (let c = 0; c < 2; c++) {
+              const sw = w * 0.5, sh = h * 0.5;
+              list.push({ a1: [ox + a * sw + g, oy + c * sh + g, o.oz + g], a2: [ox + (a + 1) * sw - g, oy + (c + 1) * sh - g, o.oz + blen - g], sz: 32, st, step, si, col });
+            }
+          } else {
+            const hasCoords = bBlks.length > 1 && bBlks.some(bl => Number(bl[1]) > 0 || Number(bl[2]) > 0 || Number(bl[3]) > 0 || Number(bl[4]) < bwB || Number(bl[6]) < blB);
+            bBlks.forEach((bl, bIdx) => {
+              const scu = Number(bl[7]) || 32, st = Number(bl[8]) || 1, step = Number(bl[9]) || 1, col = colOf(st, step), si = stepIndexOf(step);
+              if (hasCoords) {
+                const bx0 = Math.max(0, Math.min(bwB - 0.1, Number(bl[1]) || 0));
+                const by0 = Math.max(0, Math.min(bhB - 0.1, Number(bl[2]) || 0));
+                const bz0 = Math.max(0, Math.min(blB - 0.1, Number(bl[3]) || 0));
+                const ba = Math.max(0.2, Math.min(bwB - bx0, Number(bl[4]) || bwB));
+                const bb = Math.max(0.2, Math.min(bhB - by0, Number(bl[5]) || bhB));
+                const bc = Math.max(0.2, Math.min(blB - bz0, Number(bl[6]) || blB));
+                const x1 = ox + (bx0 / bwB) * w + g * 0.5, x2 = ox + ((bx0 + ba) / bwB) * w - g * 0.5;
+                const y1 = oy + (by0 / bhB) * h + g * 0.5, y2 = oy + ((by0 + bb) / bhB) * h - g * 0.5;
+                const z1 = o.oz + (bz0 / blB) * blen + g * 0.5, z2 = o.oz + ((bz0 + bc) / blB) * blen - g * 0.5;
+                if (x2 > x1 && y2 > y1 && z2 > z1) list.push({ a1: [x1, y1, z1], a2: [x2, y2, z2], sz: scu, st, step, si, col });
+              } else {
+                const slice = blen / Math.max(1, bBlks.length);
+                const z1 = o.oz + bIdx * slice + g * 0.5, z2 = o.oz + (bIdx + 1) * slice - g * 0.5;
+                list.push({ a1: [ox + g, oy + g, z1], a2: [ox + w - g, oy + h - g, z2], sz: scu, st, step, si, col });
+              }
+            });
+          }
+          placedByInst.set(o, list);
+        });
+      });
+    } else {
+      let curZ = 0;
+      const samePos = bays.length > 1 && new Set(bays.map(b => `${Math.round((Number(b.x)||0)*10)},${Math.round((Number(b.z)||0)*10)},${Number(b.lvl)||0}`)).size <= 1;
+      let curX = 0;
+      bays.forEach((b, bi) => {
+        const w = Math.max(1, Number(b.w) || 4), l = Math.max(1, Number(b.l) || 6), h = Math.max(1, Number(b.h) || 2);
+        const oy = (Number(b.lvl) || 0) * 3.0;
+        let ox, oz;
+        if (kind === "cat") {
+          ox = -w * 0.5; oz = curZ; curZ += l + 0.85;
+        } else if (samePos) {
+          ox = curX; oz = 0; curX += w + 1.2;
+        } else {
+          ox = b.x != null ? Number(b.x) : -w * 0.5;
+          oz = b.z != null ? Number(b.z) : curZ;
+          curZ = Math.max(curZ, oz + l + 1.0);
+        }
+        inst.push({ bi, ox, oy, oz, w, h, l, lbl: b.lbl || "" });
+      });
+      if (inst.length) {
+        const xs = inst.flatMap(o => [o.ox, o.ox + o.w]), zs = inst.flatMap(o => [o.oz, o.oz + o.l]);
+        const cx = (Math.min(...xs) + Math.max(...xs)) * 0.5, cz = (Math.min(...zs) + Math.max(...zs)) * 0.5;
+        for (const o of inst) { o.ox -= cx; o.oz -= cz; placedByInst.set(o, []); }
+      }
+      for (const bl of rawBlks) {
+        if (!Array.isArray(bl) || bl.length < 10) continue;
+        const bi = Number(bl[0]);
+        const o = Number.isInteger(bi) && bi >= 0 && bi < inst.length ? inst[bi] : null;
+        if (!o) continue;
+        const g = 0.04;
+        const x1 = o.ox + Number(bl[1]) + g, y1 = (o.oy || 0) + Number(bl[2]) + 0.02, z1 = o.oz + Number(bl[3]) + g;
+        const x2 = x1 + Number(bl[4]) - g * 2, y2 = y1 + Number(bl[5]) - 0.05, z2 = z1 + Number(bl[6]) - g * 2;
+        if (x2 <= x1 || y2 <= y1 || z2 <= z1) continue;
+        const step = Number(bl[9]) || 1;
+        placedByInst.get(o).push({ a1: [x1, y1, z1], a2: [x2, y2, z2], sz: Number(bl[7]) || 1, st: Number(bl[8]) || 1, step, si: stepIndexOf(step), col: colOf(bl[8], step) });
+      }
+    }
+    let totalCrates = 0;
+    for (const o of inst) totalCrates += (placedByInst.get(o) || []).length;
+    const sc = { s: { name: cm.ship || "" }, kind, ramps: cm.ramps || [], isHull: kind === "hull", spine, inst, placedByInst, _totalCrates: totalCrates, _occCache: new Map() };
+    sc._deckBounds = sc.isHull ? null : bayDeckBounds(sc);
+    sc._archMeta = sc.isHull ? null : bayArchMeta(sc);
+    sc._spineItems = hullSpineItems(sc);
+    sc._drawables = [
+      ...inst.map(o => ({ isSpine: false, o, a1: [o.ox, o.oy || 0, o.oz], a2: [o.ox + o.w, (o.oy || 0) + o.h, o.oz + o.l] })),
+      ...sc._spineItems
+    ];
+    sc._bounds = bayComputeBounds(sc);
+    return sc;
+  }
+
+  function cargoMapFingerprint(cm) {
+    if (!cm) return "";
+    const bays = Array.isArray(cm.bays) ? cm.bays : [];
+    const blks = Array.isArray(cm.blocks) ? cm.blocks : [];
+    const seq = Array.isArray(cm.seq) ? cm.seq : [];
+    const stops = Array.isArray(cm.stops) ? cm.stops : [];
+    let h = 2166136261;
+    const mix = s => { for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } };
+    mix(`${cm.id || ""}|${cm.ship || ""}|${cm.kind || ""}|${cm.used || 0}|${cm.cap || 0}|${(cm.ramps || []).join(",")}`);
+    for (const b of bays) mix(`|${b.x},${b.z},${b.w},${b.l},${b.h},${b.lvl},${b.arm},${b.ring}`);
+    for (const bl of blks) mix(`|${bl[0]},${bl[1]},${bl[2]},${bl[3]},${bl[4]},${bl[5]},${bl[6]},${bl[7]},${bl[8]},${bl[9]}`);
+    for (const q of seq) mix(`|${q.s},${q.st},${q.item || ""},${q.col || ""},${q.scu || 0},${q.bx || ""}`);
+    for (const st of stops) mix(`|${st.n},${st.col || ""}`);
+    return `${cm.id || ""}|${bays.length}|${blks.length}|${seq.length}|${h.toString(36)}`;
+  }
+
+  class CargoGrid3D {
+    constructor(svgEl, stageEl) {
+      this.svg = svgEl;
+      this.stage = stageEl;
+      this.cm = null;
+      this.sc = null;
+      this._scKey = "";
+      this._mapId = "";
+      this._drawSig = "";
+      this.yaw = BAY_FRONT;
+      this.pitch = BAY_PITCH_DEF;
+      this.zoom = bayZoomInit();
+      this.hoverStep = null;
+      this._bindEvents();
+    }
+    setPreset(name) {
+      const from = { y: this.yaw, p: bayClampPitch(this.pitch) };
+      let to = { y: BAY_FRONT, p: BAY_PITCH_DEF };
+      if (name === "iso") {
+        const tw = Math.PI * 2, k = Math.round((from.y - BAY_FRONT) / tw);
+        to = { y: BAY_FRONT + k * tw, p: BAY_PITCH_DEF };
+        this.zoom = bayZoomInit();
+      } else if (name === "rear") {
+        const target = BAY_FRONT + Math.PI, tw = Math.PI * 2, k = Math.round((from.y - target) / tw);
+        to = { y: target + k * tw, p: BAY_PITCH_DEF };
+      } else if (name === "top") {
+        to = { y: from.y, p: 1.42 };
+      }
+      document.querySelectorAll("#camBtns button").forEach(b => b.classList.toggle("on", b.dataset.cam === name));
+      BayAnim.run("deck3d", from, to, (y, p) => { this.yaw = y; this.pitch = p; this.draw(); });
+    }
+    setZoom(k) {
+      this.zoom.k = Math.max(0.65, Math.min(4.0, Number(k) || 1));
+      if (this.zoom.k <= 1.001) { this.zoom.nx = 0; this.zoom.ny = 0; }
+      const baseVb = this.svg.dataset.vb;
+      if (baseVb) this.svg.setAttribute("viewBox", bayApplyZoom(this.zoom, baseVb));
+    }
+    setMap(cm) {
+      this.cm = cm;
+      const mid = cm ? String(cm.id || "") : "";
+      if (mid !== this._mapId) {
+        this._mapId = mid;
+        this.zoom = bayZoomInit();
+        this.hoverStep = null;
+      }
+      const key = cargoMapFingerprint(cm);
+      if (key !== this._scKey) {
+        this._scKey = key;
+        this.sc = cm && Array.isArray(cm.bays) && cm.bays.length ? sceneFromCargoMap(cm) : null;
+      }
+      const card = this.stage.closest(".card");
+      if (card && card.classList.contains("folded")) return;
+      if (!BayOrbit.isActive()) this.draw();
+    }
+    _bindEvents() {
+      const svg = this.svg, stage = this.stage;
+      svg.addEventListener("pointerdown", e => {
+        wakeOled();
+        if (e.button > 0) return;
+        BayOrbit.begin(e, {
+          svg, stage, animKey: "deck3d",
+          getView: () => ({ yaw: this.yaw, pitch: bayClampPitch(this.pitch) }),
+          setView: (y, p) => {
+            this.yaw = y; this.pitch = p;
+            document.querySelectorAll("#camBtns button").forEach(b => b.classList.remove("on"));
+          },
+          getZoom: () => this.zoom,
+          onStart: () => $("crateTip").classList.remove("show"),
+          redraw: () => this.draw()
+        });
+      });
+      svg.addEventListener("wheel", e => {
+        wakeOled();
+        bayHandleWheel(svg, e, this.zoom, { minK: 0.65, maxK: 4 });
+      }, { passive: false });
+      svg.addEventListener("pointermove", e => {
+        if (BayOrbit.isActive() || e.pointerType !== "mouse") return;
+        const bx = e.target.closest && e.target.closest("g.bx");
+        this._showTipEl(bx);
+        const ns = bx ? Number(bx.dataset.step) : null;
+        if (ns !== this.hoverStep) { this.hoverStep = ns; this._applyHoverDim(); }
+      });
+      svg.addEventListener("pointerleave", () => {
+        $("crateTip").classList.remove("show");
+        if (this.hoverStep !== null) { this.hoverStep = null; this._applyHoverDim(); }
+      });
+      svg.addEventListener("click", e => {
+        const bx = e.target.closest && e.target.closest("g.bx");
+        if (!bx || !this.cm) { $("crateTip").classList.remove("show"); return; }
+        this._showTipEl(bx);
+        const stepN = Number(bx.dataset.step) || 1;
+        const seq = this.cm.seq || [];
+        let idx = seq.findIndex(x => (Number(x.s) || 0) === stepN);
+        if (idx < 0) idx = Math.max(0, stepN - 1);
+        const stg = idx + 1;
+        this.hoverStep = null;
+        loadStageManual = true;
+        loadStage = (loadStage === stg) ? Math.max(0, stg - 1) : stg;
+        const { isDemo } = activeCargoMap();
+        renderGridMeta(this.cm, isDemo);
+        this.draw();
+      });
+    }
+    _showTipEl(bx) {
+      const tip = $("crateTip");
+      if (!bx) { tip.classList.remove("show"); return; }
+      const stepN = Number(bx.dataset.step) || 1, scu = bx.dataset.scu || "", col = safeHex(bx.dataset.col);
+      const seq = (this.cm && this.cm.seq) || [];
+      const sq = seq.find(x => (Number(x.s) || 0) === stepN) || seq[Math.max(0, stepN - 1)];
+      const txt = sq
+        ? `${scu} SCU · ${sq.item || ""}${sq.dest ? " → " + sq.dest : ""}${sq.pos ? " · " + sq.pos : ""}`
+        : `${scu} SCU · Step ${stepN}`;
+      tip.innerHTML = `<i class="lg-sw" style="background:${col}"></i><span>${esc(txt)}</span>`;
+      tip.classList.add("show");
+    }
+    _applyHoverDim() {
+      const hs = this.hoverStep;
+      const seqLen = (this.cm && Array.isArray(this.cm.seq)) ? this.cm.seq.length : 0;
+      const stageDimActive = loadStage > 0 && loadStage < seqLen;
+      this.svg.querySelectorAll("g.bx:not(.ghost)").forEach(g => {
+        const st = Number(g.dataset.step) || 0;
+        const isDim = hs !== null ? (st !== hs) : (stageDimActive && !g.classList.contains("cur-step"));
+        g.classList.toggle("dimmed", isDim);
+      });
+    }
+    draw(force = false) {
+      const svg = this.svg, sc = this.sc, cm = this.cm;
+      if (!sc || !cm) { this._drawSig = ""; svg.innerHTML = ""; return; }
+      const card = this.stage.closest(".card");
+      if (!force && card && card.classList.contains("folded")) return;
+      const yaw = this.yaw, pitch = bayClampPitch(this.pitch);
+      const isLight = document.documentElement.getAttribute("data-theme") === "light";
+      const sig = `${this._scKey}|${loadStage}|${isLight ? 1 : 0}|${yaw.toFixed(4)}|${pitch.toFixed(4)}|${this.hoverStep}`;
+      if (!force && sig === this._drawSig) return;
+      this._drawSig = sig;
+      const cyw = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch), S = BAY_UNIT_S;
+      const P = (x, y, z) => [(x * cyw - z * sy) * S, ((x * sy + z * cyw) * sp - y * cp) * S];
+      const pts = list => list.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+
+      const cam = bayViewBoxFromBounds(sc._bounds, P);
+      const labelOpt = { pxScale: cam.pxScale, minU: 15, minEffV: 10.5 };
+      const seq = Array.isArray(cm.seq) ? cm.seq : [];
+
+      const ord = sortPainterAABBs(sc._drawables, sy, cyw, sp, cp);
+      const fx = sy >= 0 ? 1 : 0, fz = cyw >= 0 ? 1 : 0;
+      const out = [];
+
+      if (!sc.isHull) out.push(enclosedDeckSvg(sc, P, pts, sy, cyw));
+
+      const totalCrates = sc._totalCrates;
+      const stageDimActive = loadStage > 0 && loadStage < seq.length && this.hoverStep === null;
+
+      for (const item of ord) {
+        if (item.isSpine) {
+          out.push(item.draw(P, pts, sy, cyw, sp, cp));
+          continue;
+        }
+        const o = item.o;
+        const rawList = sc.placedByInst.get(o) || [];
+        if (!sc.isHull) out.push(floorGridSvg(o, P, pts, fx, fz));
+        if (!rawList.length) {
+          const gScu = Math.round(o.w * o.h * o.l);
+          if (gScu >= 4) out.push(drawEnclosedSlotBox([o.ox, o.oy || 0, o.oz], [o.ox + o.w, (o.oy || 0) + o.h, o.oz + o.l], sc.isHull ? 128 : gScu, P, pts, sy, cyw, sp, cp));
+          continue;
+        }
+        const occKey = `${o.bi}|${loadStage}`;
+        let occArr = sc._occCache.get(occKey);
+        if (!occArr) {
+          occArr = computeBayOcc6(rawList, sc, loadStage);
+          if (sc._occCache.size > 64) sc._occCache.clear();
+          sc._occCache.set(occKey, occArr);
+        }
+        const idxMap = new Map();
+        for (let i = 0; i < rawList.length; i++) idxMap.set(rawList[i], occArr[i]);
+        const bo = sortPainterAABBs(rawList, sy, cyw, sp, cp);
+        for (const q of bo) {
+          const isGhost = q.si > loadStage;
+          const isCur = loadStage > 0 && q.si === loadStage;
+          const inner = renderCrateInner3D(q, isGhost, isCur, idxMap.get(q) || 0, P, pts, sy, cyw, sp, cp, totalCrates, isLight, labelOpt);
+          const dim = !isGhost && ((this.hoverStep !== null && this.hoverStep !== q.step) || (stageDimActive && !isCur));
+          const col = safeHex(q.col);
+          out.push(`<g class="bx${isGhost ? " ghost" : ""}${isCur ? " cur-step" : ""}${dim ? " dimmed" : ""}" style="--c:${col}" data-step="${q.step}" data-scu="${q.sz}" data-col="${col}">${inner}</g>`);
+        }
+      }
+
+      svg.dataset.vb = cam.str;
+      svg.setAttribute("viewBox", bayApplyZoom(this.zoom, cam.str));
+      svg.innerHTML = out.join("");
+
+      const [ax, ay] = P(0, 0, 0), [bx2, by2] = P(0, 0, -1);
+      const nose = Math.atan2(bx2 - ax, -(by2 - ay)) * 180 / Math.PI;
+      const compSvg = $("compSvg");
+      if (compSvg) compSvg.style.transform = `rotate(${nose.toFixed(1)}deg)`;
+    }
+  }
+
+  grid3d = new CargoGrid3D($("cargoSvg"), $("gridStage"));
+  window.__cdDeckGrid3d = grid3d;
+
+  function activeCargoMap() {
+    const liveCm = state && state.ovl && state.ovl.cargoMap;
+    if (liveCm && Array.isArray(liveCm.bays) && liveCm.bays.length) return { cm: liveCm, isDemo: false };
+    return { cm: DEMO_MAPS[demoKind] || DEMO_MAPS.deck, isDemo: true };
+  }
+
+  function renderGridMeta(cm, isDemo = false) {
+    if (!cm) return;
+    const seq = Array.isArray(cm.seq) ? cm.seq : [];
+    const maxStage = seq.length;
+    const mapId = String(cm.id || (isDemo ? "demo" : "live")) + "|" + (isDemo ? "d" : "l");
+    if (mapId !== lastMapId) {
+      lastMapId = mapId;
+      loadStageManual = false;
+      wasAtStart = false;
+      lastNavIdx = -1;
+      lastNavAt = false;
+    }
+    const nav = state && state.nav;
+    if (!isDemo && nav) {
+      const curIdx = Number(nav.target_idx) || 0;
+      const curAt = !!nav.at_final;
+      if (curIdx === 0 && curAt) wasAtStart = true;
+      if (lastNavIdx >= 0 && (curIdx > lastNavIdx || (curIdx === lastNavIdx && curAt && !lastNavAt))) {
+        loadStageManual = false;
+      } else if (lastNavIdx >= 0 && curIdx < lastNavIdx) {
+        wasAtStart = false;
+        loadStageManual = false;
+      }
+      lastNavIdx = curIdx;
+      lastNavAt = curAt;
+    }
+    if (!loadStageManual) {
+      // Demo maps & non-nav hosts (e.g. Windows without nav) default to full; live Linux nav starts empty until Stop 0 arrival or departure
+      const hasLoadedCargo = isDemo || !state || !nav || ((Number(nav.target_idx) || 0) > 0) || !!nav.at_final || wasAtStart;
+      loadStage = hasLoadedCargo ? maxStage : 0;
+    }
+    loadStage = Math.max(0, Math.min(maxStage, loadStage));
+
+    // Berechne aktuell in dieser Stufe geladene SCU
+    let loadedScu = 0;
+    for (let i = 0; i < Math.min(loadStage, seq.length); i++) loadedScu += Number(seq[i].scu) || 0;
+    if (loadStage >= maxStage && !seq.length) loadedScu = Number(cm.used) || 0;
+    const narrow = window.innerWidth < 430;
+    $("gridMeta").textContent = narrow
+      ? `${loadedScu} / ${cm.cap || 0} SCU`
+      : `${cm.ship || "Ship"} · ${loadedScu} / ${cm.cap || 0} SCU`;
+
+    // Schritt-für-Schritt Lade-Pills (Leer -> 1. Scrap -> 2. Titanium -> ...) statt L1/L2/L3!
+    const pills = [`<button type="button" class="step-pill ${loadStage === 0 ? "on" : ""}" data-stg="0">${esc(T("empty"))}</button>`];
+    seq.forEach((sq, idx) => {
+      const stg = idx + 1;
+      const it = String(sq.item || ("#" + stg)).trim();
+      const col = safeHex(sq.item ? commodityColor(sq.item) : (sq.col || STOP_COLS[idx % STOP_COLS.length]));
+      const cls = loadStage === stg ? "on" : (stg < loadStage ? "past" : "");
+      pills.push(`<button type="button" class="step-pill ${cls}" data-stg="${stg}"><i class="lg-sw" style="background:${col}"></i><span>${stg}. ${esc(it)}</span></button>`);
+    });
+    setHtml("stepBtns", pills.join(""));
+    $("btnStepPrev").disabled = loadStage <= 0;
+    $("btnStepNext").disabled = loadStage >= maxStage;
+
+    // Waren-Farblegende (exakte Website-Itemfarben)
+    const seenIt = new Set(), legHtml = [];
+    for (const sq of seq) {
+      const it = String(sq.item || "").trim();
+      if (!it || seenIt.has(it.toLowerCase())) continue;
+      seenIt.add(it.toLowerCase());
+      const c = safeHex(commodityColor(it));
+      legHtml.push(`<span class="lg-i"><i class="lg-sw" style="background:${c}"></i><span>${esc(it)}${sq.dest ? " · " + esc(sq.dest) : ""}</span></span>`);
+    }
+    setHtml("gridLegend", legHtml.join(""));
+
+    $("gridProg").textContent = loadStage === 0 ? T("empty") : `${loadStage} / ${maxStage}`;
+    const maxBox = inferMaxBox(cm, cm.ship);
+    setHtml("seqList", seq.map((sq, idx) => {
+      const stg = idx + 1;
+      const isCur = stg === loadStage, isLoaded = stg <= loadStage;
+      const col = safeHex(sq.item ? commodityColor(sq.item) : (sq.col || STOP_COLS[(sq.st || idx) % STOP_COLS.length]));
+      const chips = parseCrateChips(sq.bx, sq.scu, maxBox).map(c => `<span class="bx-chip mono">${esc(c)}</span>`).join("");
+      const headMain = `${sq.item || ("Step " + stg)}${sq.scu ? " · " + fmt(sq.scu) + " SCU" : ""}`;
+      const destSub = sq.dest ? ` → ${sq.dest}` : "";
+      return `<div class="seq-row ${isCur ? "next" : ""}" data-stg="${stg}">
+        <div class="seq-top">
+          <span class="seq-l"><i class="lg-sw" style="background:${col}"></i><b>${stg}/${maxStage}</b><span class="seq-t">${esc(headMain)}<span class="seq-sub">${esc(destSub)}</span></span></span>
+          <span class="seq-r">${sq.pos ? `<span class="pill muted">${esc(sq.pos)}</span>` : ""}${isLoaded ? '<span class="pill ok">✓</span>' : ""}</span>
+        </div>
+        ${chips ? `<div class="bx-chips">${chips}</div>` : ""}
+      </div>`;
+    }).join(""));
+  }
+
+  function renderGridPanel() {
+    const { cm, isDemo } = activeCargoMap();
+    $("demoBar").classList.toggle("show", isDemo);
+    renderGridMeta(cm, isDemo);
+    grid3d.setMap(cm);
+  }
+
+  function renderTimers() {
+    if (!timersArr.length) { setHtml("timerList", ""); return; }
+    if (document.hidden) return;
+    const now = Date.now();
+    setHtml("timerList", timersArr.map(t => {
+      const left = t.end - now;
+      let lbl;
+      if (left <= 0) lbl = T("ready");
+      else if (left >= 3600000) {
+        const totM = Math.ceil(left / 60000);
+        lbl = `${Math.floor(totM / 60)}h ${totM % 60}m`;
+      } else {
+        lbl = `${Math.floor(left / 60000)}:${String(Math.floor((left % 60000) / 1000)).padStart(2, "0")}`;
+      }
+      return `<div class="row"><div class="row-l"><b>${esc(t.name)}</b></div><span class="pill ${left<=0?"ok":"acc"} mono">${lbl}</span><button type="button" class="ico sm ghost" data-deltm="${esc(t.id)}" aria-label="${esc(T("delAria"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>`;
+    }).join(""));
+  }
+
+  function renderState(s) {
+    state = s;
+    if (s.lang && I18N[s.lang] && s.lang !== lang) { lang = s.lang; applyLang(); }
+    if (!themeManual && (s.theme === "light" || s.theme === "dark")) applyTheme(s.theme, false);
+    const tel = s.tel || {}, ovl = s.ovl || {}, act = ovl.active || {}, nav = s.nav || null;
+    const unit = tel.speedUnit === "ms" ? "ms" : "kmh";
+
+    // Header
+    const cp = $("connPill");
+    cp.textContent = tel.connected ? T("live") : T("standby");
+    cp.className = "pill hide-p " + (tel.connected ? "ok" : "muted");
+    const hdrParts = [tel.ship || act.ship, (nav && nav.cur_place) || tel.loc || tel.system].filter(Boolean);
+    $("hdrSub").textContent = hdrParts.join(" · ") || T("waitTel");
+
+    // Server FPS pill
+    const sp = $("srvPill"), shRaw = tel.serverHealth || "";
+    const sh = shRaw === "ok" ? "green" : shRaw === "warn" ? "amber" : shRaw === "bad" ? "red" : shRaw;
+    if (sh && tel.serverFps > 0) {
+      sp.style.display = "inline-flex";
+      sp.className = "pill mono hide-p hide-l " + (sh === "green" ? "ok" : sh === "amber" ? "warn" : "bad");
+      sp.textContent = `SRV ${Math.round(tel.serverFps)} FPS`;
+    } else sp.style.display = "none";
+
+    // Do-Not-Claim crash guard
+    $("crashBanner").classList.toggle("show", !!s.crashWarn);
+    if (s.crashWarn && s.crashLoc) {
+      $("crashDesc").textContent = T("crashDescLoc").replace("{ship}", s.crashShip || "Ship").replace("{loc}", s.crashLoc);
+    } else {
+      $("crashDesc").textContent = T("crashDesc");
+    }
+
+    // Combat / Escape Card (STRICTLY only real hit / missile, never normal SCM flight!)
+    const inCombat = !!(tel.hit || tel.misl);
+    $("escCard").style.display = inCombat ? "flex" : "none";
+    if (inCombat) {
+      $("escMode").textContent = T(tel.misl ? "missile" : "hit");
+      const faces = Array.isArray(tel.shieldFaces) && tel.shieldFaces.length ? tel.shieldFaces : [tel.shieldPct ?? 100, tel.shieldPct ?? 100, tel.shieldPct ?? 100, tel.shieldPct ?? 100];
+      const lbls = ["F","R","B","L"];
+      setHtml("shGrid", faces.slice(0, 4).map((v, i) => {
+        const p = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+        const cls = p < 25 ? "bad" : p < 60 ? "acc" : "ok";
+        return `<div class="sh-face"><small>${lbls[i]||i}</small><b class="mono ${cls}">${p}%</b></div>`;
+      }).join(""));
+      $("escBoost").textContent = tel.boostPct != null ? `${Math.round(tel.boostPct)}%` : "-";
+      $("escCm").textContent = `${tel.decoy ?? "-"} / ${tel.noise ?? "-"}`;
+    }
+
+    // 2-Step Cockpit Flight Director
+    const sysPill = $("sysPill");
+    if (nav && nav.cross_sys) {
+      sysPill.textContent = `${nav.cur_sys} → ${nav.dst_sys}`;
+      sysPill.className = "pill acc";
+    } else if (nav && nav.cur_sys) {
+      const sc = nav.cur_sys.toLowerCase();
+      sysPill.textContent = nav.cur_sys;
+      sysPill.className = "pill " + (sc === "pyro" ? "sys-pyro" : sc === "nyx" ? "sys-nyx" : "sys-stanton");
+    } else {
+      sysPill.textContent = (s.phase || "standby").toUpperCase();
+      sysPill.className = "pill muted";
+    }
+
+    // Live Progress Flight Director Timeline (Standort Knoten 0 -> gestrichelte Bahn + grüner Live-Punkt -> Ziel 1 -> Ziel 2)
+    const isQt = s.phase === "qt" || tel.qt;
+    const isFly = s.phase === "orbit" || s.phase === "atmo" || isQt;
+    const fdBox = $("fdBox"), fdM0 = $("fdM0"), fdStep0 = $("fdStep0"), fdRight0 = $("fdRight0");
+    const fdSeg01 = $("fdSeg01"), fdDashOk = $("fdDashOk"), fdDashRem = $("fdDashRem"), fdLiveDot = $("fdLiveDot"), fdTransit = $("fdTransit");
+    const fdRc1 = $("fdRc1"), fdM1 = $("fdM1"), fdRow1 = $("fdRow1"), fdBadge = $("fdBadge"), fdRight1 = $("fdRight1");
+    const fdSeg12 = $("fdSeg12"), fdSp12 = $("fdSp12"), fdRc2 = $("fdRc2"), fdRow2 = $("fdRow2"), fdRight2 = $("fdRight2");
+    if (nav && (nav.cur_node || nav.step1 || nav.cur_place)) {
+      const bm = nav.badge_mode || "flight";
+      const atFinal = !!nav.at_final;
+      const curNode = nav.cur_node || tel.loc || nav.cur_sys || tel.ship || "Star Citizen";
+      const step1 = nav.step1 || "";
+      const step2 = nav.step2 || "";
+      const prog = (step1 && !atFinal) ? Math.max(0, Math.min(0.95, Number(nav.progress) || 0)) : 0;
+      const inTransit = !!(step1 && !atFinal && prog > 0.06);
+      fdBox.classList.toggle("good-edge", !!nav.near_final);
+
+      // Knoten 0: aktueller Standort (gleiches Design wie Wegpunkte, kein "Hier:"-Präfix!)
+      fdM0.className = "fd-m0" + (inTransit ? " anc" : "");
+      fdStep0.className = "fd-s0-name" + (inTransit ? " past" : "");
+      fdStep0.textContent = curNode;
+      if (atFinal) {
+        setHtml("fdRight0", `<span class="pill ok">${esc(T("atDest"))}</span>`);
+      } else {
+        const m0 = [];
+        if (nav.cur_sys && !curNode.toLowerCase().includes(nav.cur_sys.toLowerCase())) m0.push(nav.cur_sys);
+        setHtml("fdRight0", m0.length ? `<span class="mono">${esc(m0.join(" · "))}</span>` : "");
+      }
+
+      // Gestrichelte Strecke Knoten 0 -> Knoten 1 + wandernder grüner Live-Punkt
+      const hasS1 = !!step1;
+      fdSeg01.style.display = hasS1 ? "block" : "none";
+      fdTransit.style.display = hasS1 ? "flex" : "none";
+      fdRc1.style.display = hasS1 ? "flex" : "none";
+      fdRow1.style.display = hasS1 ? "flex" : "none";
+      if (hasS1) {
+        if (inTransit) {
+          const normP = Math.max(0, Math.min(1, (prog - 0.06) / 0.88));
+          const pct = 18 + 64 * normP;
+          fdDashOk.style.display = "block";
+          fdDashOk.style.height = `${pct.toFixed(1)}%`;
+          fdDashRem.style.top = `${pct.toFixed(1)}%`;
+          fdLiveDot.style.display = "block";
+          fdLiveDot.style.top = `${pct.toFixed(1)}%`;
+        } else {
+          fdDashOk.style.display = "none";
+          fdDashRem.style.top = "0";
+          fdLiveDot.style.display = "none";
+        }
+        const tParts = [];
+        if (isQt) {
+          if (tel.qtState === "aligning") tParts.push(`Spooling ${Math.round((tel.qtSpool || 0) * 100)}%`);
+          if (nav.show_dist > 0) tParts.push(fmtDist(nav.show_dist));
+        } else if (isFly) {
+          if (tel.speed != null && Number(tel.speed) > 1) tParts.push(fmtSpd(tel.speed, unit));
+          if (!(nav.show_dist > 0)) {
+            const av = tel.radarAlt > 0 && tel.radarAlt < 2500 ? tel.radarAlt : tel.alt;
+            if (av > 0 && av < 35000) tParts.push(fmtDist(av));
+          }
+        }
+        fdTransit.className = "fd-transit mono" + (inTransit ? " live" : "");
+        fdTransit.textContent = tParts.join(" · ");
+
+        // Knoten 1: Ziel-Raute (kein weißer Punkt, nie "jetzt"!)
+        fdM1.className = "fd-m1" + (nav.near_final ? " near" : "");
+        let bTxt = "", bCls = "pill acc";
+        if (bm === "qt") bTxt = "QT";
+        else if (bm === "near") { bTxt = T("nearDest"); bCls = "pill ok"; }
+        else if (bm === "jump") bTxt = T("jump");
+        fdBadge.style.display = bTxt ? "inline-flex" : "none";
+        fdBadge.textContent = bTxt; fdBadge.className = bCls;
+        $("fdStep1").textContent = step1;
+
+        const r1 = [];
+        if (isQt && tel.qtEta > 0) r1.push(`<span class="fd-val mono">${esc(fmtEta(tel.qtEta))}</span>`);
+        else if (nav.show_dist > 0) r1.push(`<span class="fd-val mono${nav.near_final ? " good" : ""}">${esc(fmtDist(nav.show_dist))}</span>`);
+        else if (bm === "atmo") r1.push(`<span class="fd-val">${esc(T("climb"))}</span>`);
+        else if (atFinal) r1.push(`<span class="fd-val muted">${esc(T("then"))}</span>`);
+        else r1.push(`<span class="fd-val">${esc(T("go"))}</span>`);
+        setHtml("fdRight1", r1.join(""));
+      }
+
+      // Knoten 2: Übernächstes Ziel (rein Navigation, Auto Load steht bei Kauf/Verkauf in der Aktiven Route)
+      const hasS2 = !!(hasS1 && step2);
+      fdSeg12.style.display = hasS2 ? "block" : "none";
+      fdSp12.style.display = hasS2 ? "block" : "none";
+      fdRc2.style.display = hasS2 ? "flex" : "none";
+      fdRow2.style.display = hasS2 ? "flex" : "none";
+      if (hasS2) {
+        $("fdStep2").textContent = step2;
+        setHtml("fdRight2", `<span>${esc(nav.step2_is_final ? T("goal") : T("then"))}</span>`);
+      }
+
+      const showTip = !!(nav.tip && isFly);
+      $("fdTip").style.display = showTip ? "block" : "none";
+      if (showTip) $("fdTip").textContent = "· " + nav.tip;
+
+      $("fdQtBar").style.display = isQt ? "block" : "none";
+      if (isQt) {
+        const p = tel.qtState === "aligning" ? (tel.qtSpool || 0) * 100 : Math.max(prog * 100, tel.qtFuel || 0);
+        $("fdQtFill").style.width = `${Math.max(2, Math.min(100, Math.round(p)))}%`;
+      }
+    } else {
+      fdBox.classList.remove("good-edge");
+      fdM0.className = "fd-m0";
+      fdStep0.className = "fd-s0-name";
+      fdStep0.textContent = tel.connected ? (tel.loc || tel.ship || "Star Citizen") : T("waitTel");
+      setHtml("fdRight0", "");
+      fdSeg01.style.display = "none"; fdTransit.style.display = "none";
+      fdRc1.style.display = "none"; fdRow1.style.display = "none";
+      fdSeg12.style.display = "none"; fdSp12.style.display = "none";
+      fdRc2.style.display = "none"; fdRow2.style.display = "none";
+      $("fdTip").style.display = "none"; $("fdQtBar").style.display = "none";
+    }
+
+    // Live Contract Card
+    const ctr = tel.contract;
+    if (ctr && ctr.title) {
+      $("ctrBox").style.display = "flex";
+      $("ctrProg").textContent = ctr.total ? `${ctr.done || 0}/${ctr.total}` : "SC";
+      $("ctrTitle").textContent = ctr.title;
+      $("ctrObj").textContent = ctr.obj || ctr.giver || "";
+      const ex = Array.isArray(ctr.objs) ? ctr.objs.filter(o => o && o !== ctr.obj) : [];
+      $("ctrObj2").style.display = ex.length ? "block" : "none";
+      if (ex.length) $("ctrObj2").textContent = "· " + ex[0];
+      const rem = ctr.endsMs ? Math.floor((ctr.endsMs - Date.now()) / 1000) : -999;
+      if (rem > -300 && ctr.endsMs) {
+        $("ctrLeft").style.display = "inline-flex";
+        $("ctrLeft").textContent = rem > 0 ? fmtEta(rem) : "0:00";
+        $("ctrLeft").className = "pill mono " + (rem < 600 ? "bad" : "acc");
+      } else $("ctrLeft").style.display = "none";
+      $("ctrAct").style.display = nav && nav.at_final ? "block" : "none";
+      if (nav && nav.at_final) $("ctrAct").textContent = "› " + (nav.step2 || T("atDest"));
+    } else $("ctrBox").style.display = "none";
+
+    // In-Ship Compact Status Strip (Shields · Weapons/Mode · CM)
+    const showStrip = !!(tel.inShip && (tel.shieldPct != null || tel.masterMode || tel.weaponsOn != null || tel.decoy != null));
+    $("shipStrip").style.display = showStrip ? "grid" : "none";
+    if (showStrip) {
+      const shd = tel.shieldPct != null ? Math.max(0, Math.min(100, Math.round(Number(tel.shieldPct) || 0))) : null;
+      $("ssShd").textContent = shd != null ? `${shd}%` : "-";
+      $("ssShd").style.color = shd == null ? "" : (shd < 30 ? "var(--bad)" : shd < 65 ? "var(--warn)" : "var(--good)");
+      if (tel.weaponsOn != null) {
+        $("ssWpnL").textContent = "WPN";
+        $("ssWpn").textContent = tel.weaponsOn ? (tel.masterMode || "ON") : "OFF";
+        $("ssWpn").style.color = tel.weaponsOn ? "var(--accent)" : "var(--dim)";
+      } else {
+        $("ssWpnL").textContent = "MOD";
+        $("ssWpn").textContent = tel.masterMode || "-";
+        $("ssWpn").style.color = tel.masterMode === "SCM" ? "var(--accent)" : "var(--text)";
+      }
+      $("ssCm").textContent = (tel.decoy != null || tel.noise != null) ? `${tel.decoy ?? 0} / ${tel.noise ?? 0}` : (tel.boostPct != null ? `${Math.round(tel.boostPct)}%` : "-");
+    }
+
+    // Telemetry KPIs + Fuel
+    $("kSpd").textContent = fmtSpd(tel.speed || 0, unit);
+    const altM = tel.radarAlt > 0 && tel.radarAlt < 2500 ? tel.radarAlt : (tel.alt > 0 ? tel.alt : 0);
+    const altParts = [];
+    if (altM > 0) altParts.push(fmtDist(altM));
+    if (tel.masterMode) altParts.push(tel.masterMode);
+    else if (tel.landed) altParts.push("LANDED");
+    $("kAlt").textContent = altParts.join(" · ") || "-";
+
+    const h2 = Math.max(0, Math.min(100, Math.round(Number(tel.h2) || 0)));
+    const qt = Math.max(0, Math.min(100, Math.round(Number(tel.qtFuel) || 0)));
+    $("h2Pct").textContent = tel.inShip ? `${h2}%` : "-";
+    $("qtPct").textContent = tel.inShip ? `${qt}%` : "-";
+    $("h2Bar").style.width = `${tel.inShip ? h2 : 0}%`; $("h2Bar").className = h2 < 20 ? "low" : "";
+    $("qtBar").style.width = `${tel.inShip ? qt : 0}%`; $("qtBar").className = "qt" + (qt < 18 ? " low" : "");
+
+    // Safety & Unusual Environment Chips (neutral Rule #9, no noisy 1.00G or -273°C!)
+    const sc = [];
+    if (tel.inShip && tel.doorsOpen) sc.push(`<span class="pill ${tel.landed ? "acc" : "bad"}">${esc(T("rampOpen"))}</span>`);
+    if (tel.inShip && tel.doorsLocked === false && tel.armistice === false) sc.push(`<span class="pill bad">${esc(T("unlocked"))}</span>`);
+    if (tel.inShip && tel.landed && tel.enginesOn) sc.push(`<span class="pill warn">${esc(T("engOn"))}</span>`);
+    if (tel.inShip && tel.cruise && tel.radarAlt > 0 && tel.radarAlt < 1500) sc.push(`<span class="pill warn">${esc(T("cruise"))}</span>`);
+    if (tel.inShip && tel.vtol) sc.push(`<span class="pill muted">${esc(T("vtol"))}</span>`);
+    if (tel.inShip && tel.proxWarn) sc.push(`<span class="pill bad">${esc(T("prox"))}</span>`);
+    if (!tel.inShip && tel.connected) {
+      if (tel.o2 != null && tel.o2 < 85) sc.push(`<span class="pill ${tel.o2 < 35 ? "bad" : ""}">O2 ${Math.round(tel.o2)}%</span>`);
+      if (tel.extTemp != null && tel.extTemp > -265 && Math.abs(tel.extTemp) > 55) sc.push(`<span class="pill warn">${Math.round(tel.extTemp)} °C</span>`);
+      if (tel.grav != null && tel.grav > 0.05 && (tel.grav < 0.75 || tel.grav > 1.25)) sc.push(`<span class="pill muted">${Number(tel.grav).toFixed(2)}G</span>`);
+      if (tel.breathable === false) sc.push(`<span class="pill warn">NO O2</span>`);
+      if (tel.rad > 0.5) sc.push(`<span class="pill bad">RAD ${Number(tel.rad).toFixed(1)}</span>`);
+    }
+    $("safetyChips").style.display = sc.length ? "flex" : "none";
+    setHtml("safetyChips", sc.join(""));
+
+    // Active Route Stops (ALWAYS show readable SCU crate chips for Buy & Sell, matching sccargodeck.com!)
+    const stopsArr = Array.isArray(act.stops) ? act.stops : [];
+    const curIdx = nav && nav.target_idx != null ? nav.target_idx : Math.max(0, Math.min(Math.max(0, stopsArr.length - 1), Number(act.step) || 0));
+    const pphVal = act.pph || (act.profit > 0 && act.minutes > 0 ? Math.round(act.profit * 60 / act.minutes) : 0);
+    const cmSeq = (ovl.cargoMap && Array.isArray(ovl.cargoMap.seq)) ? ovl.cargoMap.seq : [];
+    const routeMaxBox = inferMaxBox(ovl.cargoMap, act.ship || tel.ship);
+    const bxFor = (item, qty) => {
+      const kClean = cleanItemName(item).toLowerCase();
+      let loose = "";
+      for (const q of cmSeq) {
+        if (!q || !q.bx) continue;
+        const qClean = cleanItemName(q.item).toLowerCase();
+        if (qClean === kClean) {
+          if (Math.abs((Number(q.scu) || 0) - (Number(qty) || 0)) <= 2) return q.bx;
+          if (!loose) loose = q.bx;
+        }
+      }
+      return loose;
+    };
+    const renderMove = (m, isSell) => {
+      const inlineBx = extractInlineCrates(m.item);
+      const bxRaw = m.bx || inlineBx || bxFor(m.item, m.qty);
+      const chips = parseCrateChips(bxRaw, m.qty, routeMaxBox).map(c => `<span class="bx-chip mono">${esc(c)}</span>`).join("");
+      const dispName = inlineBx ? cleanItemName(m.item) : m.item;
+      return `<div class="leg-mv-wrap"><div class="leg-mv"><span class="leg-mv-l"><span class="leg-mv-act${isSell ? " sell" : ""}">${esc(T(isSell ? "sell" : "buy"))}</span><i class="cdot" style="background:${safeHex(commodityColor(m.item))}"></i><span class="leg-mv-it">${esc(dispName)}</span></span><span class="leg-mv-qty mono">${fmt(m.qty)} SCU</span></div>${chips ? `<div class="leg-crates">${chips}</div>` : ""}</div>`;
+    };
+    $("rtProfit").textContent = act.profit ? `+${fmtK(act.profit)} aUEC${pphVal ? " · " + fmtK(pphVal) + "/h" : ""}` : "";
+    const curStopAl = stopsArr[curIdx] ? !!stopsArr[curIdx].autoLoad : false;
+    if ($("gridAutoPill")) $("gridAutoPill").style.display = curStopAl ? "inline-flex" : "none";
+    if (!stopsArr.length) {
+      setHtml("routeBox", `<div class="row"><div class="row-l"><b>${esc(T("noRouteT"))}</b><small>${esc(T("noRouteS"))}</small></div></div>`);
+    } else {
+      setHtml("routeBox", stopsArr.map((st, i) => {
+        const sells = Array.isArray(st.sell) ? st.sell : [], buys = Array.isArray(st.buy) ? st.buy : [];
+        const col = STOP_COLS[i % STOP_COLS.length];
+        const isCur = i === curIdx;
+        const isAtHere = isCur && nav && nav.at_final;
+        const rows = [
+          ...sells.map(m => renderMove(m, true)),
+          ...buys.map(m => renderMove(m, false))
+        ].join("");
+        const alBadge = st.autoLoad ? `<span class="pill ok">${esc(T("autoLoad"))}</span>` : "";
+        const stBadge = isAtHere ? `<span class="pill ok">${esc(T("atDest"))}</span>` : (isCur ? `<span class="pill acc">${esc(T("nextStop"))}</span>` : `<span class="pill muted mono">${i + 1}/${stopsArr.length}</span>`);
+        return `<div class="leg ${isCur ? "cur" : ""}">
+          <div class="leg-hd">
+            <span class="leg-name"><i class="leg-dot" style="background:${col}"></i><span>${esc(st.name || "?")}</span></span>
+            <span class="leg-hd-r">${alBadge}${stBadge}</span>
+          </div>
+          ${rows ? `<div class="leg-moves">${rows}</div>` : ""}
+        </div>`;
+      }).join(""));
+    }
+
+    // Auto-switch phone portrait tab to 3D Cargo Hold ONLY when landed with ramp open AND NOT an Auto Load station
+    const liveCm = ovl.cargoMap;
+    if (liveCm && liveCm.bays && liveCm.bays.length && !curStopAl && tel.landed && tel.doorsOpen && !autoGridSwitched && window.innerWidth < 768) {
+      autoGridSwitched = true; setTab("grid");
+    } else if (!tel.doorsOpen || !tel.landed || curStopAl) { autoGridSwitched = false; }
+
+    // 3D Cargo Grid
+    renderGridPanel();
+
+    // Session Ledger
+    const led = s.ledger || {}, net = Number(led.netUec) || 0;
+    $("ledNet").textContent = `${net >= 0 ? "+" : ""}${fmtK(net)} aUEC`;
+    $("ledNet").style.color = net >= 0 ? "var(--good)" : "var(--bad)";
+    $("ledPerH").textContent = led.perHour ? `${fmtK(led.perHour)}/h` : "-";
+    $("ledRuns").textContent = `${led.runs || 0} / ${led.losses || 0}`;
+    const evs = Array.isArray(led.events) ? led.events : [];
+    setHtml("ledgerList", evs.slice(0, 6).map(e =>
+      `<div class="row"><div class="row-l"><b>${esc(e.label || e.kind)}</b><small>${esc(e.time || "")} ${esc(e.loc || "")}</small></div><b class="mono" style="color:${(e.delta||0)>=0?"var(--good)":"var(--bad)"}">${(e.delta||0)>=0?"+":""}${fmtK(e.delta||0)}</b></div>`
+    ).join(""));
+
+    // Parked Ships
+    const locs = Array.isArray(s.shipLocs) ? s.shipLocs : [];
+    $("shipCnt").textContent = String(locs.length);
+    setHtml("shipLocList", locs.length ? locs.slice(0, 6).map(x =>
+      `<div class="row"><div class="row-l"><b>${esc(x.ship)}</b><small>${esc(x.loc)}${x.scu ? " · ~" + esc(x.scu) + " SCU" : ""}${x.time ? " · " + esc(x.time) : ""}</small></div><span class="pill muted">${esc(x.sys || "SC")}</span></div>`
+    ).join("") : `<div class="row"><div class="row-l"><small>${esc(T("noShip"))}</small></div></div>`);
+
+    // Pinned Blueprints
+    const ores = Array.isArray(ovl.pinnedOres) ? ovl.pinnedOres : [];
+    $("bpCnt").textContent = String(ores.length);
+    setHtml("bpList", ores.length ? ores.map(o => {
+      const sv = Number(o.s) || 0;
+      return `<span class="pill"><i class="cdot" style="background:${safeHex(commodityColor(o.n))}"></i>${esc(o.n)}${sv > 0 ? " · " + sv + " SCU" : ""}</span>`;
+    }).join("") : `<small style="color:var(--muted)">${esc(T("noBp"))}</small>`);
+  }
+
+  async function sendCmd(cmd, extra) {
+    wakeOled();
+    try {
+      const r = await fetch("/api/deck/cmd", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Deck-Token": token },
+        body: JSON.stringify(Object.assign({ cmd }, extra || {}))
+      });
+      if (r.status === 401) { $("authGate").classList.add("show"); return; }
+      const d = await r.json().catch(() => ({}));
+      toast(d.msg || T("sent"));
+      pollNow();
+    } catch { toast(T("err")); }
+  }
+
+  let pollTimer = null, pollSeq = 0;
+  async function pollNow() {
+    const seq = ++pollSeq;
+    clearTimeout(pollTimer);
+    if (!token) { $("authGate").classList.add("show"); renderGridPanel(); return; }
+    try {
+      const r = await fetch("/api/deck/state", { headers: { "X-Deck-Token": token }, cache: "no-store" });
+      if (seq !== pollSeq) return;
+      if (r.status === 401) { $("authGate").classList.add("show"); return; }
+      if (!r.ok) throw new Error("http");
+      const d = await r.json();
+      if (seq !== pollSeq) return;
+      failCnt = 0;
+      $("authGate").classList.remove("show");
+      renderState(d);
+    } catch {
+      if (seq !== pollSeq) return;
+      failCnt++;
+      $("connPill").textContent = T("standby");
+      $("connPill").className = "pill hide-p bad";
+      $("hdrSub").textContent = T("disc");
+      renderGridPanel();
+    }
+    if (seq !== pollSeq) return;
+    const ms = document.hidden ? 3500 : (failCnt > 3 ? 3000 : 800);
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollNow, ms);
+  }
+
+  // Event wiring
+  $("btnFs").addEventListener("click", () => toggleFullscreen());
+  $("btnFsGo").addEventListener("click", () => { $("fsTip").classList.remove("show"); toggleFullscreen(true); });
+  $("btnFsClose").addEventListener("click", () => { lsSet("cd_fs_dismiss", "1"); $("fsTip").classList.remove("show"); });
+  $("btnTheme").addEventListener("click", () => applyTheme(document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light", true));
+  $("btnWake").addEventListener("click", () => toggleWake());
+  $("btnOled").addEventListener("click", () => {
+    oledOn = !oledOn; lsSet("cd_deck_oled", oledOn ? "1" : "0");
+    $("btnOled").classList.toggle("on", oledOn);
+    if (!oledOn) { for (const el of oledTargets()) { el.classList.remove("oled-dim"); el.style.transform = ""; } }
+  });
+  $("btnTokGo").addEventListener("click", () => {
+    token = $("tokIn").value.trim();
+    if (!token) return;
+    lsSet("cd_deck_tok", token);
+    $("authGate").classList.remove("show");
+    pollNow();
+  });
+  $("tokIn").addEventListener("keydown", e => { if (e.key === "Enter") $("btnTokGo").click(); });
+  $("btnCrashAck").addEventListener("click", () => sendCmd("crash_ack"));
+  document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", () => sendCmd(b.dataset.cmd)));
+  document.querySelectorAll("[data-loss]").forEach(b => b.addEventListener("click", () => sendCmd("loss", { reason: b.dataset.loss })));
+  document.querySelectorAll("#mobNav button").forEach(b => b.addEventListener("click", () => setTab(b.dataset.tab)));
+  document.querySelectorAll("#lsSeg button").forEach(b => b.addEventListener("click", () => setLsMode(b.dataset.ls)));
+  document.querySelectorAll("#camBtns button").forEach(b => b.addEventListener("click", () => grid3d.setPreset(b.dataset.cam)));
+  $("btnCompass").addEventListener("click", () => grid3d.setPreset("iso"));
+  $("btnCamReset").addEventListener("click", () => grid3d.setPreset("iso"));
+  $("btnZIn").addEventListener("click", () => grid3d.setZoom(grid3d.zoom.k * 1.25));
+  $("btnZOut").addEventListener("click", () => grid3d.setZoom(grid3d.zoom.k * 0.80));
+  $("btnGridTall").addEventListener("click", () => {
+    const on = $("gridStage").classList.toggle("tall");
+    $("btnGridTall").classList.toggle("on", on);
+  });
+  // Einklappbare Karten (Handy & Web, persistent in localStorage)
+  const FOLD_KEY = "cd_deck_folds_v1";
+  const loadFolds = () => { try { return JSON.parse(localStorage.getItem(FOLD_KEY) || "{}") || {}; } catch { return {}; } };
+  const folds = loadFolds();
+  document.querySelectorAll(".card[data-fold]").forEach(card => {
+    const key = card.dataset.fold;
+    const chd = card.querySelector(":scope > .chd");
+    if (!chd) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fold-btn";
+    btn.setAttribute("aria-label", "Ein / Ausklappen");
+    btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+    const rhs = chd.children[1];
+    if (rhs) {
+      const wrap = document.createElement("span");
+      wrap.className = "chd-r";
+      chd.appendChild(wrap);
+      wrap.appendChild(rhs);
+      wrap.appendChild(btn);
+    } else {
+      chd.appendChild(btn);
+    }
+    const setFold = on => {
+      card.classList.toggle("folded", !!on);
+      btn.setAttribute("aria-expanded", on ? "false" : "true");
+      folds[key] = !!on;
+      lsSet(FOLD_KEY, JSON.stringify(folds));
+      if (!on && key === "grid") renderGridPanel();
+    };
+    if (folds[key]) card.classList.add("folded");
+    btn.setAttribute("aria-expanded", card.classList.contains("folded") ? "false" : "true");
+    chd.addEventListener("click", e => {
+      if (e.target.closest("button:not(.fold-btn),input,select,a")) return;
+      setFold(!card.classList.contains("folded"));
+    });
+  });
+  $("demoSeg").addEventListener("click", e => {
+    const b = e.target.closest("button[data-demo]"); if (!b) return;
+    demoKind = b.dataset.demo;
+    document.querySelectorAll("#demoSeg button").forEach(x => x.classList.toggle("on", x === b));
+    loadStageManual = false;
+    renderGridPanel();
+  });
+  const setLoadStage = v => {
+    const { cm } = activeCargoMap();
+    const maxS = (cm && Array.isArray(cm.seq)) ? cm.seq.length : 0;
+    loadStageManual = true;
+    loadStage = Math.max(0, Math.min(maxS, Number(v) || 0));
+    renderGridPanel();
+  };
+  $("btnStepPrev").addEventListener("click", () => setLoadStage(loadStage - 1));
+  $("btnStepNext").addEventListener("click", () => setLoadStage(loadStage + 1));
+  $("stepBtns").addEventListener("click", e => {
+    const b = e.target.closest("[data-stg]"); if (!b) return;
+    setLoadStage(b.dataset.stg);
+  });
+  $("seqList").addEventListener("click", e => {
+    const r = e.target.closest("[data-stg]"); if (!r) return;
+    const stg = Number(r.dataset.stg) || 0;
+    setLoadStage(loadStage === stg ? Math.max(0, stg - 1) : stg);
+  });
+  $("btnTmAdd").addEventListener("click", () => {
+    const nm = $("tmName").value.trim() || T("tmDef"), mn = Math.max(1, Math.min(4320, Number($("tmMin").value) || 45));
+    const arr = timersArr.slice(); arr.unshift({ id: `${Date.now()}-${++tmSeq}`, name: nm, end: Date.now() + mn * 60000 });
+    saveTimers(arr); $("tmName").value = ""; renderTimers();
+  });
+  $("btnAuto5").addEventListener("click", () => {
+    const arr = timersArr.slice(); arr.unshift({ id: `${Date.now()}-${++tmSeq}`, name: "Autoload Cargo", end: Date.now() + 5 * 60000 });
+    saveTimers(arr); renderTimers();
+  });
+  $("timerList").addEventListener("click", e => {
+    const b = e.target.closest("[data-deltm]"); if (!b) return;
+    saveTimers(timersArr.filter(t => t.id !== b.dataset.deltm));
+    renderTimers();
+  });
+  $("cmatIn").addEventListener("input", () => {
+    const v = Math.max(0, Number($("cmatIn").value) || 0);
+    $("cmatOut").textContent = `~${Math.round(v * 0.18)} SCU`;
+  });
+
+  applyLang();
+  renderTimers();
+  renderGridPanel();
+  setInterval(renderTimers, 1000);
+  pollNow();
+})();
+</script>
+</body>
+</html>

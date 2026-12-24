@@ -47,7 +47,7 @@ run_as_user(){
     if command -v sudo >/dev/null 2>&1; then
       sudo -u "$TARGET_USER" -H env HOME="$TARGET_HOME" XDG_DATA_HOME="$DATA_HOME" XDG_CONFIG_HOME="$CONFIG_HOME" XDG_RUNTIME_DIR="/run/user/$TARGET_UID" "$@"
     else
-      su -s /bin/sh "$TARGET_USER" -c 'HOME="$1" XDG_DATA_HOME="$2" XDG_CONFIG_HOME="$3" shift 3; exec "$@"' -- "$TARGET_HOME" "$DATA_HOME" "$CONFIG_HOME" "$@"
+      su -s /bin/sh "$TARGET_USER" -c 'export HOME="$1" XDG_DATA_HOME="$2" XDG_CONFIG_HOME="$3"; shift 3; exec "$@"' _ "$TARGET_HOME" "$DATA_HOME" "$CONFIG_HOME" "$@"
     fi
   else
     "$@"
@@ -65,28 +65,35 @@ if [ "$AS_ROOT" -eq 0 ]; then
   fi
 fi
 
-if [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; then
+IMMUTABLE_OS=0
+if [ -f /run/ostree-booted ] || [ -f /etc/steamos-release ] || { [ "$AS_ROOT" -eq 1 ] && [ ! -w /usr ]; }; then
+  IMMUTABLE_OS=1
+  warn "Unveränderliches System erkannt (z. B. SteamOS / Bazzite): Überspringe System-Paketverwaltung und prüfe Python-Pakete im Benutzerordner."
+fi
+
+if [ "$IMMUTABLE_OS" -eq 0 ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; then
   if command -v apt-get >/dev/null 2>&1; then
     $SUDO apt-get update -qq || true
     $SUDO apt-get install -y python3 python3-pil python3-pip tesseract-ocr tesseract-ocr-eng libnotify-bin || true
-    $SUDO apt-get install -y python3-pyside6.qtwidgets python3-pyside6.qtgui python3-pyside6.qtcore libxcb-cursor0 2>/dev/null || true
-    $SUDO apt-get install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
-    $SUDO apt-get install -y python3-pynput 2>/dev/null || true
+    for pkg in libxcb-cursor0 qt6-wayland liblayershellqtinterface6 python3-jeepney python3-xlib python3-numpy python3-pynput; do
+      $SUDO apt-get install -y "$pkg" 2>/dev/null || true
+    done
+    $SUDO apt-get install -y python3-pyside6.qtwidgets python3-pyside6.qtgui python3-pyside6.qtcore 2>/dev/null || true
   elif command -v dnf >/dev/null 2>&1; then
     $SUDO dnf install -y python3 python3-pillow python3-pip tesseract tesseract-langpack-eng libnotify || true
-    $SUDO dnf install -y python3-pyside6 2>/dev/null || true
-    $SUDO dnf install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
-    $SUDO dnf install -y python3-pynput 2>/dev/null || true
+    for pkg in python3-pyside6 qt6-qtwayland layer-shell-qt python3-jeepney python3-xlib python3-numpy python3-pynput; do
+      $SUDO dnf install -y "$pkg" 2>/dev/null || true
+    done
   elif command -v pacman >/dev/null 2>&1; then
     $SUDO pacman -S --needed --noconfirm python python-pillow python-pip tesseract tesseract-data-eng libnotify || true
-    $SUDO pacman -S --needed --noconfirm pyside6 2>/dev/null || true
-    $SUDO pacman -S --needed --noconfirm python-jeepney python-xlib python-numpy python-onnxruntime 2>/dev/null || true
-    $SUDO pacman -S --needed --noconfirm python-pynput 2>/dev/null || true
+    for pkg in pyside6 qt6-wayland layer-shell-qt python-jeepney python-xlib python-numpy python-onnxruntime python-pynput; do
+      $SUDO pacman -S --needed --noconfirm "$pkg" 2>/dev/null || true
+    done
   elif command -v zypper >/dev/null 2>&1; then
     $SUDO zypper install -y python3 python3-Pillow python3-pip tesseract-ocr tesseract-ocr-traineddata-english libnotify-tools || true
-    $SUDO zypper install -y python3-pyside6 2>/dev/null || true
-    $SUDO zypper install -y python3-jeepney python3-xlib python3-numpy python3-onnxruntime 2>/dev/null || true
-    $SUDO zypper install -y python3-pynput 2>/dev/null || true
+    for pkg in python3-pyside6 qt6-wayland layer-shell-qt6 python3-jeepney python3-xlib python3-numpy python3-pynput; do
+      $SUDO zypper install -y "$pkg" 2>/dev/null || true
+    done
   else
     warn "Paketverwaltung nicht erkannt. Bitte selbst installieren: python3, PySide6, Pillow, tesseract (mit Englisch), notify-send"
   fi
@@ -94,9 +101,14 @@ fi
 
 pipu(){
   run_as_user python3 -m pip install --user "$@" 2>/dev/null \
-    || run_as_user python3 -m pip install --user --break-system-packages "$@" 2>/dev/null \
-    || run_as_user python3 -m pip install "$@" 2>/dev/null
+    || run_as_user python3 -m pip install --user --break-system-packages "$@" 2>/dev/null
 }
+
+# Bildverarbeitung (Pillow)
+if ! run_as_user python3 -c "import PIL" 2>/dev/null; then
+  say "Installiere Pillow für Screenshots und Texterkennung"
+  pipu pillow || warn "Pillow konnte nicht installiert werden. Bitte manuell installieren: pip install --user pillow"
+fi
 
 # Moderne Qt-6-Oberfläche (PySide6)
 if ! run_as_user python3 -c "import PySide6.QtWidgets" 2>/dev/null; then
@@ -116,7 +128,10 @@ if ! run_as_user python3 -c "import jeepney" 2>/dev/null; then
   pipu jeepney || warn "jeepney nicht installiert. Tastenkürzel unter Wayland dann über die Systemeinstellungen mit: $BIN/$APP --scan"
 fi
 
-# Tastenkürzel unter X11 / XWayland brauchen pynput (ohne evdev)
+# Tastenkürzel unter X11 / XWayland (python-xlib + pynput)
+if ! run_as_user python3 -c "import Xlib" 2>/dev/null; then
+  pipu python-xlib || true
+fi
 if ! run_as_user python3 -c "import pynput" 2>/dev/null; then
   pipu pynput || pipu --no-deps pynput python-xlib six || \
     warn "pynput nicht installiert. Tastenkürzel dann über die Systemeinstellungen mit: $BIN/$APP --scan"
@@ -128,7 +143,14 @@ DETECT_DESKTOP="${XDG_CURRENT_DESKTOP:-}"
 if [ -z "$DETECT_WAYLAND" ] && [ -S "/run/user/$TARGET_UID/wayland-0" -o -S "/run/user/$TARGET_UID/wayland-1" ]; then
   DETECT_WAYLAND="wayland"
 fi
-if [ -n "$DETECT_WAYLAND" ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; then
+if [ -z "$DETECT_DESKTOP" ] && command -v pgrep >/dev/null 2>&1; then
+  if pgrep -u "$TARGET_UID" -x kwin_wayland >/dev/null 2>&1 || pgrep -u "$TARGET_UID" -x plasmashell >/dev/null 2>&1; then
+    DETECT_DESKTOP="KDE"
+  elif pgrep -u "$TARGET_UID" -x gnome-shell >/dev/null 2>&1; then
+    DETECT_DESKTOP="GNOME"
+  fi
+fi
+if [ "$IMMUTABLE_OS" -eq 0 ] && [ -n "$DETECT_WAYLAND" ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; then
   PKG=""
   case "${DETECT_DESKTOP,,}" in
     *kde*) command -v spectacle >/dev/null 2>&1 || PKG=spectacle ;;
@@ -146,8 +168,8 @@ fi
 
 # ---- Laufende Instanzen und alte Varianten sauber entfernen (nie install.sh selbst beenden!)
 say "Entferne alte Versionen von SC CargoDeck Capture…"
-pkill -f "python.*/cargodeck-scanner\.py" 2>/dev/null || true
-pkill -f "^[^ ]*cargodeck-scanner\.py" 2>/dev/null || true
+pkill -u "$TARGET_UID" -f "python.*/cargodeck-scanner\.py" 2>/dev/null || true
+pkill -u "$TARGET_UID" -f "^[^ ]*cargodeck-scanner\.py" 2>/dev/null || true
 sleep 0.4
 
 run_as_user rm -rf "$DEST" "$DEST.new" "$DEST.old" \
@@ -166,10 +188,17 @@ if [ -e "/usr/local/bin/$APP" ] && { [ "$AS_ROOT" -eq 1 ] || [ -n "$SUDO" ]; }; 
 fi
 
 # ---- Dateien für den Zielbenutzer installieren
-run_as_user mkdir -p "$DEST" "$DEST/ocr" "$BIN" "$APPS_DIR" "$ICONS_DIR"
+run_as_user mkdir -p "$DEST" "$DEST/ocr" "$DEST/fonts" "$BIN" "$APPS_DIR" "$ICONS_DIR"
 cp cargodeck-scanner.py cargodeck-scanner.png "$DEST/"
 [ -f cargodeck-scanner-36.png ] && cp cargodeck-scanner-36.png "$DEST/"
 [ -f uninstall.sh ] && cp uninstall.sh "$DEST/"
+
+# Schriften für das lokale Flight Deck (Inter & JetBrains Mono)
+for f in inter-400.woff2 inter-500.woff2 inter-600.woff2 inter-700.woff2 jbmono-400.woff2 jbmono-600.woff2 OFL-Inter.txt OFL-JetBrainsMono.txt; do
+  if [ -f "fonts/$f" ]; then cp "fonts/$f" "$DEST/fonts/"
+  elif [ -f "../fonts/$f" ]; then cp "../fonts/$f" "$DEST/fonts/"
+  fi
+done
 
 # Modelle der Texterkennung (auch bei Ausführung direkt aus git/linux/ finden)
 OCR_MISSING=0
@@ -238,6 +267,11 @@ if command -v kbuildsycoca6 >/dev/null 2>&1; then
   run_as_user kbuildsycoca6 --noincremental 2>/dev/null || true
 elif command -v kbuildsycoca5 >/dev/null 2>&1; then
   run_as_user kbuildsycoca5 --noincremental 2>/dev/null || true
+fi
+
+if ! run_as_user python3 -c "import PIL, PySide6.QtWidgets" 2>/dev/null; then
+  err "Installation unvollständig: PySide6 oder Pillow fehlen für Benutzer '$TARGET_USER'. Bitte manuell nachinstallieren: pip install --user PySide6 pillow"
+  exit 1
 fi
 
 say "Fertig. Starten über das Menü (Suche: cargodeck oder Cargo Deck) oder im Terminal mit: $APP"

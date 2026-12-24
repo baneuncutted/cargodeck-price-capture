@@ -5,8 +5,9 @@ namespace CargoDeckScanner;
 // Leise, weiche Töne statt dem lauten Systempiepen
 static class Sound
 {
-    public enum Kind { On, Off, Success, Error, Queued, Shot }
-    public const Kind On = Kind.On, Off = Kind.Off, Success = Kind.Success, Error = Kind.Error, Queued = Kind.Queued, Shot = Kind.Shot;
+    public enum Kind { On, Off, Success, Error, Queued, Shot, Ramp, Qt10, Fuel, SrvBad, HdrWarn }
+    public const Kind On = Kind.On, Off = Kind.Off, Success = Kind.Success, Error = Kind.Error, Queued = Kind.Queued, Shot = Kind.Shot,
+        Ramp = Kind.Ramp, Qt10 = Kind.Qt10, Fuel = Kind.Fuel, SrvBad = Kind.SrvBad, HdrWarn = Kind.HdrWarn;
 
     static readonly object Sync = new();
     static readonly Dictionary<Kind, byte[]> Cache = new();
@@ -28,13 +29,18 @@ static class Sound
                         Kind.Success => Make((784, 0, 0.08), (988, 0.06, 0.08), (1319, 0.12, 0.18)),
                         Kind.Queued => Make((698, 0, 0.12)),   // ein einzelner, kurzer, leiser Ton
                         Kind.Shot => Make((1175, 0, 0.05), (1568, 0.04, 0.06)),   // Bild ist gemacht, man darf weiterscrollen
+                        Kind.Ramp => Make((440, 0, 0.08), (587, 0.10, 0.11)),
+                        Kind.Qt10 => Make((880, 0, 0.06), (1175, 0.07, 0.12)),
+                        Kind.Fuel => Make((392, 0, 0.10), (349, 0.12, 0.14)),
+                        Kind.SrvBad => Make((294, 0, 0.11), (262, 0.13, 0.16)),
+                        Kind.HdrWarn => Make((370, 0, 0.09), (311, 0.11, 0.14)),
                         _ => Make((330, 0, 0.16)),
                     };
                     Cache[kind] = wav;
                 }
                 _player?.Stop();
-                _player?.Dispose();
-                _stream?.Dispose();
+                _player?.Dispose(); _player = null;
+                _stream?.Dispose(); _stream = null;
                 _stream = new MemoryStream(wav, false);
                 _player = new SoundPlayer(_stream);
                 _player.Play();

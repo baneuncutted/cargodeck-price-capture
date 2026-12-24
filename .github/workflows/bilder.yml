@@ -25,9 +25,9 @@ jobs:
           New-Item -ItemType Directory -Force bilder/store, bilder/check, "$env:APPDATA\CargoDeck" | Out-Null
           $exe = (Get-ChildItem pkg/CargoDeckPriceCapture.exe).FullName
           foreach ($l in 'de','en','fr') {
-            foreach ($p in 0,1,2,8,9) {
+            foreach ($p in 0,1,2,3,4,5,8,9) {
               # Beispielcode und feste Tasten (F9/F10 auf dem US-Runner), sonst zeigt die App immer die Anleitung
-              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.12.2'; ScanKey = 'F9'; AutoKey = 'F10'; ScanVk = 120; AutoVk = 121 } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
+              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.14.0'; ScanKey = 'F9'; AutoKey = 'F10'; ScanVk = 120; AutoVk = 121 } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
               $sub = if ($p -eq 8) { "bilder/check" } else { "bilder/store" }
               $out = Join-Path $PWD "$sub/$l-$p.png"
               $x = Start-Process $exe -ArgumentList '--page',$p,'--ui-shot',"`"$out`"" -PassThru
@@ -37,7 +37,7 @@ jobs:
           }
           $log = "$env:APPDATA\CargoDeck\scanner-fehler.log"
           if (Test-Path $log) { Get-Content $log | Select-Object -First 60; Copy-Item $log bilder/ }
-          if ((Get-ChildItem bilder -Recurse -Filter *.png).Count -lt 15) { Write-Error "Es fehlen Bilder"; exit 1 }
+          if ((Get-ChildItem bilder -Recurse -Filter *.png).Count -lt 24) { Write-Error "Es fehlen Bilder"; exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

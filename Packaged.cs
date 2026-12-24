@@ -26,8 +26,11 @@ static class Packaged
         try { return AppInstance.GetActivatedEventArgs()?.Kind == ActivationKind.StartupTask; } catch { return false; }
     }
 
+    static readonly SemaphoreSlim StartupLock = new(1, 1);
+
     public static async void SetStartup(bool on)
     {
+        await StartupLock.WaitAsync();
         try
         {
             var t = await StartupTask.GetAsync(StartupId);
@@ -35,5 +38,6 @@ static class Packaged
             else if (t.State == StartupTaskState.Enabled) t.Disable();
         }
         catch { }
+        finally { StartupLock.Release(); }
     }
 }

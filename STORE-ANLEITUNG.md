@@ -31,7 +31,7 @@ Im Partner Center **Start your submission**
 - **Store listings** Texte unten einfügen, dazu mindestens 1 Screenshot der App
 - **Submission options** bei der Frage zu **runFullTrust** diese Begründung einfügen
 
-> WinForms MSIX app needing runFullTrust. Captures the active window only on user hotkey (GetAsyncKeyState, no keylogging), Scan now, or auto mode in game. OCR runs locally (PaddleOCR / Windows OCR). Text and downscaled preview go via HTTPS to Cargo Deck. Optional overlay hotkeys (Ctrl+Alt+O/R/N/Arrows/Enter) and optional Game.log reader (off by default, no player name/ID sent). No input simulation. Source: github.com/baneuncutted/cargodeck-price-capture
+> WinForms MSIX app needing runFullTrust. Captures the active window only on user hotkey (GetAsyncKeyState, no keylogging), Scan now, or auto mode in game. OCR runs locally (PaddleOCR / Windows OCR). Text and downscaled preview go via HTTPS to Cargo Deck. Optional borderless in-game overlay with hotkeys (Ctrl+Alt+O/L/R/N/Arrows/Enter and Hold-to-Peek), optional local SC 5.0 gRPC telemetry listener (127.0.0.1:2942, off by default, never sends account balance to LAN), optional opt-in local HTTP QR Flight Deck server for phone/tablet, and optional Game.log reader (off by default, no player name/ID sent). No input simulation, no game memory reads or hooks. Source: github.com/baneuncutted/cargodeck-price-capture
 
 Die Prüfung dauert meistens 1 bis 3 Tage.
 
@@ -53,26 +53,31 @@ Wichtig, einen Entwurf aus GitHub nicht im Partner Center weiter bearbeiten. Mic
 ## Store Texte
 
 **Kurzbeschreibung**
-Liest Preise und Bestand vom Handelsterminal in Star Citizen und schickt sie an Cargo Deck. Texterkennung läuft lokal auf deinem PC.
+Lokaler Preis Scanner, adaptives Star Citizen 5.0 Ingame Overlay, 3D Frachtraum Ladeplan und Handy Flight Deck für SC CargoDeck.
 
 **Beschreibung**
-SC CargoDeck Capture ist ein kleines Hilfsprogramm für Händler in Star Citizen.
+SC CargoDeck Capture ist das kostenlose Open Source Begleitprogramm für Händler und Hauler in Star Citizen auf sccargodeck.com.
 
-Am Handelsterminal drückst du Linke Strg und eine Taste deiner Wahl, oder du schaltest die Automatik ein. CargoDeck Capture macht dann ein Bild vom Spielfenster, liest Preise und Bestand lokal mit PaddleOCR (Rückfall auf Windows OCR) aus und schickt sie an deine Cargo Deck Seite. Dort siehst du sofort die besten Routen mit den neuen Preisen.
+Neu in v1.14.0
+- Großes Flight Deck Cockpit im Obsidian Dark und ROG White Design mit Live Vorschau
+- Adaptives Star Citizen 5.0 Ingame Overlay mit Live Navigations Timeline, SCU Kisten Chips, Auto Load Erkennung und Schiff Statusleiste
+- Automatischer 3D Frachtraum Ladeplan im Overlay bei offener Frachtrampe (Einzeldeck, Multi Bay, Caterpillar, Hull)
+- Handy, iPad und Zweitmonitor Flight Deck per QR Code im eigenen WLAN (Opt In, komplett ohne Spiel Overlay)
+- OLED Schutz, Hold to Peek, 1 Zeilen Zen Modus, Alt Tab Auto Hide, Audio Co Pilot und Telemetrie Doktor
+- Lokaler Terminal Preis Scanner (PaddleOCR / Windows OCR) mit optionaler Game.log Erkennung
 
 So funktioniert es
 - Auf sccargodeck.com unter Einstellungen den Kopplungscode kopieren und in CargoDeck Capture einfügen
-- Starten drücken
-- Im Spiel am Terminal Linke Strg und ö drücken (US/FR Strg und F9), oder die Automatik alle paar Sekunden nutzen
+- Optional Ingame Overlay, Star Citizen 5.0 Telemetrie oder das lokale QR Flight Deck aktivieren
+- Im Spiel am Handelsterminal Linke Strg und ö drücken (US/FR Strg und F9), oder die Automatik nutzen
 
 Was die App macht und was nicht
-- Macht nur ein Bild, wenn du die Taste drückst oder die Automatik läuft
-- Die Texterkennung läuft lokal auf deinem PC, an die Seite gehen der erkannte Text und ein verkleinertes Kontrollbild
-- Liest keine Spieldateien, außer du schaltest die optionale Game.log-Erkennung (Beta) selbst ein. Spielernamen und Konto-IDs werden nie gesendet
-- Greift nicht ins Spiel ein und drückt keine Tasten
+- 100 % Easy Anti Cheat sicher: kein DLL Injection, kein Spielspeicher Lesen, keine Eingabe Simulation
+- Texterkennung und Star Citizen 5.0 Telemetrie laufen komplett lokal auf deinem PC
+- Spielernamen, Konto IDs und Kontostände verlassen deinen PC nicht ungefragt
 - Offener Quellcode auf GitHub
 
 Inoffizielles Fanprojekt, nicht mit Cloud Imperium Games verbunden.
 
 **Stichworte**
-SC CargoDeck Capture, CargoDeck, Star Citizen, Trading, Cargo, Hauling, Handel, Scanner
+SC CargoDeck Capture, CargoDeck, Star Citizen, Trading, Cargo, Hauling, Overlay, Telemetry, 3D Cargo Grid, Scanner

@@ -23,11 +23,16 @@ jobs:
             cp "$p" out/cargodeck-price-capture-linux/
           done
           # Modelle der Texterkennung (PaddleOCR)
-          mkdir -p out/cargodeck-price-capture-linux/ocr
+          mkdir -p out/cargodeck-price-capture-linux/ocr out/cargodeck-price-capture-linux/fonts
           for f in det.onnx rec.onnx dict.txt LICENSES.txt; do
             p=$(find . -name "$f" -not -path "./out/*" -not -path "./.git/*" | head -1)
             [ -n "$p" ] || { echo "Fehlt: $f"; exit 1; }
             cp "$p" out/cargodeck-price-capture-linux/ocr/
+          done
+          # Schriften für das lokale Flight Deck (Inter & JetBrains Mono)
+          for f in inter-400.woff2 inter-500.woff2 inter-600.woff2 inter-700.woff2 jbmono-400.woff2 jbmono-600.woff2 OFL-Inter.txt OFL-JetBrainsMono.txt; do
+            p=$(find . -name "$f" -not -path "./out/*" -not -path "./.git/*" | head -1)
+            [ -n "$p" ] && cp "$p" out/cargodeck-price-capture-linux/fonts/ || true
           done
           cp LICENSE out/cargodeck-price-capture-linux/ 2>/dev/null || true
           python3 -m py_compile out/cargodeck-price-capture-linux/cargodeck-scanner.py
@@ -48,4 +53,5 @@ jobs:
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload ${{ github.event.release.tag_name }} out/CargoDeckPriceCapture-linux.tar.gz out/SHA256-linux.txt --clobber
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG_NAME" out/CargoDeckPriceCapture-linux.tar.gz out/SHA256-linux.txt --clobber

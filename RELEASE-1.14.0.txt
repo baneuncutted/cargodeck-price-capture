@@ -1,0 +1,20 @@
+## Deutsch
+- Neues Flight Deck Cockpit im Obsidian Dark und ROG White Design mit 16:9 Live Vorschau und 1:1 Overlay Test
+- Adaptives Star Citizen 5.0 Ingame Overlay mit Live Navigations Timeline, SCU Kisten Chips, Auto Load Erkennung und Schiff Statusleiste
+- Automatischer 3D Frachtraum Ladeplan im Overlay bei offener Frachtrampe (Einzeldeck, Multi Bay, Caterpillar, Hull)
+- Handy, iPad und Zweitmonitor Flight Deck per QR Code im eigenen WLAN (Opt In, interaktiver 3D Frachtraum)
+- OLED Schutz, Hold to Peek, 1 Zeilen Zen Modus, Alt Tab Auto Hide, Audio Co Pilot und Telemetrie Doktor
+
+## English
+- New Flight Deck cockpit in Obsidian Dark and ROG White with 16:9 live preview and 1:1 overlay test
+- Adaptive Star Citizen 5.0 in game overlay with live navigation timeline, SCU crate chips, Auto Load detection and ship status bar
+- Automatic 3D cargo grid load plan in the overlay when landed with cargo ramp open (Deck, Multi Bay, Caterpillar, Hull)
+- Phone, iPad and 2nd monitor Flight Deck via QR code on local Wi Fi (Opt In, interactive 3D cargo grid)
+- OLED protection, Hold to Peek, 1 line Zen mode, Alt Tab Auto Hide, quiet audio co pilot and telemetry doctor
+
+## Français
+- Nouveau cockpit Flight Deck en Obsidian Dark et ROG White avec aperçu 16:9 en direct et test overlay 1:1
+- Overlay en jeu adaptatif Star Citizen 5.0 avec timeline de navigation, puces caisses SCU, détection Auto Load et barre vaisseau
+- Plan de chargement 3D SCU automatique dans l'overlay rampe ouverte (Pont, Multi Baies, Caterpillar, Hull)
+- Flight Deck mobile, iPad et second écran par QR code sur votre Wi Fi local (Opt In, grille cargo 3D interactive)
+- Protection OLED, Hold to Peek, mode Zen 1 ligne, masquage auto Alt Tab, co pilote audio discret et docteur télémétrie

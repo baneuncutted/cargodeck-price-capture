@@ -1,6 +1,14 @@
 # SC CargoDeck Capture für Linux
 
-Liest Handelsterminals in Star Citizen lokal auf deinem PC aus (PaddleOCR, bei Bedarf Tesseract als Rückfall) und schickt die erkannten Preise an [SC CargoDeck](https://sccargodeck.com). Hochgeladen werden nur der erkannte Text und ein verkleinertes Kontrollbild für deinen Scan-Check.
+Lokale Companion App für [SC CargoDeck](https://sccargodeck.com) unter Linux (Wayland & X11): Terminal Preis Scanner (PaddleOCR / Tesseract), offizielle Star Citizen 5.0 Live Telemetrie, natives Ingame Overlay mit 3D SCU Ladeplan sowie Handy, iPad und Zweitmonitor Flight Deck per QR Code. 100 % EAC Safe (kein Memory Read, keine DLL Injection, keine Tastensimulation).
+
+## Funktionen im Überblick
+
+- **Lokaler Terminal Scanner & Game.log Auto Preise:** Liest Handelsterminals per PaddleOCR (Fallback Tesseract) oder liest abgeschlossene Käufe und Verkäufe aus `Game.log` mit. Nur erkannte Preise und ein kleines Kontrollbild verlassen den PC.
+- **Star Citizen 5.0 Live Telemetrie (lokal über `127.0.0.1:2942`):** Erkennt Schiff, Standort, System, Orbit, Quantum Flug, Schilde, Treibstoff, Fahrwerk, Rampe, Aufträge, Server FPS (Aufzug Risiko) und Session Gewinn. Passphrase, Pausenmenü, Kampf und Mausposition bleiben 100 % lokal.
+- **Natives Ingame Overlay (Wayland LayerShell & X11):** Liegt über Star Citizen (Fullscreen, Borderless & Windowed) auf dem erkannten Spiel Monitor. Zeigt Live Fortschritts Timeline (Standort -> Wegpunkte -> Ziel), Auto Load Status, Schiffs Statusleiste, SCU Kisten Chips, automatischen 3D Ladeplan bei offener Rampe, Smart Lock (Click Through), `5 %` Ghost Transparenz bei Mauskontakt, Auto Hide (Menü, Ladebildschirm, Kampf, Alt Tab), 1 Zeilen Zen HUD, Hold to Peek und OLED Schutz.
+- **Handy, iPad & Zweitmonitor Flight Deck:** Lokaler Web Server (standardmäßig nur `127.0.0.1`, optional im Heimnetz per WLAN Schalter und QR Code) mit interaktivem 3D CargoGrid, Live Navigation, Session Ledger, geparkten Schiffen, Raffinerie Timern und CMAT Rechner.
+- **6 Seiten Flight Deck Oberfläche:** Obsidian Dark und ROG White (DE / EN / FR), inklusive Always on Top Nadel, Kompakt Modus und 3 Stufen Telemetrie Doktor.
 
 ## Installieren
 
@@ -10,20 +18,25 @@ cd cargodeck-price-capture-linux
 ./install.sh
 ```
 
-Starte `./install.sh` am besten normal ohne `sudo`. Das Skript holt sich bei Bedarf selbst Rechte für Pakete. Falls du es doch mit `sudo` startest, erkennt es deinen echten Benutzer über `SUDO_USER` und installiert trotzdem sauber in deinen Benutzerordner.
+Starte `./install.sh` am besten normal ohne `sudo`. Das Skript holt sich bei Bedarf selbst Rechte für Pakete. Falls du es doch mit `sudo` startest, erkennt es deinen echten Benutzer über `SUDO_USER` und installiert sauber in deinen Benutzerordner.
 
-Das Skript richtet Qt 6 (`PySide6`), `Pillow`, `numpy`, `onnxruntime`, `tesseract` und das passende Screenshot-Tool für Wayland ein. Danach aktualisiert es den Menü-Cache (auch `kbuildsycoca6` unter KDE Plasma 6). Im Startmenü findest du die App sofort unter `cargodeck` oder `SC CargoDeck Capture`.
+Das Skript richtet Qt 6 (`PySide6`), `Pillow`, `numpy`, `onnxruntime`, `tesseract` und das passende Screenshot Tool für Wayland ein. Danach aktualisiert es den Menü Cache (auch `kbuildsycoca6` unter KDE Plasma 6). Im Startmenü findest du die App unter `cargodeck` oder `SC CargoDeck Capture`.
 
-## Benutzen
+## Schnellstart
 
-1. Auf [sccargodeck.com](https://sccargodeck.com) unter Einstellungen den 12-stelligen Kopplungscode holen und in die App einfügen.
-2. Auf Starten klicken.
-3. Im Spiel am Terminal **Strg + Ö** drücken (auf US-, UK- oder FR-Tastaturen automatisch **Strg + F9**). Ein kurzer Ton bestätigt den Scan.
-4. Gibt es weiter unten noch mehr Waren, einfach runterscrollen und nochmal drücken. Alle Bilder landen zusammen im selben Scan-Check.
+1. Auf [sccargodeck.com](https://sccargodeck.com) unter Einstellungen den 12 stelligen Kopplungscode kopieren und in der App unter **Verbindung & App** eintragen.
+2. Für Live Flugdaten und Ingame Overlay in Star Citizen 5.0 unter **Options > Comms / FOIP > Game Telemetry** aktivieren und die Passphrase in der App unter **Telemetrie & Sync** einfügen.
+3. Optional **Ingame Overlay** oder **Handy & Tablet** direkt auf der Übersicht einschalten.
+4. Am Handelsterminal im Spiel **Strg + Ö** drücken (auf US, UK oder FR Tastaturen automatisch **Strg + F9**). Bei langen Listen einfach runterscrollen und erneut drücken.
 
-Mit der Nadel oben rechts bleibt das Fenster normal gross im Vordergrund (unter KDE Plasma 6 Wayland über KWin und unter X11 direkt). Direkt daneben liegt der Knopf für den kleinen Kompakt-Modus.
+## Wayland Tastenkürzel & CLI Befehle
 
-Unter Wayland (KDE Plasma, GNOME 48+, Hyprland) fragt dein Desktop beim ersten Start einmal nach der Freigabe für das globale Tastenkürzel. Alternativ kannst du dir im System ein eigenes Kürzel auf `cargodeck-scanner --scan` legen.
+Unter KDE Plasma 6, GNOME 48+ und Hyprland werden globale Tastenkürzel über das XDG Desktop Portal (`GlobalShortcuts`) und parallel über Xlib RECORD (XWayland) gebunden. Neue Tasten kannst du direkt in der App setzen oder im System auf folgende Befehle legen:
+
+- `cargodeck-scanner --scan` (Terminal scannen)
+- `cargodeck-scanner --overlay` (Ingame Overlay ein/aus)
+- `cargodeck-scanner --overlay-lock` (Smart Lock umschalten)
+- `cargodeck-scanner --overlay-zen` (1 Zeilen Zen HUD umschalten)
 
 ## Entfernen
 
@@ -35,8 +48,15 @@ Unter Wayland (KDE Plasma, GNOME 48+, Hyprland) fragt dein Desktop beim ersten S
 
 # SC CargoDeck Capture for Linux
 
-Reads Star Citizen trade terminals locally on your PC using PaddleOCR (with Tesseract as fallback) and sends recognized prices and stock to [SC CargoDeck](https://sccargodeck.com). Only the extracted text and a small preview image for your scan check leave your machine.
+Local Linux companion app (Wayland & X11) for [SC CargoDeck](https://sccargodeck.com): local trade terminal OCR (PaddleOCR / Tesseract), official Star Citizen 5.0 live telemetry, native ingame overlay with 3D SCU load plan, and a QR powered Phone, iPad & 2nd monitor Flight Deck. 100% EAC safe (no memory reads, no DLL injection, no key injection).
 
-Run `./install.sh` as your normal user. Even if you run it with `sudo`, it detects `SUDO_USER`, installs into your home folder, adds `cargodeck` as a search keyword and refreshes the KDE and GNOME menu cache.
+## Highlights
 
-Paste the 12-character pairing code from website Settings, click Start, and press **Ctrl + Ö** (or **Ctrl + F9** on non-DE keyboards) at a trade terminal in game. Scroll down and press again for long lists. Use the pin button to keep the full window on top, or the compact toggle next to it for the small card.
+- **Local OCR & Game.log Auto Prices:** Scans terminals locally via PaddleOCR (Tesseract fallback) or watches completed terminal buys and sells in `Game.log`.
+- **SC 5.0 Live Telemetry (`127.0.0.1:2942`):** Tracks active ship, location, system, orbit, Quantum travel, shields, fuel, landing gear, cargo ramp, tracked contracts, server FPS (elevator risk) and session profit. Passphrase, pause menu, combat state and mouse position stay 100% local.
+- **Native Ingame Overlay (Wayland LayerShell & X11):** Renders directly over Star Citizen (Fullscreen, Borderless & Windowed) on the detected game display with live dashed progress timeline, Auto Load badges, ship status bar, SCU crate breakdown, automatic 3D cargo hold plan when landed with ramp open, click through Smart Lock, 5% hover Ghost fade, Auto Hide, 1 line Zen HUD, Hold to Peek and OLED protection.
+- **Phone, iPad & 2nd Monitor Flight Deck:** Local web companion (bound to `127.0.0.1` by default, optional LAN Wi-Fi QR toggle) with interactive 3D CargoGrid, live flight director, session ledger, parked ship breadcrumbs and timers.
+
+## Install & Use
+
+Run `./install.sh` as your normal user (even under `sudo`, `SUDO_USER` is detected automatically). Paste your 12 character pairing code from website Settings, optionally add your Star Citizen 5.0 telemetry passphrase, and press **Ctrl + Ö** (or **Ctrl + F9** on non DE layouts) at trade terminals. On Wayland you can also bind system shortcuts to `cargodeck-scanner --scan`, `--overlay`, `--overlay-lock`, or `--overlay-zen`. Remove cleanly anytime with `./uninstall.sh`.

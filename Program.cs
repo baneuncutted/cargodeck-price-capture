@@ -11,6 +11,7 @@ static class Program
     static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
     public static readonly int WM_SHOWME = RegisterWindowMessage("CargoDeckScanner_ShowMe");
+    public static readonly int WM_SCAN = RegisterWindowMessage("CargoDeckScanner_ScanNow");
     static readonly IntPtr HWND_BROADCAST = new(0xFFFF);
 
     [STAThread]
@@ -41,8 +42,14 @@ static class Program
         AppDomain.CurrentDomain.UnhandledException += (s, e) => Crash(e.ExceptionObject as Exception, false);
         TaskScheduler.UnobservedTaskException += (s, e) => { Crash(e.Exception, false); e.SetObserved(); };
 
+        // CLI-Auslöser --scan für Stream Deck / Windows-Tastenkürzel (analog Linux --scan)
+        if (args.Contains("--scan"))
+        {
+            try { if (WM_SCAN != 0) PostMessage(HWND_BROADCAST, WM_SCAN, IntPtr.Zero, IntPtr.Zero); } catch { }
+            return 0;
+        }
         Lang.Code = Config.Load().Lang;
-        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.12.2";
+        var curVer = typeof(Program).Assembly.GetName().Version is Version pv ? $"{pv.Major}.{pv.Minor}.{pv.Build}" : "1.14.0";
         using var mutex = new Mutex(true, "CargoDeckScanner_single", out bool first);
         if (!first && !args.Contains("--ui-shot"))
         {

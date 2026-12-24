@@ -36,7 +36,7 @@ sealed class PaddleOcr : IDisposable
     static int _activeReads;
     static readonly object Lock = new();
     static bool? _hasModels;
-    public static string LoadError;
+    public static volatile string LoadError;
 
     readonly object _runLock = new();
     CachedRoi? _lastRoi;
@@ -97,10 +97,38 @@ sealed class PaddleOcr : IDisposable
         if (old != null) { old.Dispose(); GC.Collect(); }
     }
 
+    public static JsonObject TryRead(PaddleImage img)
+    {
+        PaddleOcr p;
+        lock (Lock)
+        {
+            if (_inst == null)
+            {
+                if (LoadError != null) return null;
+                try { _inst = new PaddleOcr(Res("det.onnx"), Res("rec.onnx"), System.Text.Encoding.UTF8.GetString(Res("dict.txt"))); }
+                catch (Exception e) { LoadError = e.Message; return null; }
+            }
+            p = _inst;
+            _activeReads++;
+            _lastUsedTicks = Environment.TickCount64;
+        }
+        try
+        {
+            lock (p._runLock) return p.ReadCore(img);
+        }
+        finally
+        {
+            lock (Lock) { _activeReads--; _lastUsedTicks = Environment.TickCount64; }
+        }
+    }
+
     public void Dispose()
     {
-        try { _det?.Dispose(); } catch { }
-        try { _rec?.Dispose(); } catch { }
+        lock (_runLock)
+        {
+            try { _det?.Dispose(); } catch { }
+            try { _rec?.Dispose(); } catch { }
+        }
     }
 
     static byte[] Res(string name)
@@ -127,7 +155,8 @@ sealed class PaddleOcr : IDisposable
         opt.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
         opt.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
         _det = new InferenceSession(det, opt);
-        _rec = new InferenceSession(rec, opt);
+        try { _rec = new InferenceSession(rec, opt); }
+        catch { _det.Dispose(); throw; }
         var lines = dict.Replace("\r", "").Split('\n').ToList();
         if (lines.Count > 0 && lines[^1] == "") lines.RemoveAt(lines.Count - 1);
         _chars = new[] { "" }.Concat(lines).Append(" ").ToArray();

@@ -25,13 +25,36 @@ class ReleaseInfo
 static class Updater
 {
     public const string GithubRepo = "baneuncutted/cargodeck-price-capture";
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    const long MaxDownloadBytes = 250L * 1024 * 1024;
+    static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(15) };
     static readonly Regex ExeNameRe = new(@"^CargoDeck(PriceCapture|Scanner).*\.exe$", RegexOptions.IgnoreCase);
-    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.12.2";
+    static readonly string AsmVer = typeof(Updater).Assembly.GetName().Version is Version v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1.14.0";
 
     static Updater()
     {
         try { Http.DefaultRequestHeaders.UserAgent.ParseAdd($"CargoDeckPriceCapture/{AsmVer}"); } catch { }
+    }
+
+    static async Task<HttpResponseMessage> GetTrustedAsync(HttpClient client, string url, HttpCompletionOption opt, bool acceptJson = false)
+    {
+        string cur = url;
+        for (int hop = 0; hop < 6; hop++)
+        {
+            if (!IsTrustedDownloadUrl(cur)) throw new InvalidOperationException("Untrusted download URL");
+            using var req = new HttpRequestMessage(HttpMethod.Get, cur);
+            if (acceptJson) req.Headers.Accept.ParseAdd("application/json");
+            var res = await client.SendAsync(req, opt);
+            int sc = (int)res.StatusCode;
+            if (sc is 301 or 302 or 303 or 307 or 308 && res.Headers.Location != null)
+            {
+                var next = res.Headers.Location.IsAbsoluteUri ? res.Headers.Location.ToString() : new Uri(new Uri(cur), res.Headers.Location).ToString();
+                res.Dispose();
+                cur = next;
+                continue;
+            }
+            return res;
+        }
+        throw new InvalidOperationException("Too many redirects");
     }
 
     public static bool IsTrustedDownloadUrl(string url)
@@ -40,6 +63,7 @@ static class Updater
         if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
         var host = (uri.Host ?? "").ToLowerInvariant();
         return host == "github.com"
+            || host == "api.github.com"
             || host.EndsWith(".githubusercontent.com")
             || host == "sccargodeck.com"
             || host.EndsWith(".sccargodeck.com");
@@ -49,24 +73,24 @@ static class Updater
     {
         "fr" => new()
         {
-            "Le logo en haut est de nouveau correct, l'écart entre Cargo et Deck a disparu",
-            "Champ sombre pour les secondes du mode auto, avec saisie, flèches et molette",
-            "Le statut affiche Lecture uniquement pendant la lecture, sinon Vérifier ou En attente",
-            "Petites corrections pour que tout soit aligné et centré",
+            "Plan de chargement 3D SCU automatique dans l'overlay rampe ouverte (Pont, Multi Baies, Caterpillar, Hull)",
+            "Flight Deck QR pour mobile, iPad et 2e écran (Opt In, 0 pixel d'overlay, grille cargo 3D interactive)",
+            "Santé serveur SC 5.0 & risque ascenseur, alertes pré vol, HUD Zen 1 ligne, Hold to Peek & OLED",
+            "Overlay alpha dissocié (texte net sur neige), journal profit net, co pilote audio discret & docteur télémétrie",
         },
         "en" => new()
         {
-            "The logo at the top sits right again, the gap between Cargo and Deck is gone",
-            "Dark field for the auto mode seconds, with typing, arrows and mouse wheel",
-            "The status only says Reading while it really reads, otherwise Check or Waiting",
-            "Small fixes so everything lines up and sits centered",
+            "Automatic 3D SCU load plan in the overlay when landed with cargo ramp open (Deck, Multi Bay, Caterpillar, Hull)",
+            "Phone, iPad & 2nd monitor QR Flight Deck (Opt In, 0 overlay pixels, interactive 3D cargo grid)",
+            "SC 5.0 Server Health & freight elevator risk, pre flight chips, 1 line Zen HUD, Hold to Peek & OLED",
+            "Decoupled layered alpha (crisp text on snow), True Net Profit ledger, quiet audio co pilot & telemetry doctor",
         },
         _ => new()
         {
-            "Das Logo oben sitzt wieder richtig, die Lücke zwischen Cargo und Deck ist weg",
-            "Dunkles Feld für die Sekunden der Automatik, tippen, Pfeile und Mausrad gehen",
-            "Oben steht nur noch Liest, wenn wirklich gelesen wird, sonst Prüfen oder Wartet",
-            "Kleine Korrekturen, damit alles auf einer Linie und mittig sitzt",
+            "Automatischer 3D SCU Ladeplan im Overlay bei offener Frachtrampe (Einzeldeck, Multi Bay, Caterpillar, Hull)",
+            "Handy, iPad & Zweitmonitor Flight Deck per QR Code (Opt In, 0 Overlay Pixel, interaktiver 3D Frachtraum)",
+            "SC 5.0 Server Health & Aufzug Risiko, Pre Flight Chips, 1 Zeilen Zen HUD, Hold to Peek & OLED Schutz",
+            "Getrenntes Flächen und Text Alpha (knackscharf auf Schnee), Net Profit Ledger, Audio Co Pilot & Doktor",
         },
     };
 
@@ -146,9 +170,7 @@ static class Updater
         {
             try
             {
-                using var req = new HttpRequestMessage(HttpMethod.Get, u);
-                req.Headers.Accept.ParseAdd("application/json");
-                using var res = await Http.SendAsync(req);
+                using var res = await GetTrustedAsync(Http, u, HttpCompletionOption.ResponseContentRead, acceptJson: true);
                 if (!res.IsSuccessStatusCode) continue;
                 var txt = await res.Content.ReadAsStringAsync();
                 var d = JsonNode.Parse(txt);
@@ -308,14 +330,13 @@ static class Updater
         string actualHash;
         try
         {
-            using (var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+            using (var dlClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(5) })
             {
                 dlClient.DefaultRequestHeaders.UserAgent.ParseAdd($"CargoDeckPriceCapture/{currentVer}");
-                using var res = await dlClient.GetAsync(exeAsset.Url, HttpCompletionOption.ResponseHeadersRead);
+                using var res = await GetTrustedAsync(dlClient, exeAsset.Url, HttpCompletionOption.ResponseHeadersRead);
                 res.EnsureSuccessStatusCode();
-                if (res.RequestMessage?.RequestUri != null && !IsTrustedDownloadUrl(res.RequestMessage.RequestUri.ToString()))
-                    throw new InvalidOperationException("Untrusted redirect URL");
                 long total = res.Content.Headers.ContentLength ?? exeAsset.Size;
+                if (total > MaxDownloadBytes) throw new InvalidOperationException("Release file exceeds 250 MB safety cap");
                 long got = 0;
                 int lastPct = -1;
                 using var sha = SHA256.Create();
@@ -326,9 +347,10 @@ static class Updater
                     int n;
                     while ((n = await src.ReadAsync(buf, 0, buf.Length)) > 0)
                     {
+                        got += n;
+                        if (got > MaxDownloadBytes) throw new InvalidOperationException("Release download exceeded 250 MB safety cap");
                         await dst.WriteAsync(buf, 0, n);
                         sha.TransformBlock(buf, 0, n, null, 0);
-                        got += n;
                         if (total > 0)
                         {
                             int pct = (int)Math.Min(99, got * 100 / total);
@@ -348,17 +370,15 @@ static class Updater
 
         onProgress?.Invoke("inst", 100);
 
-        // SHA-256 verbindlich gegen Release-Prüfsumme verifizieren (kein stiller Bypass!)
+        // SHA-256 verbindlich gegen Release-Prüfsumme verifizieren (mit Dateinamen-Zuordnung, kein stiller Bypass!)
         try
         {
-            using var shaRes = await Http.GetAsync(shaAsset.Url);
+            using var shaRes = await GetTrustedAsync(Http, shaAsset.Url, HttpCompletionOption.ResponseContentRead);
             shaRes.EnsureSuccessStatusCode();
-            if (shaRes.RequestMessage?.RequestUri != null && !IsTrustedDownloadUrl(shaRes.RequestMessage.RequestUri.ToString()))
-                throw new InvalidOperationException("Untrusted checksum redirect URL");
             var stxt = await shaRes.Content.ReadAsStringAsync();
-            var m = Regex.Match(stxt ?? "", @"\b([0-9a-fA-F]{64})\b");
-            if (!m.Success) throw new InvalidOperationException("SHA-256 checksum invalid");
-            if (!string.Equals(m.Groups[1].Value, actualHash, StringComparison.OrdinalIgnoreCase))
+            string expectedHash = ExtractExpectedSha256(stxt, exeAsset.Name);
+            if (string.IsNullOrEmpty(expectedHash)) throw new InvalidOperationException("SHA-256 checksum invalid");
+            if (!string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("SHA-256 mismatch");
         }
         catch
@@ -390,7 +410,9 @@ static class Updater
         ps.AppendLine($"$newExe = {PsEsc(tmpExe)}");
         ps.AppendLine($"$target = {PsEsc(targetExe)}");
         ps.AppendLine("for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $pid0)) { break }; Start-Sleep -Milliseconds 250 }");
-        ps.AppendLine("Get-AppxPackage -Name '*CargoDeck*' | Remove-AppxPackage");
+        if (!Packaged.IsPackaged && Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages"))
+            && Directory.EnumerateDirectories(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages"), "*CargoDeck*").Any())
+            ps.AppendLine("Get-AppxPackage -Name '*CargoDeck*' | Remove-AppxPackage");
         ps.AppendLine("$moved = $false");
         ps.AppendLine("for ($i = 0; $i -lt 30; $i++) {");
         ps.AppendLine("  try {");
@@ -414,5 +436,28 @@ static class Updater
             WindowStyle = ProcessWindowStyle.Hidden,
         };
         Process.Start(psi);
+    }
+
+    static string ExtractExpectedSha256(string text, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        string single = null, singleLine = null;
+        int hashCount = 0;
+        var fnRx = !string.IsNullOrEmpty(fileName)
+            ? new Regex(@"(^|[\s*])" + Regex.Escape(fileName) + @"(\s|$)", RegexOptions.IgnoreCase)
+            : null;
+        foreach (var rawLine in text.Replace("\r\n", "\n").Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line)) continue;
+            var m = Regex.Match(line, @"\b([0-9a-fA-F]{64})\b");
+            if (!m.Success) continue;
+            hashCount++;
+            single = m.Groups[1].Value;
+            singleLine = line;
+            if (fnRx != null && fnRx.IsMatch(line))
+                return single;
+        }
+        return hashCount == 1 && singleLine != null && Regex.IsMatch(singleLine, @"^[0-9a-fA-F]{64}$") ? single : null;
     }
 }

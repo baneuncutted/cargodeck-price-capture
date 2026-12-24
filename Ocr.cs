@@ -62,18 +62,14 @@ static class Ocr
     {
         if (shots == null || shots.Count == 0 || shots[0] == null || shots[0].Width < 2 || shots[0].Height < 2)
             return new JsonObject { ["ok"] = true, ["passes"] = new JsonArray(), ["shots"] = 0 };
-        var p = PaddleOcr.Get();
-        if (p != null)
+        try
         {
-            try
-            {
-                var r = p.Read(ToPaddle(shots[0]));
-                if (r["passes"] is JsonArray pa && pa.Any(x => x?["lines"] is JsonArray la && la.Count > 0)) return r;
-            }
-            catch
-            {
-                // Einmaliger Lesefehler vergiftet PaddleOcr.LoadError nicht dauerhaft; Fallback auf Windows OCR für diesen Scan.
-            }
+            var r = PaddleOcr.TryRead(ToPaddle(shots[0]));
+            if (r != null) return r;
+        }
+        catch
+        {
+            // Einmaliger Lesefehler vergiftet PaddleOcr.LoadError nicht dauerhaft; Fallback auf Windows OCR für diesen Scan.
         }
         return await RunWindows(shots);
     }
@@ -206,6 +202,14 @@ static class Ocr
         if (scale <= 0) scale = 1.0;
         int w = Math.Max(1, (int)(r.Width * scale)), h = Math.Max(1, (int)(r.Height * scale));
         int pad = binar ? Math.Max(8, h / 4) : 0;
+        if (pad > 0 && (w + pad * 2 > (int)maxDim || h + pad * 2 > (int)maxDim))
+        {
+            double shrink = Math.Min((maxDim - 16) / Math.Max(1.0, w + pad * 2), (maxDim - 16) / Math.Max(1.0, h + pad * 2));
+            scale *= Math.Clamp(shrink, 0.1, 1.0);
+            w = Math.Max(1, (int)(r.Width * scale));
+            h = Math.Max(1, (int)(r.Height * scale));
+            pad = Math.Max(4, Math.Min(h / 4, Math.Max(4, ((int)maxDim - Math.Max(w, h)) / 2)));
+        }
 
         using var bmp = new Bitmap(w + pad * 2, h + pad * 2, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
