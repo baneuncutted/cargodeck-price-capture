@@ -2056,7 +2056,7 @@ mod tests {
             install_linux_tarball_into(&tgz, &data_home, &bin_dir).expect("install f13");
         assert!(installed.is_file());
         let dest = data_home.join("cargodeck-scanner");
-        let ort_so = dest.join("ocr/libonnxruntime.so");
+        let ort_so = dest.join("ocr").join("libonnxruntime.so");
 
         #[cfg(unix)]
         {
@@ -2111,16 +2111,22 @@ mod tests {
         }
 
         // Verify icon and .desktop entry were refreshed atomically.
-        let icon_dst = data_home.join("icons/hicolor/256x256/apps/cargodeck-scanner.png");
+        let icon_dst = data_home
+            .join("icons")
+            .join("hicolor")
+            .join("256x256")
+            .join("apps")
+            .join("cargodeck-scanner.png");
         assert_eq!(
             fs::read(&icon_dst).expect("read icon"),
             b"\x89PNG\r\n\x1a\nicon-bytes"
         );
-        let desktop_dst =
-            data_home.join("applications/io.github.baneuncutted.CargoDeckScanner.desktop");
+        let desktop_dst = data_home
+            .join("applications")
+            .join("io.github.baneuncutted.CargoDeckScanner.desktop");
         let desktop_txt = fs::read_to_string(&desktop_dst).expect("read desktop");
         assert!(desktop_txt.contains("[Desktop Entry]"));
-        assert!(desktop_txt.contains(&format!("Exec=\"{}\"", starter.to_string_lossy())));
+        assert!(desktop_txt.contains(&format!("Exec=\"{}\"", escape_desktop_exec(&starter))));
         assert!(desktop_txt.contains(&format!("Icon={}", icon_dst.to_string_lossy())));
         assert!(desktop_txt.contains("StartupWMClass=cargodeck-scanner"));
 
@@ -2295,7 +2301,10 @@ mod tests {
 
         let updated_auto = fs::read_to_string(&autostart_file).expect("read updated autostart");
         let starter = bin_dir.join("cargodeck-scanner");
-        assert!(updated_auto.contains(&format!("Exec=\"{}\" --minimized", starter.display())));
+        assert!(updated_auto.contains(&format!(
+            "Exec=\"{}\" --minimized",
+            escape_desktop_exec(&starter)
+        )));
 
         let _ = fs::remove_dir_all(&tmp);
     }
