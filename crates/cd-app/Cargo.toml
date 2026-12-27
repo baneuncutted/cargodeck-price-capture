@@ -1,0 +1,26 @@
+[package]
+name = "cd-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cargodeck-capture"
+path = "src/main.rs"
+
+[dependencies]
+cd-core = { path = "../cd-core" }
+cd-ocr = { path = "../cd-ocr" }
+cd-overlay = { path = "../cd-overlay" }
+cd-platform = { path = "../cd-platform" }
+eframe.workspace = true
+egui.workspace = true
+raw-window-handle = "0.6"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+wuff.workspace = true
+qrcode.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

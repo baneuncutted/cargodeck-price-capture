@@ -1,0 +1,1735 @@
+use crate::PendingQueue;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+const RATE_LIMIT_SECS: u64 = 60;
+const FLUSH_BACKOFF_SECS: u64 = 15;
+const GLOG_BACKOFF_SECS: u64 = 15;
+const WEB_ALIVE_SKIP_PING_SECS: u64 = 12;
+
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const TRADE_TIMEOUT: Duration = Duration::from_secs(15);
+const OVERLAY_TIMEOUT: Duration = Duration::from_secs(10);
+const TELEMETRY_TIMEOUT: Duration = Duration::from_secs(6);
+const AUTO_LOAD_TIMEOUT: Duration = Duration::from_secs(12);
+
+const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AUTO_LOAD_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncError {
+    #[error("invalid sync parameters: {0}")]
+    InvalidInput(String),
+    #[error("pair code stale or not found (404)")]
+    PairStale,
+    #[error("forbidden or unauthorized ({0})")]
+    Forbidden(u16),
+    #[error("rate limited (429), retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
+    #[error("server error ({status}): {message}")]
+    ServerError { status: u16, message: String },
+    #[error("http error ({status}): {message}")]
+    HttpError { status: u16, message: String },
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("invalid response payload: {0}")]
+    InvalidJson(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PingResponse {
+    pub web: bool,
+    pub latest_ver: Option<String>,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanResponse {
+    pub status: u16,
+    pub web: bool,
+    pub rows: i64,
+    pub station: String,
+    pub note: Option<String>,
+    pub error: Option<String>,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeResultItem {
+    pub item: String,
+    pub action: String,
+    pub price: f64,
+    pub station: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeResponse {
+    pub web: bool,
+    pub saved: usize,
+    pub results: Vec<TradeResultItem>,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushStopReason {
+    Completed,
+    Empty,
+    InvalidInput,
+    RateLimited,
+    BackedOff,
+    WebOffline,
+    PairStale,
+    Forbidden,
+    ServerOrNetworkError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlushOutcome {
+    pub sent: usize,
+    pub dropped_malformed: usize,
+    pub remaining: usize,
+    pub stop_reason: FlushStopReason,
+}
+
+#[derive(Debug, Default)]
+struct SyncState {
+    last_web_true: Option<Instant>,
+    rate_limit_until: Option<Instant>,
+    flush_backoff_until: Option<Instant>,
+    glog_backoff_until: Option<Instant>,
+    pair_stale: bool,
+    ovl_allowed: bool,
+    latest_ver: Option<String>,
+}
+
+type PingResult = Result<PingResponse, SyncError>;
+type InFlightPingMap = HashMap<(String, String), watch::Sender<Option<PingResult>>>;
+
+/// Cancelling a leader ping task must remove its entry so waiters can elect a new leader.
+struct PingInFlightGuard {
+    map: Arc<Mutex<InFlightPingMap>>,
+    key: Option<(String, String)>,
+}
+
+impl PingInFlightGuard {
+    fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for PingInFlightGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&key);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SyncClient {
+    http: reqwest::Client,
+    state: Arc<Mutex<SyncState>>,
+    ping_inflight: Arc<Mutex<InFlightPingMap>>,
+}
+
+impl Default for SyncClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncClient {
+    pub fn new() -> Self {
+        Self::build_client(false)
+    }
+
+    #[doc(hidden)]
+    pub fn new_direct() -> Self {
+        Self::build_client(true)
+    }
+
+    fn build_client(disable_proxy: bool) -> Self {
+        let ua = format!("CargoDeckPriceCapture/{}", crate::APP_VERSION);
+        let mut builder = reqwest::Client::builder()
+            .use_rustls_tls()
+            .gzip(true)
+            .deflate(true)
+            .user_agent(ua)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(SCAN_TIMEOUT);
+        if disable_proxy {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            http,
+            state: Arc::new(Mutex::new(SyncState::default())),
+            ping_inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Updates `last_web_true` when `web == true` and returns `true` if a pending queue flush
+    /// should wake up (i.e. neither globally rate-limited nor in flush backoff).
+    pub fn note_web_alive(&self, web: bool) -> bool {
+        if !web {
+            return false;
+        }
+        let now = Instant::now();
+        let mut st = self.lock_state();
+        st.last_web_true = Some(now);
+        !is_deadline_active(st.rate_limit_until, now)
+            && !is_deadline_active(st.flush_backoff_until, now)
+    }
+
+    pub fn web_alive_within(&self, secs: u64) -> bool {
+        let st = self.lock_state();
+        st.last_web_true
+            .map(|t| t.elapsed() < Duration::from_secs(secs))
+            .unwrap_or(false)
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        let st = self.lock_state();
+        is_deadline_active(st.rate_limit_until, Instant::now())
+    }
+
+    pub fn is_flush_backed_off(&self) -> bool {
+        let st = self.lock_state();
+        is_deadline_active(st.flush_backoff_until, Instant::now())
+    }
+
+    pub fn is_glog_backed_off(&self) -> bool {
+        let st = self.lock_state();
+        is_deadline_active(st.glog_backoff_until, Instant::now())
+    }
+
+    pub fn is_pair_stale(&self) -> bool {
+        self.lock_state().pair_stale
+    }
+
+    pub fn clear_pair_stale(&self) {
+        let mut st = self.lock_state();
+        st.pair_stale = false;
+        st.last_web_true = None;
+    }
+
+    pub fn is_ovl_allowed(&self) -> bool {
+        self.lock_state().ovl_allowed
+    }
+
+    pub fn set_ovl_allowed(&self, allowed: bool) {
+        self.lock_state().ovl_allowed = allowed;
+    }
+
+    pub fn latest_ver(&self) -> Option<String> {
+        self.lock_state().latest_ver.clone()
+    }
+
+    /// Single-flight `/api/pair/ping`: concurrent callers for the same `(base_url, pair)`
+    /// coalesce onto one in-flight HTTP request and share its result.
+    pub async fn ping(&self, base_url: &str, pair: &str) -> Result<PingResponse, SyncError> {
+        let base = normalize_base_url(base_url)?;
+        let pair_clean = validate_pair_nonempty(pair)?;
+        let key = (base.clone(), pair_clean.clone());
+
+        // Bounded retry in case an active leader task is aborted before delivering a result.
+        for _ in 0..2 {
+            let role = {
+                let mut map = self.ping_inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tx) = map.get(&key) {
+                    PingRole::Waiter(tx.subscribe())
+                } else {
+                    let (tx, _rx) = watch::channel(None);
+                    map.insert(key.clone(), tx.clone());
+                    PingRole::Leader(tx)
+                }
+            };
+
+            match role {
+                PingRole::Waiter(mut rx) => loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res;
+                    }
+                    if rx.changed().await.is_err() {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res;
+                        }
+                        break;
+                    }
+                },
+                PingRole::Leader(tx) => {
+                    let mut guard = PingInFlightGuard {
+                        map: Arc::clone(&self.ping_inflight),
+                        key: Some(key.clone()),
+                    };
+                    let res = self.ping_once(&base, &pair_clean).await;
+                    {
+                        let mut map = self.ping_inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        map.remove(&key);
+                    }
+                    guard.disarm();
+                    let _ = tx.send_replace(Some(res.clone()));
+                    return res;
+                }
+            }
+        }
+
+        self.ping_once(&base, &pair_clean).await
+    }
+
+    async fn ping_once(&self, base: &str, pair: &str) -> Result<PingResponse, SyncError> {
+        let url = format!("{base}/api/pair/ping");
+        let payload = serde_json::json!({
+            "pair": pair,
+            "ver": crate::APP_VERSION,
+        });
+
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(PING_TIMEOUT)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if status == 429 {
+            self.set_rate_limit(RATE_LIMIT_SECS);
+            return Err(SyncError::RateLimited {
+                retry_after_secs: RATE_LIMIT_SECS,
+            });
+        }
+        if status == 404 {
+            self.lock_state().pair_stale = true;
+            return Err(SyncError::PairStale);
+        }
+        if status == 401 || status == 403 {
+            return Err(SyncError::Forbidden(status));
+        }
+
+        let body_text = read_bounded_text(resp, MAX_API_BODY_BYTES).await?;
+        let parsed_opt = parse_json_opt(&body_text);
+
+        if (200..300).contains(&status) {
+            let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
+            let unlinked = json_bool(val.get("unlinked"));
+            if unlinked {
+                let mut st = self.lock_state();
+                st.pair_stale = true;
+                st.last_web_true = None;
+                return Err(SyncError::PairStale);
+            }
+            let web = json_bool(val.get("web"));
+            let latest_ver = extract_latest_ver(&val);
+            {
+                let mut st = self.lock_state();
+                st.pair_stale = false;
+                if let Some(ref lv) = latest_ver {
+                    st.latest_ver = Some(lv.clone());
+                }
+            }
+            self.note_web_alive(web);
+            return Ok(PingResponse {
+                web,
+                latest_ver,
+                raw: val,
+            });
+        }
+
+        let msg = extract_error_message(parsed_opt.as_ref(), status);
+        if status >= 500 {
+            Err(SyncError::ServerError {
+                status,
+                message: msg,
+            })
+        } else {
+            Err(SyncError::HttpError {
+                status,
+                message: msg,
+            })
+        }
+    }
+
+    pub async fn send_scan(
+        &self,
+        base_url: &str,
+        body: &Value,
+    ) -> Result<ScanResponse, SyncError> {
+        let base = normalize_base_url(base_url)?;
+        let url = format!("{base}/api/pair/scan");
+
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(SCAN_TIMEOUT)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if status == 404 {
+            self.lock_state().pair_stale = true;
+            return Err(SyncError::PairStale);
+        }
+        if status == 401 || status == 403 {
+            return Err(SyncError::Forbidden(status));
+        }
+        if status == 429 {
+            self.set_rate_limit(RATE_LIMIT_SECS);
+            return Err(SyncError::RateLimited {
+                retry_after_secs: RATE_LIMIT_SECS,
+            });
+        }
+
+        let body_text = read_bounded_text(resp, MAX_API_BODY_BYTES).await?;
+        let parsed_opt = parse_json_opt(&body_text);
+
+        if (200..300).contains(&status) {
+            let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
+            let web = json_bool(val.get("web"));
+            {
+                let mut st = self.lock_state();
+                st.pair_stale = false;
+            }
+            self.note_web_alive(web);
+
+            let rows = val.get("rows").and_then(Value::as_i64).unwrap_or(0);
+            let station = val
+                .get("station")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let note = val
+                .get("note")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let error = val
+                .get("error")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+
+            return Ok(ScanResponse {
+                status,
+                web,
+                rows,
+                station,
+                note,
+                error,
+                raw: val,
+            });
+        }
+
+        let msg = extract_error_message(parsed_opt.as_ref(), status);
+        if status >= 500 {
+            Err(SyncError::ServerError {
+                status,
+                message: msg,
+            })
+        } else {
+            Err(SyncError::HttpError {
+                status,
+                message: msg,
+            })
+        }
+    }
+
+    pub async fn flush_pending(
+        &self,
+        base_url: &str,
+        pair: &str,
+        queue: &mut PendingQueue,
+    ) -> FlushOutcome {
+        if queue.is_empty() {
+            return FlushOutcome {
+                sent: 0,
+                dropped_malformed: 0,
+                remaining: 0,
+                stop_reason: FlushStopReason::Empty,
+            };
+        }
+
+        let Ok(base) = normalize_base_url(base_url) else {
+            return FlushOutcome {
+                sent: 0,
+                dropped_malformed: 0,
+                remaining: queue.len(),
+                stop_reason: FlushStopReason::InvalidInput,
+            };
+        };
+        let Ok(pair_clean) = validate_pair_nonempty(pair) else {
+            return FlushOutcome {
+                sent: 0,
+                dropped_malformed: 0,
+                remaining: queue.len(),
+                stop_reason: FlushStopReason::InvalidInput,
+            };
+        };
+
+        if self.is_rate_limited() {
+            return FlushOutcome {
+                sent: 0,
+                dropped_malformed: 0,
+                remaining: queue.len(),
+                stop_reason: FlushStopReason::RateLimited,
+            };
+        }
+        if self.is_flush_backed_off() {
+            return FlushOutcome {
+                sent: 0,
+                dropped_malformed: 0,
+                remaining: queue.len(),
+                stop_reason: FlushStopReason::BackedOff,
+            };
+        }
+
+        if !self.web_alive_within(WEB_ALIVE_SKIP_PING_SECS) {
+            match self.ping(&base, &pair_clean).await {
+                Ok(p) if p.web => {}
+                Ok(_) => {
+                    return FlushOutcome {
+                        sent: 0,
+                        dropped_malformed: 0,
+                        remaining: queue.len(),
+                        stop_reason: FlushStopReason::WebOffline,
+                    };
+                }
+                Err(SyncError::PairStale) => {
+                    return FlushOutcome {
+                        sent: 0,
+                        dropped_malformed: 0,
+                        remaining: queue.len(),
+                        stop_reason: FlushStopReason::PairStale,
+                    };
+                }
+                Err(SyncError::RateLimited { .. }) => {
+                    return FlushOutcome {
+                        sent: 0,
+                        dropped_malformed: 0,
+                        remaining: queue.len(),
+                        stop_reason: FlushStopReason::RateLimited,
+                    };
+                }
+                Err(SyncError::Forbidden(_)) => {
+                    return FlushOutcome {
+                        sent: 0,
+                        dropped_malformed: 0,
+                        remaining: queue.len(),
+                        stop_reason: FlushStopReason::Forbidden,
+                    };
+                }
+                Err(_) => {
+                    return FlushOutcome {
+                        sent: 0,
+                        dropped_malformed: 0,
+                        remaining: queue.len(),
+                        stop_reason: FlushStopReason::WebOffline,
+                    };
+                }
+            }
+        }
+
+        let mut sent = 0usize;
+        let mut dropped_malformed = 0usize;
+        let mut stop_reason = FlushStopReason::Completed;
+
+        while !queue.is_empty() {
+            queue.rewrite_front_pair(&pair_clean);
+            let Some(body) = queue.peek().cloned() else {
+                break;
+            };
+
+            match self.send_scan(&base, &body).await {
+                Ok(_) => {
+                    self.lock_state().flush_backoff_until = None;
+                    queue.pop_front();
+                    sent += 1;
+                }
+                Err(SyncError::PairStale) => {
+                    stop_reason = FlushStopReason::PairStale;
+                    break;
+                }
+                Err(SyncError::Forbidden(_)) => {
+                    stop_reason = FlushStopReason::Forbidden;
+                    break;
+                }
+                Err(SyncError::RateLimited { .. }) => {
+                    stop_reason = FlushStopReason::RateLimited;
+                    break;
+                }
+                Err(SyncError::ServerError { .. }) | Err(SyncError::Network(_)) => {
+                    self.set_flush_backoff(FLUSH_BACKOFF_SECS);
+                    stop_reason = FlushStopReason::ServerOrNetworkError;
+                    break;
+                }
+                Err(SyncError::HttpError { .. }) => {
+                    // Malformed 4xx (excluding 401/403/404/429 handled above): drop item so queue isn't wedged.
+                    queue.pop_front();
+                    dropped_malformed += 1;
+                }
+                Err(SyncError::InvalidInput(_)) | Err(SyncError::InvalidJson(_)) => {
+                    stop_reason = FlushStopReason::InvalidInput;
+                    break;
+                }
+            }
+        }
+
+        FlushOutcome {
+            sent,
+            dropped_malformed,
+            remaining: queue.len(),
+            stop_reason,
+        }
+    }
+
+    pub async fn send_trades(
+        &self,
+        base_url: &str,
+        pair: &str,
+        trades: &[crate::gamelog::TradeEvent],
+    ) -> Result<TradeResponse, SyncError> {
+        if trades.is_empty() {
+            return Ok(TradeResponse {
+                web: false,
+                saved: 0,
+                results: Vec::new(),
+                raw: Value::Object(Map::new()),
+            });
+        }
+
+        let base = normalize_base_url(base_url)?;
+        let pair_clean = validate_pair_nonempty(pair)?;
+        let url = format!("{base}/api/pair/trade");
+        let payload = serde_json::json!({
+            "pair": pair_clean,
+            "ver": crate::APP_VERSION,
+            "trades": trades,
+        });
+
+        let resp = match self
+            .http
+            .post(&url)
+            .timeout(TRADE_TIMEOUT)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                return Err(SyncError::Network(e.to_string()));
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 404 {
+            self.lock_state().pair_stale = true;
+            return Err(SyncError::PairStale);
+        }
+        if status == 429 {
+            let until = Instant::now() + Duration::from_secs(RATE_LIMIT_SECS);
+            {
+                let mut st = self.lock_state();
+                st.rate_limit_until = Some(until);
+                st.glog_backoff_until = Some(until);
+            }
+            return Err(SyncError::RateLimited {
+                retry_after_secs: RATE_LIMIT_SECS,
+            });
+        }
+        if status == 401 || status == 403 {
+            return Err(SyncError::Forbidden(status));
+        }
+
+        let body_text = match read_bounded_text(resp, MAX_API_BODY_BYTES).await {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                return Err(e);
+            }
+        };
+        let parsed_opt = parse_json_opt(&body_text);
+
+        if status >= 500 {
+            self.set_glog_backoff(GLOG_BACKOFF_SECS);
+            return Err(SyncError::ServerError {
+                status,
+                message: extract_error_message(parsed_opt.as_ref(), status),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(SyncError::HttpError {
+                status,
+                message: extract_error_message(parsed_opt.as_ref(), status),
+            });
+        }
+
+        let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
+        let web = json_bool(val.get("web"));
+        {
+            let mut st = self.lock_state();
+            st.pair_stale = false;
+            st.glog_backoff_until = None;
+        }
+        self.note_web_alive(web);
+
+        let mut results = Vec::new();
+        let has_results_array = if let Some(arr) = val.get("results").and_then(Value::as_array) {
+            for entry in arr {
+                let item = entry
+                    .get("item")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let action = entry
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let price = entry.get("price").and_then(Value::as_f64).unwrap_or(0.0);
+                let station = entry
+                    .get("station")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let ok = entry.get("ok").map(|v| json_bool(Some(v))).unwrap_or(true);
+                results.push(TradeResultItem {
+                    item,
+                    action,
+                    price,
+                    station,
+                    ok,
+                });
+            }
+            true
+        } else {
+            false
+        };
+
+        let saved = if has_results_array {
+            results.iter().filter(|r| r.ok).count()
+        } else if let Some(n) = val.get("saved").and_then(Value::as_u64) {
+            n as usize
+        } else {
+            trades.len()
+        };
+
+        Ok(TradeResponse {
+            web,
+            saved,
+            results,
+            raw: val,
+        })
+    }
+
+    pub async fn get_overlay(&self, base_url: &str, pair: &str) -> Result<Value, SyncError> {
+        let base = normalize_base_url(base_url)?;
+        let pair_seg = validate_pair_path_segment(pair)?;
+        let url = format!("{base}/api/pair/{pair_seg}/overlay");
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("X-CD-Ver", crate::APP_VERSION)
+            .timeout(OVERLAY_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if status == 404 {
+            let mut st = self.lock_state();
+            st.pair_stale = true;
+            st.ovl_allowed = false;
+            return Err(SyncError::PairStale);
+        }
+        if status == 403 {
+            let mut st = self.lock_state();
+            st.pair_stale = false;
+            st.ovl_allowed = false;
+            return Err(SyncError::Forbidden(403));
+        }
+        if status == 401 {
+            self.lock_state().ovl_allowed = false;
+            return Err(SyncError::Forbidden(401));
+        }
+        if status == 429 {
+            self.set_rate_limit(RATE_LIMIT_SECS);
+            return Err(SyncError::RateLimited {
+                retry_after_secs: RATE_LIMIT_SECS,
+            });
+        }
+
+        let body_text = read_bounded_text(resp, MAX_API_BODY_BYTES).await?;
+        let parsed_opt = parse_json_opt(&body_text);
+
+        if (200..300).contains(&status) {
+            let val = parsed_opt
+                .ok_or_else(|| SyncError::InvalidJson("overlay response was not JSON".into()))?;
+            let web = json_bool(val.get("web"));
+            {
+                let mut st = self.lock_state();
+                st.pair_stale = false;
+                st.ovl_allowed = true;
+            }
+            self.note_web_alive(web);
+            return Ok(val);
+        }
+
+        let msg = extract_error_message(parsed_opt.as_ref(), status);
+        if status >= 500 {
+            Err(SyncError::ServerError {
+                status,
+                message: msg,
+            })
+        } else {
+            Err(SyncError::HttpError {
+                status,
+                message: msg,
+            })
+        }
+    }
+
+    pub async fn post_overlay_cmd(
+        &self,
+        base_url: &str,
+        pair: &str,
+        cmd: &str,
+        id: Option<&str>,
+    ) -> Result<Value, SyncError> {
+        let base = normalize_base_url(base_url)?;
+        let pair_seg = validate_pair_path_segment(pair)?;
+        if cmd.trim().is_empty() {
+            return Err(SyncError::InvalidInput("empty overlay cmd".into()));
+        }
+        let url = format!("{base}/api/pair/{pair_seg}/overlay");
+        let payload = serde_json::json!({
+            "cmd": cmd,
+            "id": id,
+        });
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-CD-Ver", crate::APP_VERSION)
+            .timeout(OVERLAY_TIMEOUT)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(SyncError::Forbidden(status));
+        }
+        if status == 429 {
+            self.set_rate_limit(RATE_LIMIT_SECS);
+            return Err(SyncError::RateLimited {
+                retry_after_secs: RATE_LIMIT_SECS,
+            });
+        }
+        if status == 404 {
+            // A 404 on `cmd == "pick"` can mean the requested pinned route no longer exists
+            // rather than an expired pairing code; inspect the body before marking pair_stale.
+            if cmd == "pick" {
+                if let Ok(body_text) = read_bounded_text(resp, MAX_API_BODY_BYTES).await {
+                    let parsed_opt = parse_json_opt(&body_text);
+                    let msg = if parsed_opt.is_some() {
+                        extract_error_message(parsed_opt.as_ref(), status)
+                    } else if !body_text.trim().is_empty() {
+                        body_text.trim().chars().take(200).collect()
+                    } else {
+                        format!("HTTP {status}")
+                    };
+                    let low = msg.to_ascii_lowercase();
+                    if low.contains("route")
+                        && !low.contains("konto")
+                        && !low.contains("pair")
+                        && !low.contains("code")
+                    {
+                        return Err(SyncError::HttpError {
+                            status,
+                            message: msg,
+                        });
+                    }
+                }
+            }
+            self.lock_state().pair_stale = true;
+            return Err(SyncError::PairStale);
+        }
+
+        let body_text = read_bounded_text(resp, MAX_API_BODY_BYTES).await?;
+        let parsed_opt = parse_json_opt(&body_text);
+
+        if (200..300).contains(&status) {
+            let val = parsed_opt.ok_or_else(|| {
+                SyncError::InvalidJson("overlay command response was not JSON".into())
+            })?;
+            let web = json_bool(val.get("web"));
+            self.lock_state().pair_stale = false;
+            self.note_web_alive(web);
+            return Ok(val);
+        }
+
+        let msg = extract_error_message(parsed_opt.as_ref(), status);
+        if status >= 500 {
+            Err(SyncError::ServerError {
+                status,
+                message: msg,
+            })
+        } else {
+            Err(SyncError::HttpError {
+                status,
+                message: msg,
+            })
+        }
+    }
+
+    pub async fn post_telemetry(
+        &self,
+        base_url: &str,
+        pair: &str,
+        payload: &Value,
+    ) -> Result<bool, SyncError> {
+        let base = normalize_base_url(base_url)?;
+        let pair_seg = validate_pair_path_segment(pair)?;
+        let url = format!("{base}/api/pair/{pair_seg}/telemetry");
+
+        let mut body = payload.clone();
+        if let Some(obj) = body.as_object_mut() {
+            obj.entry("ver".to_string())
+                .or_insert_with(|| Value::String(crate::APP_VERSION.to_string()));
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(TELEMETRY_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if status == 404 {
+            self.lock_state().pair_stale = true;
+            return Err(SyncError::PairStale);
+        }
+        if status == 401 || status == 403 {
+            return Err(SyncError::Forbidden(status));
+        }
+        if status == 429 {
+            self.set_rate_limit(RATE_LIMIT_SECS);
+            return Err(SyncError::RateLimited {
+                retry_after_secs: RATE_LIMIT_SECS,
+            });
+        }
+
+        let body_text = read_bounded_text(resp, MAX_API_BODY_BYTES).await?;
+        let parsed_opt = parse_json_opt(&body_text);
+
+        if (200..300).contains(&status) {
+            self.lock_state().pair_stale = false;
+            let web = parsed_opt
+                .as_ref()
+                .map(|v| json_bool(v.get("web")))
+                .unwrap_or(false);
+            self.note_web_alive(web);
+            return Ok(web);
+        }
+
+        let msg = extract_error_message(parsed_opt.as_ref(), status);
+        if status >= 500 {
+            Err(SyncError::ServerError {
+                status,
+                message: msg,
+            })
+        } else {
+            Err(SyncError::HttpError {
+                status,
+                message: msg,
+            })
+        }
+    }
+
+    pub async fn fetch_auto_load_data(&self, base_url: &str) -> Result<Value, SyncError> {
+        let base = normalize_base_url(base_url)?;
+        let url = format!("{base}/api/data");
+
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(AUTO_LOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if status == 429 {
+            self.set_rate_limit(RATE_LIMIT_SECS);
+            return Err(SyncError::RateLimited {
+                retry_after_secs: RATE_LIMIT_SECS,
+            });
+        }
+
+        let body_text = read_bounded_text(resp, MAX_AUTO_LOAD_BODY_BYTES).await?;
+        if !(200..300).contains(&status) {
+            let parsed = parse_json_opt(&body_text);
+            let msg = extract_error_message(parsed.as_ref(), status);
+            return if status >= 500 {
+                Err(SyncError::ServerError {
+                    status,
+                    message: msg,
+                })
+            } else {
+                Err(SyncError::HttpError {
+                    status,
+                    message: msg,
+                })
+            };
+        }
+
+        serde_json::from_str::<Value>(&body_text)
+            .map_err(|e| SyncError::InvalidJson(format!("/api/data JSON error: {e}")))
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SyncState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_rate_limit(&self, secs: u64) {
+        self.lock_state().rate_limit_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    pub fn set_flush_backoff(&self, secs: u64) {
+        self.lock_state().flush_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    pub fn clear_flush_backoff(&self) {
+        self.lock_state().flush_backoff_until = None;
+    }
+
+    fn set_glog_backoff(&self, secs: u64) {
+        self.lock_state().glog_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+}
+
+enum PingRole {
+    Leader(watch::Sender<Option<PingResult>>),
+    Waiter(watch::Receiver<Option<PingResult>>),
+}
+
+fn is_deadline_active(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.map(|d| now < d).unwrap_or(false)
+}
+
+fn normalize_base_url(raw: &str) -> Result<String, SyncError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(SyncError::InvalidInput(
+            "base_url must start with http:// or https://".into(),
+        ));
+    }
+    reqwest::Url::parse(trimmed)
+        .map_err(|_| SyncError::InvalidInput("base_url is not a valid URL".into()))?;
+    Ok(trimmed.to_string())
+}
+
+fn validate_pair_nonempty(pair: &str) -> Result<String, SyncError> {
+    let clean = pair.trim();
+    if clean.is_empty() {
+        return Err(SyncError::InvalidInput("pair code is empty".into()));
+    }
+    Ok(clean.to_string())
+}
+
+/// Ensures pair codes interpolated into `/api/pair/{pair}/...` cannot inject path or query tokens.
+fn validate_pair_path_segment(pair: &str) -> Result<String, SyncError> {
+    let clean = validate_pair_nonempty(pair)?;
+    if !clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(SyncError::InvalidInput(
+            "pair code contains invalid path characters".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+async fn read_bounded_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, SyncError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| SyncError::Network(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(SyncError::Network(format!(
+                "response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_json_opt(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed).ok()
+}
+
+fn extract_latest_ver(val: &Value) -> Option<String> {
+    val.get("latest")
+        .or_else(|| val.get("latestVer"))
+        .or_else(|| val.get("latest_ver"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_error_message(parsed: Option<&Value>, status: u16) -> String {
+    if let Some(v) = parsed {
+        if let Some(s) = v
+            .get("error")
+            .or_else(|| v.get("message"))
+            .or_else(|| v.get("note"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_string();
+        }
+    }
+    format!("HTTP {status}")
+}
+
+fn json_bool(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MockReply {
+        status: u16,
+        body: String,
+        delay_ms: u64,
+    }
+
+    async fn spawn_mock_server<F>(handler: F) -> (String, Arc<AtomicUsize>)
+    where
+        F: Fn(String, String, String) -> MockReply + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cl = Arc::clone(&count);
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = Arc::clone(&count_cl);
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) =
+                                req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let hdr_str =
+                                    String::from_utf8_lossy(&req_buf[..pos]).to_string();
+                                for line in hdr_str.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req_buf.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+
+                    let end = header_end.unwrap_or(req_buf.len());
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..end]).into_owned();
+                    let body_str =
+                        String::from_utf8_lossy(&req_buf[end..req_buf.len().min(end + content_len)])
+                            .into_owned();
+                    let req_line = hdr_str.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let reply = h(method, path, format!("{hdr_str}\n{body_str}"));
+                    if reply.delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.status,
+                        reply.body.len(),
+                        reply.body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), count)
+    }
+
+    #[test]
+    fn note_web_alive_and_backoff_state_checks() {
+        let client = SyncClient::new();
+        assert!(!client.web_alive_within(12));
+        assert!(!client.note_web_alive(false));
+        assert!(client.note_web_alive(true));
+        assert!(client.web_alive_within(12));
+
+        client.set_rate_limit(60);
+        assert!(client.is_rate_limited());
+        // Queue flush should NOT wake up while rate-limited.
+        assert!(!client.note_web_alive(true));
+
+        client.lock_state().rate_limit_until = None;
+        client.set_flush_backoff(15);
+        assert!(client.is_flush_backed_off());
+        assert!(!client.note_web_alive(true));
+
+        client.lock_state().flush_backoff_until = None;
+        assert!(client.note_web_alive(true));
+
+        client.set_glog_backoff(15);
+        assert!(client.is_glog_backed_off());
+
+        client.lock_state().pair_stale = true;
+        assert!(client.is_pair_stale());
+        assert!(client.web_alive_within(12));
+        client.clear_pair_stale();
+        assert!(!client.is_pair_stale());
+        assert!(!client.web_alive_within(12));
+    }
+
+    #[tokio::test]
+    async fn single_flight_ping_coalesces_concurrent_callers() {
+        let (base, hits) = spawn_mock_server(|_m, path, _raw| {
+            assert_eq!(path, "/api/pair/ping");
+            MockReply {
+                status: 200,
+                body: r#"{"web":true,"latest":"2.0.1"}"#.to_string(),
+                delay_ms: 80,
+            }
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let c = client.clone();
+            let u = base.clone();
+            tasks.push(tokio::spawn(async move {
+                c.ping(&u, "ABCD23456789").await
+            }));
+        }
+
+        for t in tasks {
+            let res = t.await.expect("join").expect("ping ok");
+            assert!(res.web);
+            assert_eq!(res.latest_ver.as_deref(), Some("2.0.1"));
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(client.web_alive_within(12));
+        assert_eq!(client.latest_ver().as_deref(), Some("2.0.1"));
+    }
+
+    #[tokio::test]
+    async fn ping_handles_429_and_404() {
+        let (base429, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 429,
+            body: r#"{"error":"slow down"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        let err = client.ping(&base429, "ABCD23456789").await.unwrap_err();
+        assert!(matches!(err, SyncError::RateLimited { retry_after_secs: 60 }));
+        assert!(client.is_rate_limited());
+
+        let (base404, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 404,
+            body: r#"{"error":"unknown pair"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let err = client.ping(&base404, "ABCD23456789").await.unwrap_err();
+        assert!(matches!(err, SyncError::PairStale));
+        assert!(client.is_pair_stale());
+    }
+
+    #[tokio::test]
+    async fn flush_skips_ping_when_web_alive_rewrites_pair_and_pops_malformed() {
+        let ping_hits = Arc::new(AtomicUsize::new(0));
+        let scan_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&ping_hits);
+        let s_hits = Arc::clone(&scan_hits);
+
+        let (base, _) = spawn_mock_server(move |_m, path, raw| {
+            if path == "/api/pair/ping" {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                return MockReply {
+                    status: 200,
+                    body: r#"{"web":true}"#.to_string(),
+                    delay_ms: 0,
+                };
+            }
+            assert_eq!(path, "/api/pair/scan");
+            assert!(raw.contains("NEW234567892"), "front pair must be rewritten");
+            let idx = s_hits.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                // Malformed 400 -> dropped and loop continues
+                MockReply {
+                    status: 400,
+                    body: r#"{"error":"bad payload"}"#.to_string(),
+                    delay_ms: 0,
+                }
+            } else {
+                MockReply {
+                    status: 200,
+                    body: r#"{"web":true,"rows":3}"#.to_string(),
+                    delay_ms: 0,
+                }
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cd_sync_flush_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut q = PendingQueue::load_from(dir.join("pending.json"));
+        q.enqueue(serde_json::json!({ "pair": "OLD123456789", "seq": 1 }));
+        q.enqueue(serde_json::json!({ "pair": "OLD123456789", "seq": 2 }));
+
+        let client = SyncClient::new_direct();
+        client.note_web_alive(true);
+
+        let out = client.flush_pending(&base, "NEW234567892", &mut q).await;
+        assert_eq!(ping_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(out.dropped_malformed, 1);
+        assert_eq!(out.sent, 1);
+        assert_eq!(out.remaining, 0);
+        assert_eq!(out.stop_reason, FlushStopReason::Completed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flush_stops_and_sets_backoff_on_500_keeping_item() {
+        let (base, _) = spawn_mock_server(|_, path, _| {
+            assert_eq!(path, "/api/pair/scan");
+            MockReply {
+                status: 503,
+                body: r#"{"error":"busy"}"#.to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cd_sync_503_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut q = PendingQueue::load_from(dir.join("pending.json"));
+        q.enqueue(serde_json::json!({ "pair": "ABCD23456789", "seq": 1 }));
+
+        let client = SyncClient::new_direct();
+        client.note_web_alive(true);
+
+        let out = client.flush_pending(&base, "ABCD23456789", &mut q).await;
+        assert_eq!(out.sent, 0);
+        assert_eq!(out.remaining, 1);
+        assert_eq!(out.stop_reason, FlushStopReason::ServerOrNetworkError);
+        assert!(client.is_flush_backed_off());
+
+        // Subsequent call must immediately back off without touching network.
+        let out2 = client.flush_pending(&base, "ABCD23456789", &mut q).await;
+        assert_eq!(out2.stop_reason, FlushStopReason::BackedOff);
+        assert_eq!(out2.remaining, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overlay_and_telemetry_headers_and_path_validation() {
+        let (base, _) = spawn_mock_server(|method, path, raw| {
+            if path.ends_with("/overlay") {
+                assert!(
+                    raw.to_ascii_lowercase().contains("x-cd-ver:"),
+                    "missing X-CD-Ver header"
+                );
+                if method == "GET" {
+                    return MockReply {
+                        status: 200,
+                        body: r#"{"web":true,"rev":7}"#.to_string(),
+                        delay_ms: 0,
+                    };
+                }
+                return MockReply {
+                    status: 200,
+                    body: r#"{"web":true,"ok":true}"#.to_string(),
+                    delay_ms: 0,
+                };
+            }
+            if path.ends_with("/telemetry") {
+                assert!(raw.contains("\"ver\""));
+                return MockReply {
+                    status: 200,
+                    body: r#"{"web":true}"#.to_string(),
+                    delay_ms: 0,
+                };
+            }
+            if path == "/api/data" {
+                return MockReply {
+                    status: 200,
+                    body: r#"{"tx":[{"shop":"Area18","autoLoad":true}]}"#.to_string(),
+                    delay_ms: 0,
+                };
+            }
+            MockReply {
+                status: 404,
+                body: "{}".to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        let bad = client.get_overlay(&base, "../admin").await.unwrap_err();
+        assert!(matches!(bad, SyncError::InvalidInput(_)));
+
+        let ovl = client.get_overlay(&base, "ABCD23456789").await.expect("ovl");
+        assert_eq!(ovl["rev"], 7);
+        assert!(client.is_ovl_allowed());
+
+        let cmd = client
+            .post_overlay_cmd(&base, "ABCD23456789", "next", Some("r1"))
+            .await
+            .expect("cmd");
+        assert_eq!(cmd["ok"], true);
+
+        let web = client
+            .post_telemetry(&base, "ABCD23456789", &serde_json::json!({"ship":"C2"}))
+            .await
+            .expect("tel");
+        assert!(web);
+
+        let data = client.fetch_auto_load_data(&base).await.expect("data");
+        assert_eq!(data["tx"][0]["autoLoad"], true);
+    }
+
+    #[tokio::test]
+    async fn flush_stops_and_keeps_item_on_401_403_404_and_429() {
+        for (status, expected_reason) in [
+            (401u16, FlushStopReason::Forbidden),
+            (403u16, FlushStopReason::Forbidden),
+            (404u16, FlushStopReason::PairStale),
+            (429u16, FlushStopReason::RateLimited),
+        ] {
+            let (base, _) = spawn_mock_server(move |_, _, _| MockReply {
+                status,
+                body: r#"{"error":"stop"}"#.to_string(),
+                delay_ms: 0,
+            })
+            .await;
+
+            let dir = std::env::temp_dir().join(format!(
+                "cd_sync_stop_{status}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let mut q = PendingQueue::load_from(dir.join("pending.json"));
+            q.enqueue(serde_json::json!({ "pair": "ABCD23456789", "seq": 1 }));
+
+            let client = SyncClient::new_direct();
+            client.note_web_alive(true);
+            let out = client.flush_pending(&base, "ABCD23456789", &mut q).await;
+            assert_eq!(out.stop_reason, expected_reason);
+            assert_eq!(out.remaining, 1);
+            assert_eq!(out.sent, 0);
+            if status == 404 {
+                assert!(client.is_pair_stale());
+            }
+            if status == 429 {
+                assert!(client.is_rate_limited());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_trades_handles_success_404_429_and_5xx_backoffs() {
+        let sample = vec![crate::gamelog::TradeEvent {
+            kind: "buy".to_string(),
+            loc: "Stanton_ArcCorp_Area18".to_string(),
+            shop: "TDD_Area18".to_string(),
+            guid: "11111111-2222-3333-4444-555555555555".to_string(),
+            inv: vec!["Gold".to_string()],
+            price: 6100.0,
+            qty: 10.0,
+            time: 1_700_000_000_000,
+        }];
+
+        // 200 OK
+        let (base_ok, _) = spawn_mock_server(|_, path, raw| {
+            assert_eq!(path, "/api/pair/trade");
+            assert!(raw.contains("Gold"));
+            MockReply {
+                status: 200,
+                body: r#"{"web":true,"results":[{"item":"Gold","action":"SELLS","price":6100,"station":"Area18","ok":true}]}"#.to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+        let client = SyncClient::new_direct();
+        let res = client
+            .send_trades(&base_ok, "ABCD23456789", &sample)
+            .await
+            .expect("trade ok");
+        assert!(res.web);
+        assert_eq!(res.saved, 1);
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].item, "Gold");
+        assert!(client.web_alive_within(12));
+
+        // 429 sets both rate_limit_until and glog_backoff_until
+        let (base_429, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 429,
+            body: r#"{"error":"rate"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let c429 = SyncClient::new_direct();
+        let e429 = c429
+            .send_trades(&base_429, "ABCD23456789", &sample)
+            .await
+            .unwrap_err();
+        assert!(matches!(e429, SyncError::RateLimited { retry_after_secs: 60 }));
+        assert!(c429.is_rate_limited());
+        assert!(c429.is_glog_backed_off());
+
+        // 503 sets glog_backoff_until without global rate_limit_until
+        let (base_503, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 503,
+            body: r#"{"error":"down"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let c503 = SyncClient::new_direct();
+        let e503 = c503
+            .send_trades(&base_503, "ABCD23456789", &sample)
+            .await
+            .unwrap_err();
+        assert!(matches!(e503, SyncError::ServerError { status: 503, .. }));
+        assert!(c503.is_glog_backed_off());
+        assert!(!c503.is_rate_limited());
+
+        // 404 marks pair_stale
+        let (base_404, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 404,
+            body: r#"{"error":"stale"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let c404 = SyncClient::new_direct();
+        let e404 = c404
+            .send_trades(&base_404, "ABCD23456789", &sample)
+            .await
+            .unwrap_err();
+        assert!(matches!(e404, SyncError::PairStale));
+        assert!(c404.is_pair_stale());
+    }
+
+    #[tokio::test]
+    async fn ping_unlinked_true_sets_pair_stale_and_returns_err() {
+        let (base, _) = spawn_mock_server(|_, path, _| {
+            assert_eq!(path, "/api/pair/ping");
+            MockReply {
+                status: 200,
+                body: r#"{"web":false,"unlinked":true}"#.to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        client.note_web_alive(true);
+        assert!(client.web_alive_within(12));
+
+        let err = client.ping(&base, "ABCD23456789").await.unwrap_err();
+        assert!(matches!(err, SyncError::PairStale));
+        assert!(client.is_pair_stale());
+        assert!(!client.web_alive_within(12));
+    }
+
+    #[tokio::test]
+    async fn send_trades_empty_results_array_returns_zero_saved() {
+        let sample = vec![
+            crate::gamelog::TradeEvent {
+                kind: "buy".to_string(),
+                loc: "Stanton_ArcCorp_Area18".to_string(),
+                shop: "TDD_Area18".to_string(),
+                guid: "11111111-2222-3333-4444-555555555555".to_string(),
+                inv: vec!["Gold".to_string()],
+                price: 6100.0,
+                qty: 10.0,
+                time: 1_700_000_000_000,
+            },
+            crate::gamelog::TradeEvent {
+                kind: "sell".to_string(),
+                loc: "Stanton_ArcCorp_Area18".to_string(),
+                shop: "TDD_Area18".to_string(),
+                guid: "22222222-2222-3333-4444-555555555555".to_string(),
+                inv: vec!["Beryl".to_string()],
+                price: 2900.0,
+                qty: 5.0,
+                time: 1_700_000_000_500,
+            },
+        ];
+
+        let (base_empty, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 200,
+            body: r#"{"web":true,"results":[]}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let client = SyncClient::new_direct();
+        let res = client
+            .send_trades(&base_empty, "ABCD23456789", &sample)
+            .await
+            .expect("empty results ok");
+        assert_eq!(res.saved, 0);
+        assert!(res.results.is_empty());
+
+        let (base_rejected, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 200,
+            body: r#"{"web":true,"results":[{"item":"Gold","ok":false}]}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let res2 = client
+            .send_trades(&base_rejected, "ABCD23456789", &sample)
+            .await
+            .expect("rejected results ok");
+        assert_eq!(res2.saved, 0);
+        assert_eq!(res2.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_overlay_cmd_pick_404_missing_route_does_not_mark_pair_stale() {
+        let (base_route, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 404,
+            body: r#"{"error":"Route nicht gefunden"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        let err = client
+            .post_overlay_cmd(&base_route, "ABCD23456789", "pick", Some("pin-99"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SyncError::HttpError {
+                status: 404,
+                message: "Route nicht gefunden".to_string(),
+            }
+        );
+        assert!(!client.is_pair_stale());
+
+        // 404 mentioning pair/code/konto on `pick` still marks pair_stale.
+        let (base_pair, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 404,
+            body: r#"{"error":"Konto / Pair-Code nicht gefunden"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let err_pair = client
+            .post_overlay_cmd(&base_pair, "ABCD23456789", "pick", Some("pin-99"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_pair, SyncError::PairStale));
+        assert!(client.is_pair_stale());
+
+        // Non-`pick` 404 still marks pair_stale even if body says "route".
+        let client2 = SyncClient::new_direct();
+        let err_next = client2
+            .post_overlay_cmd(&base_route, "ABCD23456789", "next", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_next, SyncError::PairStale));
+        assert!(client2.is_pair_stale());
+    }
+}

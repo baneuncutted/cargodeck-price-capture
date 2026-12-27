@@ -1,6 +1,6 @@
 name: Bilder der App machen
 
-# Startet die App auf Windows und speichert Bilder aller Reiter in DE, EN und FR, zum Beispiel für den Store
+# Erstellt Overlay-Vorschaubilder für Dark und Light direkt über die native Rust-Binary
 on:
   workflow_dispatch:
 
@@ -9,35 +9,27 @@ permissions:
 
 jobs:
   bilder:
-    runs-on: windows-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
-      - name: App bauen
-        run: dotnet publish CargoDeckScanner.csproj -c Release -o pkg -p:PublishSingleFile=false -p:SelfContained=true -p:RuntimeIdentifier=win-x64
-      - name: Bilder machen
-        shell: pwsh
+      - name: Linux-Entwicklungsbibliotheken installieren
         run: |
-          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "Auflösung bleibt" }
-          New-Item -ItemType Directory -Force bilder/store, bilder/check, "$env:APPDATA\CargoDeck" | Out-Null
-          $exe = (Get-ChildItem pkg/CargoDeckPriceCapture.exe).FullName
-          foreach ($l in 'de','en','fr') {
-            foreach ($p in 0,1,2,3,4,5,8,9) {
-              # Beispielcode und feste Tasten (F9/F10 auf dem US-Runner), sonst zeigt die App immer die Anleitung
-              @{ Lang = $l; Code = 'CARGODECK234'; LastSeenVersion = '1.14.1'; ScanKey = 'F9'; AutoKey = 'F10'; ScanVk = 120; AutoVk = 121 } | ConvertTo-Json | Set-Content "$env:APPDATA\CargoDeck\scanner.json" -Encoding utf8
-              $sub = if ($p -eq 8) { "bilder/check" } else { "bilder/store" }
-              $out = Join-Path $PWD "$sub/$l-$p.png"
-              $x = Start-Process $exe -ArgumentList '--page',$p,'--ui-shot',"`"$out`"" -PassThru
-              if (-not $x.WaitForExit(30000)) { $x.Kill(); Write-Host "$l $p hing" }
-              Write-Host "$l $p" (Test-Path $out)
-            }
-          }
-          $log = "$env:APPDATA\CargoDeck\scanner-fehler.log"
-          if (Test-Path $log) { Get-Content $log | Select-Object -First 60; Copy-Item $log bilder/ }
-          if ((Get-ChildItem bilder -Recurse -Filter *.png).Count -lt 24) { Write-Error "Es fehlen Bilder"; exit 1 }
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev libx11-dev libgl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust App bauen
+        run: cargo build --release --bin cargodeck-capture
+      - name: Overlay Bilder erzeugen
+        run: |
+          mkdir -p bilder/overlay
+          BIN="./target/release/cargodeck-capture"
+          for theme in dark light; do
+            for mode in 0 1 2 3 4; do
+              "$BIN" --overlay-shot "bilder/overlay/mode${mode}-${theme}.png" --mode "$mode" --theme "$theme"
+            done
+          done
+          ls -lh bilder/overlay
       - uses: actions/upload-artifact@v4
         if: always()
         with:

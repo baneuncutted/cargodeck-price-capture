@@ -1031,7 +1031,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       nextStop:"Aktuelles Ziel", buy:"Kauf", sell:"Verkauf",
       unlocked:"Unverriegelt", rampOpen:"Rampe offen", engOn:"Triebwerke an", cruise:"Cruise", vtol:"VTOL", prox:"Prox Warnung",
       waitTel:"Warte auf Star Citizen Telemetrie",
-      sent:"Befehl gesendet", err:"Verbindungsfehler",
+      sent:"Befehl gesendet", err:"Verbindungsfehler", badTok:"Ungültiger Token",
       crashTitle:"DO NOT CLAIM!", crashDesc:"Abrupter Abbruch mit Fracht erkannt. Erst Shard Recovery abwarten.", crashDescLoc:"{ship} @ {loc}: Abbruch mit Fracht erkannt. Nicht sofort claimen, erst Shard Recovery abwarten.", crashAck:"Verstanden",
       lossBug:"Verlust Bug", lossCrash:"Verlust Crash", lossPir:"Verlust Pirat",
       auto5:"Autoload 5m", tmStart:"Start", tmDef:"Raffinerie", tmPh:"CRU-L1 · Quantainium", tCmat:"SC 5.0 CMAT (~82 % Verlust):",
@@ -1062,7 +1062,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       nextStop:"Current target", buy:"Buy", sell:"Sell",
       unlocked:"Unlocked", rampOpen:"Ramp open", engOn:"Engines on", cruise:"Cruise", vtol:"VTOL", prox:"Prox warn",
       waitTel:"Waiting for Star Citizen telemetry",
-      sent:"Command sent", err:"Connection error",
+      sent:"Command sent", err:"Connection error", badTok:"Invalid token",
       crashTitle:"DO NOT CLAIM!", crashDesc:"Abrupt disconnect with cargo detected. Wait for shard recovery first.", crashDescLoc:"{ship} @ {loc}: Disconnect with cargo detected. Do not claim immediately, wait for shard recovery.", crashAck:"Got it",
       lossBug:"Loss Bug", lossCrash:"Loss Crash", lossPir:"Loss Pirate",
       auto5:"Autoload 5m", tmStart:"Start", tmDef:"Refinery", tmPh:"CRU-L1 · Quantainium", tCmat:"SC 5.0 CMAT (~82% loss):",
@@ -1093,7 +1093,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       nextStop:"Cible actuelle", buy:"Achat", sell:"Vente",
       unlocked:"Déverrouillé", rampOpen:"Rampe ouverte", engOn:"Moteurs actifs", cruise:"Cruise", vtol:"VTOL", prox:"Alerte prox",
       waitTel:"En attente de télémétrie Star Citizen",
-      sent:"Commande envoyée", err:"Erreur réseau",
+      sent:"Commande envoyée", err:"Erreur réseau", badTok:"Jeton invalide",
       crashTitle:"DO NOT CLAIM!", crashDesc:"Déconnexion brutale avec fret détectée. Attends la récupération du shard.", crashDescLoc:"{ship} @ {loc} : Déconnexion avec fret. Ne réclame pas tout de suite, attends la récupération du shard.", crashAck:"Compris",
       lossBug:"Perte Bug", lossCrash:"Perte Crash", lossPir:"Perte Pirate",
       auto5:"Autoload 5m", tmStart:"Démarrer", tmDef:"Raffinerie", tmPh:"CRU-L1 · Quantainium", tCmat:"SC 5.0 CMAT (~82 % perte) :",
@@ -1189,13 +1189,33 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
   const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 
   // Token handling (fragment #t=... keeps token out of HTTP request lines)
+  function extractToken(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const m = /#(?:[^&]*&)?t=([^&\s#]+)/i.exec(s);
+    if (m) {
+      try { return decodeURIComponent(m[1]).trim(); } catch { return m[1].trim(); }
+    }
+    return s;
+  }
   const hs = new URLSearchParams((location.hash || "").replace(/^#/, ""));
-  const urlTok = hs.get("t") || "";
+  const urlTok = (hs.get("t") || "").trim();
   let token = urlTok || lsGet("cd_deck_tok", "");
+  let manualTokSubmit = false;
   if (urlTok) {
     lsSet("cd_deck_tok", token);
     try { history.replaceState(null, "", location.pathname); } catch {}
   }
+  window.addEventListener("hashchange", () => {
+    const nhs = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+    const nextTok = (nhs.get("t") || "").trim();
+    if (!nextTok) return;
+    token = nextTok;
+    lsSet("cd_deck_tok", token);
+    try { history.replaceState(null, "", location.pathname); } catch {}
+    $("authGate").classList.remove("show");
+    pollNow();
+  });
 
   const _htmlCache = new Map();
   function setHtml(id, html) {
@@ -2694,8 +2714,9 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       lastNavAt = curAt;
     }
     if (!loadStageManual) {
-      // Demo maps & non-nav hosts (e.g. Windows without nav) default to full; live Linux nav starts empty until Stop 0 arrival or departure
-      const hasLoadedCargo = isDemo || !state || !nav || ((Number(nav.target_idx) || 0) > 0) || !!nav.at_final || wasAtStart;
+      // Demo maps & non-telemetry/non-nav hosts default to full; live telemetry nav starts empty until Stop 0 arrival or departure
+      const telLive = !!(state && state.tel && state.tel.connected);
+      const hasLoadedCargo = isDemo || !state || !telLive || !nav || ((Number(nav.target_idx) || 0) > 0) || !!nav.at_final || wasAtStart;
       loadStage = hasLoadedCargo ? maxStage : 0;
     }
     loadStage = Math.max(0, Math.min(maxStage, loadStage));
@@ -3086,14 +3107,17 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
 
     // Session Ledger
     const led = s.ledger || {}, net = Number(led.netUec) || 0;
-    $("ledNet").textContent = `${net >= 0 ? "+" : ""}${fmtK(net)} aUEC`;
-    $("ledNet").style.color = net >= 0 ? "var(--good)" : "var(--bad)";
+    $("ledNet").textContent = `${net > 0 ? "+" : ""}${fmtK(net)} aUEC`;
+    $("ledNet").style.color = net > 0 ? "var(--good)" : (net < 0 ? "var(--bad)" : "var(--muted)");
     $("ledPerH").textContent = led.perHour ? `${fmtK(led.perHour)}/h` : "-";
     $("ledRuns").textContent = `${led.runs || 0} / ${led.losses || 0}`;
     const evs = Array.isArray(led.events) ? led.events : [];
-    setHtml("ledgerList", evs.slice(0, 6).map(e =>
-      `<div class="row"><div class="row-l"><b>${esc(e.label || e.kind)}</b><small>${esc(e.time || "")} ${esc(e.loc || "")}</small></div><b class="mono" style="color:${(e.delta||0)>=0?"var(--good)":"var(--bad)"}">${(e.delta||0)>=0?"+":""}${fmtK(e.delta||0)}</b></div>`
-    ).join(""));
+    setHtml("ledgerList", evs.slice(0, 6).map(e => {
+      const d = Number(e.delta) || 0;
+      const col = d > 0 ? "var(--good)" : (d < 0 ? "var(--bad)" : "var(--muted)");
+      const txt = `${d > 0 ? "+" : ""}${fmtK(d)}`;
+      return `<div class="row"><div class="row-l"><b>${esc(e.label || e.kind)}</b><small>${esc(e.time || "")} ${esc(e.loc || "")}</small></div><b class="mono" style="color:${col}">${txt}</b></div>`;
+    }).join(""));
 
     // Parked Ships
     const locs = Array.isArray(s.shipLocs) ? s.shipLocs : [];
@@ -3119,7 +3143,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
         headers: { "Content-Type": "application/json", "X-Deck-Token": token },
         body: JSON.stringify(Object.assign({ cmd }, extra || {}))
       });
-      if (r.status === 401) { $("authGate").classList.add("show"); return; }
+      if (r.status === 401) { $("authGate").classList.add("show"); toast(T("badTok")); return; }
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { toast((d && (d.error || d.msg)) || T("err")); return; }
       toast((d && d.msg) || T("sent"));
@@ -3141,11 +3165,18 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       if (ctrl) opts.signal = ctrl.signal;
       const r = await fetch("/api/deck/state", opts);
       if (seq !== pollSeq) return;
-      if (r.status === 401) { $("authGate").classList.add("show"); return; }
+      if (r.status === 401) {
+        const wasManual = manualTokSubmit;
+        manualTokSubmit = false;
+        $("authGate").classList.add("show");
+        if (wasManual || token) toast(T("badTok"));
+        return;
+      }
       if (!r.ok) throw new Error("http");
       const d = await r.json();
       if (seq !== pollSeq) return;
       failCnt = 0;
+      manualTokSubmit = false;
       $("authGate").classList.remove("show");
       renderState(d);
     } catch {
@@ -3177,9 +3208,12 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     if (!oledOn) { for (const el of oledTargets()) { el.classList.remove("oled-dim"); el.style.transform = ""; } }
   });
   $("btnTokGo").addEventListener("click", () => {
-    token = $("tokIn").value.trim();
-    if (!token) return;
+    const nextTok = extractToken($("tokIn").value);
+    if (!nextTok) return;
+    token = nextTok;
+    $("tokIn").value = token;
     lsSet("cd_deck_tok", token);
+    manualTokSubmit = true;
     $("authGate").classList.remove("show");
     pollNow();
   });

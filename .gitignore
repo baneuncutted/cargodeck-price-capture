@@ -1,4 +1,6 @@
 bin/
 obj/
 out/
+target/
+crates/cd-ocr/vendor/
 __pycache__/

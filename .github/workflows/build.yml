@@ -2,22 +2,9 @@ name: App bauen
 
 on:
   push:
-    branches: [main]
-    paths:
-      - '*.cs'
-      - 'CargoDeckScanner.csproj'
-      - 'deck-ui.html'
-      - 'fonts/**'
-      - 'Package/AppxManifest.xml'
-      - '.github/workflows/build.yml'
+    branches: [main, v2-rust]
   pull_request:
-    paths:
-      - '*.cs'
-      - 'CargoDeckScanner.csproj'
-      - 'deck-ui.html'
-      - 'fonts/**'
-      - 'Package/AppxManifest.xml'
-      - '.github/workflows/build.yml'
+    branches: [main, v2-rust]
   release:
     types: [published]
   workflow_dispatch:
@@ -29,41 +16,113 @@ jobs:
   verify:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: 8.0.x
-      - name: Kompilieren prüfen
-        run: dotnet build CargoDeckScanner.csproj -c Release --no-self-contained -p:PublishSingleFile=false -p:EnableCompressionInSingleFile=false
+          components: clippy
+      - name: Windows SDK (rc.exe) in PATH einbinden
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object {
+              $verName = Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf
+              try { [version]$verName } catch { [version]"0.0.0.0" }
+            } -Descending |
+            Select-Object -First 1
+          if (-not $sdkRc) { Write-Error "Windows SDK x64 rc.exe nicht gefunden"; exit 1 }
+          $sdkRc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Windows SDK PATH: $($sdkRc.DirectoryName)"
+      - name: Clippy prüfen
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests ausführen
+        run: cargo test --workspace
 
   build:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
     runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      ORT_VERSION: "1.20.1"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
-      - name: Bauen
+      - name: Version gegen Release-Tag prüfen
+        if: github.event_name == 'release'
         shell: pwsh
         env:
           TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
-          $tag = $env:TAG_NAME
-          if ($tag -match '(\d+\.\d+\.\d+)') {
-            $ver = $Matches[1]
-            dotnet publish CargoDeckScanner.csproj -c Release -o out -p:Version=$ver
-          } else {
-            dotnet publish CargoDeckScanner.csproj -c Release -o out
+          $ErrorActionPreference = 'Stop'
+          $tagVer = $env:TAG_NAME -replace '^v', ''
+          $toml = Get-Content Cargo.toml -Raw -Encoding UTF8
+          if ($toml -notmatch '(?ms)\[workspace\.package\][^\[]*?version\s*=\s*"([^"]+)"') {
+            Write-Error "Konnte [workspace.package] version in Cargo.toml nicht lesen"
+            exit 1
           }
+          $cargoVer = $Matches[1]
+          if ($cargoVer -ne $tagVer) {
+            Write-Error "Version-Mismatch: Cargo.toml hat '$cargoVer', Release-Tag '$($env:TAG_NAME)' erwartet '$tagVer'."
+            exit 1
+          }
+          Write-Host "Version OK: Cargo.toml $cargoVer == Tag $($env:TAG_NAME)"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Windows SDK (rc.exe) in PATH einbinden
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object {
+              $verName = Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf
+              try { [version]$verName } catch { [version]"0.0.0.0" }
+            } -Descending |
+            Select-Object -First 1
+          if (-not $sdkRc) { Write-Error "Windows SDK x64 rc.exe nicht gefunden"; exit 1 }
+          $sdkRc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Windows SDK PATH: $($sdkRc.DirectoryName)"
+      - name: ONNX Runtime laden
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$($env:ORT_VERSION)/onnxruntime-win-x64-$($env:ORT_VERSION).zip"
+          New-Item -ItemType Directory -Force ort-tmp, crates/cd-ocr/vendor | Out-Null
+          Invoke-WebRequest -Uri $ortUrl -OutFile ort-tmp/ort.zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          Expand-Archive -Path ort-tmp/ort.zip -DestinationPath ort-tmp/ext -Force
+          $ortDll = Get-ChildItem ort-tmp/ext -Recurse -File -Filter 'onnxruntime.dll' | Select-Object -First 1
+          if (-not $ortDll) { Write-Error "onnxruntime.dll nicht im ONNX-Runtime-Archiv gefunden"; exit 1 }
+          Copy-Item $ortDll.FullName crates/cd-ocr/vendor/onnxruntime.dll -Force
+      - name: Bauen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --bin cargodeck-capture --features cd-ocr/embed-win-ort
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/cargodeck-capture.exe out/CargoDeckPriceCapture.exe -Force
+      - name: ZIP packen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force stage/ocr | Out-Null
+          Copy-Item out/CargoDeckPriceCapture.exe stage/CargoDeckPriceCapture.exe -Force
+          $lic = Join-Path 'ocr' 'LICENSES.txt'
+          if (-not (Test-Path $lic)) { Write-Error "Fehlt: $lic"; exit 1 }
+          Copy-Item $lic (Join-Path 'stage/ocr' 'LICENSES.txt') -Force
+          Compress-Archive -Path stage/* -DestinationPath out/CargoDeckPriceCapture-win-x64.zip -Force
+          Remove-Item -Recurse -Force ort-tmp, stage, crates/cd-ocr/vendor
       - name: Prüfsumme
         shell: pwsh
         run: |
-          "$((Get-FileHash out/CargoDeckPriceCapture.exe -Algorithm SHA256).Hash)  CargoDeckPriceCapture.exe" | Out-File out/SHA256.txt -Encoding ascii
+          $ErrorActionPreference = 'Stop'
+          @(
+            "$((Get-FileHash out/CargoDeckPriceCapture.exe -Algorithm SHA256).Hash)  CargoDeckPriceCapture.exe"
+            "$((Get-FileHash out/CargoDeckPriceCapture-win-x64.zip -Algorithm SHA256).Hash)  CargoDeckPriceCapture-win-x64.zip"
+          ) | Out-File out/SHA256.txt -Encoding ascii
+          Get-Content out/SHA256.txt
       - name: Als Download speichern
         uses: actions/upload-artifact@v4
         with:
@@ -75,4 +134,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.event.release.tag_name }}
-        run: gh release upload $env:TAG_NAME out/CargoDeckPriceCapture.exe out/SHA256.txt --clobber
+        run: |
+          gh release upload $env:TAG_NAME out/CargoDeckPriceCapture.exe out/SHA256.txt out/CargoDeckPriceCapture-win-x64.zip --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

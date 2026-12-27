@@ -35,8 +35,10 @@ run_as_user(){
   fi
 }
 
-pkill -u "$TARGET_UID" -f "python.*/cargodeck-scanner\.py" 2>/dev/null || true
-pkill -u "$TARGET_UID" -f "^[^ ]*cargodeck-scanner\.py" 2>/dev/null || true
+pkill -u "$TARGET_UID" -f '^([^ ]*/)?python[0-9.]* .*cargodeck-scanner\.py' 2>/dev/null || true
+pkill -u "$TARGET_UID" -f '^[^ ]*cargodeck-scanner\.py' 2>/dev/null || true
+pkill -u "$TARGET_UID" -f '^([^ ]*/)?cargodeck-scanner-bin([[:space:]]|$)' 2>/dev/null || true
+pkill -u "$TARGET_UID" -f '^([^ ]*/)?cargodeck-capture([[:space:]]|$)' 2>/dev/null || true
 sleep 0.3
 
 rm -rf "$DATA_HOME/$APP" "$DATA_HOME/$APP.new" "$DATA_HOME/$APP.old" \
@@ -51,6 +53,7 @@ rm -rf "$DATA_HOME/$APP" "$DATA_HOME/$APP.new" "$DATA_HOME/$APP.old" \
        "/run/user/$TARGET_UID/cargodeck-sounds" \
        "/run/user/$TARGET_UID/cargodeck" \
        "/tmp/$APP-$TARGET_UID.sock" \
+       "/tmp/$APP-$TARGET_UID" \
        "/tmp/cargodeck-sounds-$TARGET_UID" \
        "/tmp/cargodeck-$TARGET_UID"
 rm -f "/run/user/$TARGET_UID"/cd-kwin-*.js 2>/dev/null || true

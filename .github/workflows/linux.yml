@@ -1,54 +1,145 @@
 name: Linux Paket
 
 on:
+  push:
+    branches: [main, v2-rust]
+  pull_request:
+    branches: [main, v2-rust]
   release:
     types: [published]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  linux:
+  verify:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Dateien suchen und prüfen
-        # egal ob im Ordner linux oder beim Hochladen im Web direkt im Hauptordner gelandet
+      - name: Linux-Entwicklungsbibliotheken installieren
         run: |
-          mkdir -p out/cargodeck-price-capture-linux
-          for f in cargodeck-scanner.py install.sh uninstall.sh cargodeck-scanner.png cargodeck-scanner-36.png README-linux.md; do
-            p=$(find . -name "$f" -not -path "./out/*" -not -path "./.git/*" | head -1)
-            [ -n "$p" ] || { echo "Fehlt: $f"; exit 1; }
-            cp "$p" out/cargodeck-price-capture-linux/
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev libx11-dev libgl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy prüfen
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests ausführen
+        run: cargo test --workspace
+      - name: Linux-Skripte prüfen
+        run: |
+          python3 -m py_compile linux/v2-shim.py
+          rm -rf linux/__pycache__
+          bash -n linux/install.sh
+          bash -n linux/uninstall.sh
+
+  linux:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ORT_VERSION: "1.20.1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version gegen Release-Tag prüfen
+        if: github.event_name == 'release'
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          TAG_VER="${TAG_NAME#v}"
+          CARGO_VER="$(python3 -c 'import re; m = re.search(r"\[workspace\.package\][^\[]*?version\s*=\s*\"([^\"]+)\"", open("Cargo.toml", encoding="utf-8").read(), re.S); print(m.group(1) if m else "")')"
+          if [ -z "$CARGO_VER" ]; then
+            echo "Fehler: Konnte [workspace.package] version in Cargo.toml nicht lesen" >&2
+            exit 1
+          fi
+          if [ "$CARGO_VER" != "$TAG_VER" ]; then
+            echo "Fehler: Version-Mismatch: Cargo.toml hat '$CARGO_VER', Release-Tag '$TAG_NAME' erwartet '$TAG_VER'." >&2
+            exit 1
+          fi
+          echo "Version OK: Cargo.toml $CARGO_VER == Tag $TAG_NAME"
+      - name: Linux-Entwicklungsbibliotheken installieren
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev libx11-dev libgl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust-Release bauen
+        run: cargo build --release --bin cargodeck-capture
+      - name: ONNX Runtime laden
+        run: |
+          set -euo pipefail
+          mkdir -p ort-tmp out/cargodeck-price-capture-linux/ocr out/cargodeck-price-capture-linux/fonts
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 5 \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
+            -o ort-tmp/ort.tgz
+          tar -xzf ort-tmp/ort.tgz -C ort-tmp
+          # Dereference symlinks because both v1.14.1 and v2.0 updaters reject symlinks inside the tarball.
+          ORT_SO="$(find ort-tmp -type f -name 'libonnxruntime.so.*' | head -n 1)"
+          [ -n "$ORT_SO" ] || ORT_SO="$(find ort-tmp -name 'libonnxruntime.so' | head -n 1)"
+          [ -n "$ORT_SO" ] || { echo "Fehlt: libonnxruntime.so"; exit 1; }
+          cp -L "$ORT_SO" out/cargodeck-price-capture-linux/ocr/libonnxruntime.so
+          chmod 0755 out/cargodeck-price-capture-linux/ocr/libonnxruntime.so
+          rm -rf ort-tmp
+      - name: Dateien sammeln und prüfen
+        run: |
+          set -euo pipefail
+          PKG="out/cargodeck-price-capture-linux"
+          mkdir -p "$PKG/ocr" "$PKG/fonts"
+          [ -f target/release/cargodeck-capture ] || { echo "Fehlt: target/release/cargodeck-capture"; exit 1; }
+          cp -L target/release/cargodeck-capture "$PKG/ocr/cargodeck-scanner-bin"
+          chmod 0755 "$PKG/ocr/cargodeck-scanner-bin"
+
+          # Keep top-level cargodeck-scanner.py shim so v1.14.1 1-click updates pass its archive check and whitelist.
+          [ -f linux/v2-shim.py ] || { echo "Fehlt: linux/v2-shim.py"; exit 1; }
+          cp -L linux/v2-shim.py "$PKG/cargodeck-scanner.py"
+          chmod 0755 "$PKG/cargodeck-scanner.py"
+
+          for f in install.sh uninstall.sh cargodeck-scanner.png cargodeck-scanner-36.png README-linux.md; do
+            [ -f "linux/$f" ] || { echo "Fehlt: linux/$f"; exit 1; }
+            cp -L "linux/$f" "$PKG/$f"
           done
-          # Modelle der Texterkennung (PaddleOCR)
-          mkdir -p out/cargodeck-price-capture-linux/ocr out/cargodeck-price-capture-linux/fonts
+          [ -f LICENSE ] && cp -L LICENSE "$PKG/LICENSE"
+
           for f in det.onnx rec.onnx dict.txt LICENSES.txt; do
-            p=$(find . -name "$f" -not -path "./out/*" -not -path "./.git/*" | head -1)
-            [ -n "$p" ] || { echo "Fehlt: $f"; exit 1; }
-            cp "$p" out/cargodeck-price-capture-linux/ocr/
+            [ -f "ocr/$f" ] || { echo "Fehlt: ocr/$f"; exit 1; }
+            cp -L "ocr/$f" "$PKG/ocr/$f"
           done
-          # Schriften für das lokale Flight Deck (Inter & JetBrains Mono)
-          for f in inter-400.woff2 inter-500.woff2 inter-600.woff2 inter-700.woff2 jbmono-400.woff2 jbmono-600.woff2 OFL-Inter.txt OFL-JetBrainsMono.txt; do
-            p=$(find . -name "$f" -not -path "./out/*" -not -path "./.git/*" | head -1)
-            [ -n "$p" ] && cp "$p" out/cargodeck-price-capture-linux/fonts/ || true
-          done
-          cp LICENSE out/cargodeck-price-capture-linux/ 2>/dev/null || true
-          python3 -m py_compile out/cargodeck-price-capture-linux/cargodeck-scanner.py
-          bash -n out/cargodeck-price-capture-linux/install.sh
-          bash -n out/cargodeck-price-capture-linux/uninstall.sh
+
+          if [ -d fonts ]; then
+            find fonts -maxdepth 1 -type f -exec cp -L {} "$PKG/fonts/" \;
+          fi
+
+          python3 -m py_compile "$PKG/cargodeck-scanner.py"
+          rm -rf "$PKG/__pycache__"
+          bash -n "$PKG/install.sh"
+          bash -n "$PKG/uninstall.sh"
+
+          if [ -n "$(find "$PKG" -type l)" ]; then
+            echo "Fehler: Symlinks im Linux-Paket sind nicht erlaubt."
+            find "$PKG" -type l
+            exit 1
+          fi
       - name: Paket bauen
         run: |
-          rm -rf out/cargodeck-price-capture-linux/__pycache__
-          chmod +x out/cargodeck-price-capture-linux/*.sh out/cargodeck-price-capture-linux/cargodeck-scanner.py
+          set -euo pipefail
+          PKG="out/cargodeck-price-capture-linux"
+          chmod 0755 "$PKG"/*.sh "$PKG/cargodeck-scanner.py" "$PKG/ocr/cargodeck-scanner-bin" "$PKG/ocr/libonnxruntime.so"
           tar -C out -czf out/CargoDeckPriceCapture-linux.tar.gz cargodeck-price-capture-linux
           (cd out && sha256sum CargoDeckPriceCapture-linux.tar.gz > SHA256-linux.txt)
+          cat out/SHA256-linux.txt
       - name: Als Download speichern
         uses: actions/upload-artifact@v4
         with:
           name: CargoDeckPriceCapture-linux
-          path: out/CargoDeckPriceCapture-linux.tar.gz
+          path: |
+            out/CargoDeckPriceCapture-linux.tar.gz
+            out/SHA256-linux.txt
       - name: An das Release hängen
         if: github.event_name == 'release'
         env:

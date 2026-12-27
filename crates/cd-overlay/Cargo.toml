@@ -1,0 +1,13 @@
+[package]
+name = "cd-overlay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cd-core = { path = "../cd-core" }
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia.workspace = true
+cosmic-text.workspace = true
+wuff.workspace = true
+tracing.workspace = true

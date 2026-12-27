@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 1.14.1.0"
+        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 2.0.0.0"
         required: true
-        default: "1.14.1.0"
+        default: "2.0.0.0"
       name:
         description: "Name im Store, muss im Partner Center reserviert sein"
         required: true
@@ -32,25 +32,74 @@ permissions:
 jobs:
   msix:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      ORT_VERSION: "1.20.1"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Version prüfen
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 1.2.0.0, die letzte Zahl 0"; exit 1 }
+          $ErrorActionPreference = 'Stop'
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 2.0.0.0, die letzte Zahl 0"; exit 1 }
+          $toml = Get-Content Cargo.toml -Raw -Encoding UTF8
+          if ($toml -notmatch '(?ms)\[workspace\.package\][^\[]*?version\s*=\s*"([^"]+)"') {
+            Write-Error "Konnte [workspace.package] version in Cargo.toml nicht lesen"
+            exit 1
+          }
+          $cargoVer = $Matches[1]
+          $expectedStoreVer = "$cargoVer.0"
+          if ($env:VERSION -ne $expectedStoreVer) {
+            Write-Error "Version-Mismatch: Cargo.toml hat '$cargoVer' (erwartet Store-Version '$expectedStoreVer'), Input ist '$($env:VERSION)'."
+            exit 1
+          }
+          Write-Host "Version OK: Cargo.toml $cargoVer -> Store $($env:VERSION)"
+
+      - name: Windows SDK (rc.exe) in PATH einbinden
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object {
+              $verName = Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf
+              try { [version]$verName } catch { [version]"0.0.0.0" }
+            } -Descending |
+            Select-Object -First 1
+          if (-not $sdkRc) { Write-Error "Windows SDK x64 rc.exe nicht gefunden"; exit 1 }
+          $sdkRc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Windows SDK PATH: $($sdkRc.DirectoryName)"
 
       - name: App bauen
         shell: pwsh
-        env:
-          VERSION: ${{ inputs.version }}
-        run: dotnet publish CargoDeckScanner.csproj -c Release -o pkg -p:PublishSingleFile=false -p:SelfContained=true -p:RuntimeIdentifier=win-x64 "-p:Version=$($env:VERSION)"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --bin cargodeck-capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item target/release/cargodeck-capture.exe pkg/CargoDeckPriceCapture.exe -Force
+
+      - name: ONNX Runtime und OCR-Modelle packen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$($env:ORT_VERSION)/onnxruntime-win-x64-$($env:ORT_VERSION).zip"
+          New-Item -ItemType Directory -Force ort-tmp, pkg/ocr | Out-Null
+          Invoke-WebRequest -Uri $ortUrl -OutFile ort-tmp/ort.zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          Expand-Archive -Path ort-tmp/ort.zip -DestinationPath ort-tmp/ext -Force
+          $ortDll = Get-ChildItem ort-tmp/ext -Recurse -File -Filter 'onnxruntime.dll' | Select-Object -First 1
+          if (-not $ortDll) { Write-Error "onnxruntime.dll nicht im ONNX-Runtime-Archiv gefunden"; exit 1 }
+          Copy-Item $ortDll.FullName pkg/onnxruntime.dll -Force
+          Remove-Item -Recurse -Force ort-tmp
+          foreach ($f in @('det.onnx', 'rec.onnx', 'dict.txt', 'LICENSES.txt')) {
+            $src = Join-Path 'ocr' $f
+            if (-not (Test-Path $src)) { Write-Error "Fehlt: $src"; exit 1 }
+            Copy-Item $src (Join-Path 'pkg/ocr' $f) -Force
+          }
 
       - name: Paket vorbereiten
         shell: pwsh
@@ -58,13 +107,21 @@ jobs:
           VERSION: ${{ inputs.version }}
           APP_NAME: ${{ inputs.name }}
         run: |
-          # Logos und Manifest suchen, egal ob sie im Ordner Package, Assets oder direkt im Repo liegen
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force pkg/Assets | Out-Null
-          $logos = Get-ChildItem -Recurse -File -Include 'Square44x44Logo*.png','Square150x150Logo*.png','Wide310x150Logo*.png','StoreLogo*.png','SplashScreen*.png' | Where-Object { $_.FullName -notmatch '\\(pkg|bin|obj)\\' }
+          if (Test-Path 'Package/Assets') {
+            $logos = Get-ChildItem 'Package/Assets' -File -Filter '*.png'
+          } else {
+            $logos = Get-ChildItem -Recurse -File -Include 'Square44x44Logo*.png','Square150x150Logo*.png','Wide310x150Logo*.png','StoreLogo*.png','SplashScreen*.png' | Where-Object { $_.FullName -notmatch '\\(pkg|bin|obj|target)\\' }
+          }
           if (-not $logos) { Write-Error "Keine Logos gefunden. Bitte die PNG Dateien aus Package/Assets ins Repo hochladen."; exit 1 }
           $logos | ForEach-Object { Copy-Item $_.FullName (Join-Path 'pkg/Assets' $_.Name) -Force }
           Write-Host "Logos:" ($logos.Name -join ', ')
-          $mf = Get-ChildItem -Recurse -File -Filter AppxManifest.xml | Where-Object { $_.FullName -notmatch '\\(pkg|bin|obj)\\' } | Select-Object -First 1
+          $mf = if (Test-Path 'Package/AppxManifest.xml') {
+            Get-Item 'Package/AppxManifest.xml'
+          } else {
+            Get-ChildItem -Recurse -File -Filter AppxManifest.xml | Where-Object { $_.FullName -notmatch '\\(pkg|bin|obj|target)\\' } | Select-Object -First 1
+          }
           if (-not $mf) { Write-Error "AppxManifest.xml nicht gefunden. Bitte aus dem Ordner Package hochladen."; exit 1 }
           Write-Host "Manifest:" $mf.FullName
           $m = Get-Content $mf.FullName -Raw -Encoding UTF8
@@ -76,6 +133,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $mk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter makeappx.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $mk) { Write-Error "makeappx nicht gefunden"; exit 1 }
           & $mk.FullName pack /d pkg /p "CargoDeckPriceCapture_$($env:VERSION)_x64.msix" /o
