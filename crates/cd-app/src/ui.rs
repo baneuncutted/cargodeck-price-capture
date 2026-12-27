@@ -398,6 +398,9 @@ pub struct CargoDeckApp {
     synced_url: String,
     synced_code: String,
     synced_tel_pass: String,
+    pending_url: Option<String>,
+    pending_code: Option<String>,
+    pending_tel_pass: Option<String>,
     tel_pass_shown: bool,
     copied_deck_until: Option<Instant>,
     copied_cli_until: Option<Instant>,
@@ -435,6 +438,13 @@ impl CargoDeckApp {
         let snap = controller.snapshot();
         let pal = AppPalette::for_theme(&snap.cfg.app_theme);
         theme::apply_egui_style(&cc.egui_ctx, &pal);
+        cc.egui_ctx.send_viewport_cmd(ViewportCommand::SetTheme(
+            if pal.dark {
+                SystemTheme::Dark
+            } else {
+                SystemTheme::Light
+            },
+        ));
 
         let app_hwnd = extract_win32_hwnd(cc);
         let dwm_theme_applied = if app_hwnd != 0 {
@@ -463,6 +473,9 @@ impl CargoDeckApp {
             synced_url: snap.cfg.url.clone(),
             synced_code: snap.cfg.code.clone(),
             synced_tel_pass: snap.cfg.tel_pass.clone(),
+            pending_url: None,
+            pending_code: None,
+            pending_tel_pass: None,
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
@@ -549,14 +562,70 @@ impl CargoDeckApp {
         }
         self.recording_started_frame = false;
 
-        if let Some(outcome) = capture_hotkey_from_events(
-            slot,
-            &events,
-            mods,
-            &snap.cfg,
-            lang,
-            cfg!(windows),
-        ) {
+        // On Windows, egui-winit merges Numpad 0..9/+/-/÷ into main-row keys and drops ISO `<` (0xE2).
+        // Probe physical Numpad/ISO VKs first whenever a key press arrives so real Win32 VKs bind cleanly.
+        #[cfg(windows)]
+        let outcome = {
+            let has_key_press = events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    Event::Key {
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+            let is_esc = events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            if is_esc {
+                Some(CaptureOutcome::Cancelled)
+            } else if has_key_press {
+                if let Some(np_vk) = cd_platform::poll_pressed_numpad_or_iso_vk() {
+                    let (tok, disp) = match np_vk {
+                        0x60..=0x69 => {
+                            let d = np_vk - 0x60;
+                            (format!("num{d}"), format!("Num {d}"))
+                        }
+                        0x6A => ("num*".to_string(), "Num *".to_string()),
+                        0x6B => ("num+".to_string(), "Num +".to_string()),
+                        0x6D => ("num-".to_string(), "Num -".to_string()),
+                        0x6E => ("num.".to_string(), "Num .".to_string()),
+                        0x6F => ("num/".to_string(), "Num /".to_string()),
+                        0xE2 => ("<less>".to_string(), "<".to_string()),
+                        _ => (format!("vk_{np_vk:#x}"), format!("VK {np_vk:#04X}")),
+                    };
+                    Some(resolve_recorded_parts(
+                        slot,
+                        RecordedKey {
+                            vk: np_vk,
+                            linux_token: tok,
+                            display_name: disp,
+                        },
+                        mods,
+                        &snap.cfg,
+                        lang,
+                        true,
+                    ))
+                } else {
+                    capture_hotkey_from_events(slot, &events, mods, &snap.cfg, lang, true)
+                }
+            } else {
+                capture_hotkey_from_events(slot, &events, mods, &snap.cfg, lang, true)
+            }
+        };
+        #[cfg(not(windows))]
+        let outcome = capture_hotkey_from_events(slot, &events, mods, &snap.cfg, lang, false);
+
+        if let Some(outcome) = outcome {
             // Suppress focused-button Space/Enter activation from re-entering recording on the same frame.
             self.recording_ended_frame = true;
             match outcome {
@@ -599,18 +668,37 @@ impl CargoDeckApp {
         let btn_h = if is_overlay_slot(slot) { 28.0 } else { 30.0 };
         let is_rec = self.recording_slot == Some(slot);
         let row_w = ui.available_width().max(120.0);
-        let row_resp = ui.allocate_ui_with_layout(
-            Vec2::new(row_w, btn_h),
-            Layout::left_to_right(Align::Center),
-            |ui| {
+        let btn_lbl = if is_rec { "Esc" } else { tr(lang, "record") };
+        let badge_txt = if is_rec {
+            tr(lang, "press")
+        } else {
+            keys_text
+        };
+        let label_font = theme::resolve_medium(ui, 13.0);
+        let label_w = ui.fonts(|f| {
+            f.layout_no_wrap(label.to_string(), label_font, pal.text)
+                .rect
+                .width()
+        });
+        let badge_w = ui.fonts(|f| {
+            f.layout_no_wrap(badge_txt.to_string(), FontId::monospace(12.0), pal.text)
+                .rect
+                .width()
+        }) + 22.0;
+        let btn_w = measure_vec_btn_w(ui, BtnStyle::Small, false, btn_lbl, 60.0);
+        let need_stack = row_w < label_w + badge_w + btn_w + 20.0;
+
+        let row_resp = if need_stack {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(
                     RichText::new(label)
                         .font(theme::resolve_medium(ui, 13.0))
                         .color(pal.text),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let btn_lbl = if is_rec { "Esc" } else { tr(lang, "record") };
+                    theme::kbd_badge_h(ui, pal, badge_txt, btn_h);
                     if theme::vec_button(
                         ui,
                         pal,
@@ -629,15 +717,43 @@ impl CargoDeckApp {
                             self.start_recording(slot);
                         }
                     }
-                    let badge_txt = if is_rec {
-                        tr(lang, "press")
-                    } else {
-                        keys_text
-                    };
-                    theme::kbd_badge_h(ui, pal, badge_txt, btn_h);
                 });
-            },
-        );
+            })
+        } else {
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, btn_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .font(theme::resolve_medium(ui, 13.0))
+                            .color(pal.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if theme::vec_button(
+                            ui,
+                            pal,
+                            BtnStyle::Small,
+                            None,
+                            false,
+                            btn_lbl,
+                            Vec2::new(0.0, btn_h),
+                        )
+                        .clicked()
+                            && !self.recording_ended_frame
+                        {
+                            if is_rec {
+                                self.stop_recording();
+                            } else {
+                                self.start_recording(slot);
+                            }
+                        }
+                        theme::kbd_badge_h(ui, pal, badge_txt, btn_h);
+                    });
+                },
+            )
+        };
         if is_rec {
             self.recording_row_rect = Some(row_resp.response.rect);
         }
@@ -666,19 +782,48 @@ impl CargoDeckApp {
     }
 
     fn sync_drafts_from_cfg(&mut self, cfg: &Config) {
-        if cfg.url != self.synced_url {
+        if let Some(ref pend) = self.pending_url {
+            if cfg.url == *pend {
+                self.synced_url = cfg.url.clone();
+                self.pending_url = None;
+            } else if cfg.url != self.synced_url {
+                self.draft_url = cfg.url.clone();
+                self.synced_url = cfg.url.clone();
+                self.pending_url = None;
+            }
+        } else if cfg.url != self.synced_url {
             if self.draft_url == self.synced_url {
                 self.draft_url = cfg.url.clone();
             }
             self.synced_url = cfg.url.clone();
         }
-        if cfg.code != self.synced_code {
+
+        if let Some(ref pend) = self.pending_code {
+            if cfg.code == *pend {
+                self.synced_code = cfg.code.clone();
+                self.pending_code = None;
+            } else if cfg.code != self.synced_code {
+                self.draft_code = cfg.code.clone();
+                self.synced_code = cfg.code.clone();
+                self.pending_code = None;
+            }
+        } else if cfg.code != self.synced_code {
             if self.draft_code == self.synced_code {
                 self.draft_code = cfg.code.clone();
             }
             self.synced_code = cfg.code.clone();
         }
-        if cfg.tel_pass != self.synced_tel_pass {
+
+        if let Some(ref pend) = self.pending_tel_pass {
+            if cfg.tel_pass == *pend {
+                self.synced_tel_pass = cfg.tel_pass.clone();
+                self.pending_tel_pass = None;
+            } else if cfg.tel_pass != self.synced_tel_pass {
+                self.draft_tel_pass = cfg.tel_pass.clone();
+                self.synced_tel_pass = cfg.tel_pass.clone();
+                self.pending_tel_pass = None;
+            }
+        } else if cfg.tel_pass != self.synced_tel_pass {
             if self.draft_tel_pass == self.synced_tel_pass {
                 self.draft_tel_pass = cfg.tel_pass.clone();
             }
@@ -761,13 +906,24 @@ impl CargoDeckApp {
         if self.last_compact != Some(want_compact) {
             if want_compact {
                 self.stop_recording();
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+                    close: true,
+                    minimized: true,
+                    maximize: false,
+                });
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::from(COMPACT_SIZE)));
                 ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::from(COMPACT_SIZE)));
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::from(COMPACT_SIZE)));
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
-                ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::new(4096.0, 4096.0)));
+                ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
+                    close: true,
+                    minimized: true,
+                    maximize: true,
+                });
+                ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::INFINITY));
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::from(MIN_FULL_SIZE)));
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::from(FULL_SIZE)));
             }
@@ -792,8 +948,10 @@ impl CargoDeckApp {
             })
         });
         if let Some(image) = shot_img {
-            if let Err(e) = save_screenshot_png(out_path, &image) {
+            let exit_code = if let Err(e) = save_screenshot_png(out_path, &image) {
+                eprintln!("failed to save --ui-shot PNG {}: {e}", out_path.display());
                 tracing::error!("failed to save --ui-shot PNG {}: {e}", out_path.display());
+                1
             } else {
                 println!(
                     "UI shot saved: {}x{} -> {}",
@@ -801,10 +959,11 @@ impl CargoDeckApp {
                     image.size[1],
                     out_path.display()
                 );
-            }
+                0
+            };
             self.ui_shot_saved = true;
             self.controller.shutdown();
-            std::process::exit(0);
+            std::process::exit(exit_code);
         }
         false
     }
@@ -823,9 +982,13 @@ impl CargoDeckApp {
 
     fn commit_tel_pass(&mut self, snap: &UiSnapshot) -> bool {
         let trimmed = self.draft_tel_pass.trim().to_string();
-        if trimmed != snap.cfg.tel_pass {
+        let baseline = self
+            .pending_tel_pass
+            .as_deref()
+            .unwrap_or(&snap.cfg.tel_pass);
+        if trimmed != baseline {
             self.draft_tel_pass = trimmed.clone();
-            self.synced_tel_pass = trimmed.clone();
+            self.pending_tel_pass = Some(trimmed.clone());
             self.controller.send(UiCommand::PatchTelPass(trimmed));
             true
         } else {
@@ -835,14 +998,15 @@ impl CargoDeckApp {
 
     fn commit_code(&mut self, snap: &UiSnapshot) -> bool {
         let clean = sanitize_pair_code(&self.draft_code);
+        let baseline = self.pending_code.as_deref().unwrap_or(&snap.cfg.code);
         if !clean.is_empty() && !is_valid_pair_code(&clean) {
             // Keep draft aligned with persisted state so the paired badge never disagrees with the field.
-            self.draft_code = snap.cfg.code.clone();
+            self.draft_code = baseline.to_string();
             return false;
         }
         self.draft_code = clean.clone();
-        if clean != snap.cfg.code {
-            self.synced_code = clean.clone();
+        if clean != baseline {
+            self.pending_code = Some(clean.clone());
             self.controller.send(UiCommand::PatchCode(clean));
             true
         } else {
@@ -852,9 +1016,10 @@ impl CargoDeckApp {
 
     fn commit_url(&mut self, snap: &UiSnapshot) -> bool {
         let clean = normalize_site_url(&self.draft_url);
+        let baseline = self.pending_url.as_deref().unwrap_or(&snap.cfg.url);
         self.draft_url = clean.clone();
-        if clean != snap.cfg.url {
-            self.synced_url = clean.clone();
+        if clean != baseline {
+            self.pending_url = Some(clean.clone());
             self.controller.send(UiCommand::PatchUrl(clean));
             true
         } else {
@@ -1374,7 +1539,7 @@ impl CargoDeckApp {
             let w_start = measure_vec_btn_w(ui, start_style, true, start_lbl, 134.0);
             let w_scan = measure_vec_btn_w(ui, BtnStyle::Secondary, true, scan_lbl, 144.0);
             let right_w = w_start + 14.0 + w_scan;
-            let stacked = avail_w < right_w + 260.0;
+            let stacked = avail_w < right_w + 360.0;
 
             let mut clicked_start = false;
             let mut clicked_scan = false;
@@ -1383,7 +1548,7 @@ impl CargoDeckApp {
                 ui.vertical(|ui| {
                     ui.set_width(avail_w);
                     ui.spacing_mut().item_spacing.y = 5.0;
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         theme::status_dot(ui, dot_col, 12.0);
                         ui.label(
@@ -1443,7 +1608,7 @@ impl CargoDeckApp {
                         |ui| {
                             ui.set_width(left_w);
                             ui.spacing_mut().item_spacing.y = 5.0;
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 theme::status_dot(ui, dot_col, 12.0);
                                 ui.label(
@@ -1653,6 +1818,11 @@ impl CargoDeckApp {
                     theme_lbl
                 ),
             )
+        } else if snap.ovl_test_mode {
+            (
+                tr(lang, "ovl_test_on").to_string(),
+                zone_short_label(&snap.cfg.ovl_zone, lang).to_string(),
+            )
         } else {
             (
                 tr(lang, "mod_ovl_off").to_string(),
@@ -1827,6 +1997,21 @@ impl CargoDeckApp {
                                         self.controller
                                             .send(UiCommand::SetOverlayLocked(!snap.ovl_locked));
                                     }
+                                } else if snap.ovl_test_mode
+                                    && theme::vec_button(
+                                        ui,
+                                        pal,
+                                        BtnStyle::Small,
+                                        None,
+                                        false,
+                                        tr(lang, "ovl_test_off"),
+                                        Vec2::new(0.0, 28.0),
+                                    )
+                                    .clicked()
+                                {
+                                    self.controller.send(UiCommand::ToggleOverlayTest {
+                                        kind: snap.ovl_test_kind,
+                                    });
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if theme::link_button(ui, pal, tr(lang, "mod_configure"), true)
@@ -1998,16 +2183,28 @@ impl CargoDeckApp {
                         ui.set_max_width(iw);
                         ui.spacing_mut().item_spacing.y = 8.0;
 
-                        ui.horizontal(|ui| {
-                            card_title_inline(ui, pal, tr(lang, "last_title"));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if iw < 235.0 {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                card_title_inline(ui, pal, tr(lang, "last_title"));
                                 if theme::link_button(ui, pal, tr(lang, "open_site"), false)
                                     .clicked()
                                 {
                                     self.controller.send(UiCommand::OpenWebsite);
                                 }
                             });
-                        });
+                        } else {
+                            ui.horizontal(|ui| {
+                                card_title_inline(ui, pal, tr(lang, "last_title"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::link_button(ui, pal, tr(lang, "open_site"), false)
+                                        .clicked()
+                                    {
+                                        self.controller.send(UiCommand::OpenWebsite);
+                                    }
+                                });
+                            });
+                        }
 
                         ui.add(
                             Label::new(
@@ -2074,7 +2271,10 @@ impl CargoDeckApp {
                                 } else {
                                     (tr(lang, "engine_load"), pal.muted)
                                 };
-                                theme::pill_badge(ui, pal, eng_txt, eng_col);
+                                let pill = theme::pill_badge(ui, pal, eng_txt, eng_col);
+                                if let Some(err) = snap.ocr_error.as_non_empty() {
+                                    pill.on_hover_text(err);
+                                }
                             });
                         });
 
@@ -2121,6 +2321,16 @@ impl CargoDeckApp {
                                                     RichText::new(ocr_line)
                                                         .font(FontId::monospace(12.0))
                                                         .color(pal.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else if let Some(err) = snap.ocr_error.as_non_empty() {
+                                            let err_line = format!("{}  {}", self.boot_time, err);
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(err_line)
+                                                        .font(FontId::monospace(12.0))
+                                                        .color(pal.bad),
                                                 )
                                                 .wrap(),
                                             );
@@ -2281,7 +2491,7 @@ impl CargoDeckApp {
                         ("dark", tr(lang, "ovl_dark")),
                         ("light", tr(lang, "ovl_light")),
                     ];
-                    let theme_changed = if theme_avail_w < 275.0 {
+                    let theme_changed = if theme_avail_w < 305.0 {
                         let mut changed = false;
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
@@ -2432,18 +2642,42 @@ impl CargoDeckApp {
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    ui.horizontal(|ui| {
+                    let prev_w = ui.available_width().max(180.0);
+                    let show_reset = snap.cfg.ovl_zone == "custom" || snap.cfg.ovl_x.is_some();
+                    let test_lbl = tr(
+                        lang,
+                        if snap.ovl_test_mode {
+                            "ovl_test_off"
+                        } else {
+                            "ovl_test_on"
+                        },
+                    );
+                    let prev_title_font = ui_semibold(ui, 14.0);
+                    let prev_title_w = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            tr(lang, "ovl_prev_card").to_string(),
+                            prev_title_font,
+                            pal.text,
+                        )
+                        .rect
+                        .width()
+                    });
+                    let test_btn_w = measure_vec_btn_w(ui, BtnStyle::Small, false, test_lbl, 80.0);
+                    let reset_btn_w = if show_reset {
+                        measure_vec_btn_w(
+                            ui,
+                            BtnStyle::Small,
+                            false,
+                            tr(lang, "ov_pos_reset"),
+                            56.0,
+                        ) + 6.0
+                    } else {
+                        0.0
+                    };
+                    if prev_w < prev_title_w + test_btn_w + reset_btn_w + 16.0 {
                         card_title_inline(ui, pal, tr(lang, "ovl_prev_card"));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let test_lbl = tr(
-                                lang,
-                                if snap.ovl_test_mode {
-                                    "ovl_test_off"
-                                } else {
-                                    "ovl_test_on"
-                                },
-                            );
                             if theme::vec_button(
                                 ui,
                                 pal,
@@ -2458,8 +2692,7 @@ impl CargoDeckApp {
                                 let kind = self.selected_ovl_test_kind();
                                 self.controller.send(UiCommand::ToggleOverlayTest { kind });
                             }
-
-                            if (snap.cfg.ovl_zone == "custom" || snap.cfg.ovl_x.is_some())
+                            if show_reset
                                 && theme::vec_button(
                                     ui,
                                     pal,
@@ -2474,7 +2707,43 @@ impl CargoDeckApp {
                                 self.controller.send(UiCommand::ResetOverlayPosition);
                             }
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            card_title_inline(ui, pal, tr(lang, "ovl_prev_card"));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    test_lbl,
+                                    Vec2::new(0.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    let kind = self.selected_ovl_test_kind();
+                                    self.controller.send(UiCommand::ToggleOverlayTest { kind });
+                                }
+
+                                if show_reset
+                                    && theme::vec_button(
+                                        ui,
+                                        pal,
+                                        BtnStyle::Small,
+                                        None,
+                                        false,
+                                        tr(lang, "ov_pos_reset"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                {
+                                    self.controller.send(UiCommand::ResetOverlayPosition);
+                                }
+                            });
+                        });
+                    }
                     ui.add_space(2.0);
 
                     theme::overlay_preview_widget(
@@ -2806,7 +3075,10 @@ impl CargoDeckApp {
                                             .char_limit(128)
                                             .margin(Margin::symmetric(11.0, 8.0))
                                             .vertical_align(Align::Center)
-                                            .hint_text(tr(lang, "tel_pass_ph")),
+                                            .hint_text(
+                                                RichText::new(tr(lang, "tel_pass_ph"))
+                                                    .color(pal.dim),
+                                            ),
                                     );
                                     let enter = resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(Key::Enter));
@@ -3496,7 +3768,9 @@ impl CargoDeckApp {
                                         .layouter(&mut code_layouter)
                                         .margin(Margin::symmetric(12.0, 8.0))
                                         .vertical_align(Align::Center)
-                                        .hint_text("XXXX XXXX XXXX"),
+                                        .hint_text(
+                                            RichText::new("XXXX XXXX XXXX").color(pal.dim),
+                                        ),
                                 );
                                 if code_resp.changed() {
                                     self.draft_code = sanitize_pair_code(&self.draft_code);
@@ -3783,7 +4057,12 @@ impl CargoDeckApp {
                         let (dot_col, txt, txt_col) = if snap.ocr_ready {
                             (pal.good, tr(lang, "engine_paddle").to_string(), pal.good)
                         } else if let Some(err) = snap.ocr_error.as_non_empty() {
-                            (pal.bad, tf(lang, "engine_missing", &[err]), pal.bad)
+                            let detail = if err.starts_with("ONNX Runtime library not found") {
+                                tf(lang, "engine_missing", &[err])
+                            } else {
+                                tf(lang, "ocr_err", &[err])
+                            };
+                            (pal.bad, detail, pal.bad)
                         } else {
                             (pal.warn, tr(lang, "engine_load").to_string(), pal.muted)
                         };
@@ -4160,8 +4439,25 @@ impl CargoDeckApp {
                         )
                     };
 
-                    if avail_w >= btns_w + 220.0 {
-                        let left_w = (avail_w - btns_w - 12.0).max(200.0);
+                    let upd_title_font = ui_semibold(ui, 14.0);
+                    let upd_title_w = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            tr(lang, "upd_title").to_string(),
+                            upd_title_font,
+                            pal.text,
+                        )
+                        .rect
+                        .width()
+                    });
+                    let upd_badge_w = ui.fonts(|f| {
+                        f.layout_no_wrap(badge_txt.clone(), FontId::proportional(11.0), badge_col)
+                            .rect
+                            .width()
+                    }) + 22.0;
+                    let left_hdr_w = (upd_title_w + 8.0 + upd_badge_w).max(220.0);
+
+                    if avail_w >= btns_w + left_hdr_w + 16.0 {
+                        let left_w = (avail_w - btns_w - 12.0).max(left_hdr_w);
                         ui.horizontal_top(|row| {
                             row.spacing_mut().item_spacing.x = 0.0;
                             let left_resp = row.allocate_ui_with_layout(
@@ -4322,12 +4618,16 @@ impl CargoDeckApp {
                             tr(lang, "tips_title"),
                             tr(lang, "col_tips_s"),
                             |ui| {
-                                let tips = [
-                                    ("tip1_k", "tip1"),
-                                    ("tip2_k", "tip2"),
-                                    ("tip3_k", "tip3"),
-                                    ("tip4_k", "tip4"),
-                                ];
+                                let tips: &[(&str, &str)] = if cfg!(windows) {
+                                    &[("tip1_k", "tip1"), ("tip2_k", "tip2")]
+                                } else {
+                                    &[
+                                        ("tip1_k", "tip1"),
+                                        ("tip2_k", "tip2"),
+                                        ("tip3_k", "tip3"),
+                                        ("tip4_k", "tip4"),
+                                    ]
+                                };
                                 for (idx, (kk, dk)) in tips.iter().enumerate() {
                                     if idx > 0 {
                                         theme::h_divider(ui, pal);
@@ -4395,74 +4695,74 @@ impl CargoDeckApp {
                     });
                 card_frame.show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.spacing_mut().item_spacing.y = 8.0;
 
                     let (dot_col, _, _) = status_visuals(snap.status, pal, lang);
 
-                    // Top row: dot + state + subtext left, Pin + Expand top-aligned right.
+                    // Top row: dot + state title left, Pin + Expand right; subtext spans full width below.
                     let top_avail_w = ui.available_width().max(240.0);
                     let btns_w = 32.0 + 8.0 + 32.0;
                     let tx_w = (top_avail_w - btns_w - 8.0).max(120.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(tx_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(tx_w);
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(tx_w, 32.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     theme::status_dot(ui, dot_col, 12.0);
                                     ui.label(
-                                        RichText::new(truncate_chars(&snap.status_title, 20))
+                                        RichText::new(truncate_chars(&snap.status_title, 24))
                                             .font(ui_semibold(ui, 14.0))
                                             .color(pal.text),
                                     );
-                                });
-                                let mut fmt =
-                                    TextFormat::simple(FontId::proportional(12.0), pal.muted);
-                                fmt.line_height = Some(17.0);
-                                let mut job = LayoutJob::single_section(
-                                    truncate_chars(&snap.status_sub, 72),
-                                    fmt,
-                                );
-                                job.wrap.max_width = tx_w;
-                                ui.add(Label::new(job).wrap());
-                            },
-                        );
+                                },
+                            );
 
-                        let pin_tip = tr(
-                            lang,
-                            if snap.cfg.topmost {
-                                "pin_off_tip"
-                            } else {
-                                "pin_on_tip"
-                            },
-                        );
-                        if theme::header_icon_button(
-                            ui,
-                            pal,
-                            IconKind::Pin,
-                            snap.cfg.topmost,
-                            pin_tip,
-                        )
-                        .clicked()
-                        {
-                            self.controller.send(UiCommand::ToggleTopmost);
-                        }
+                            let pin_tip = tr(
+                                lang,
+                                if snap.cfg.topmost {
+                                    "pin_off_tip"
+                                } else {
+                                    "pin_on_tip"
+                                },
+                            );
+                            if theme::header_icon_button(
+                                ui,
+                                pal,
+                                IconKind::Pin,
+                                snap.cfg.topmost,
+                                pin_tip,
+                            )
+                            .clicked()
+                            {
+                                self.controller.send(UiCommand::ToggleTopmost);
+                            }
 
-                        if theme::header_icon_button(
-                            ui,
-                            pal,
-                            IconKind::Expand,
-                            false,
-                            tr(lang, "expand_tip"),
-                        )
-                        .clicked()
-                        {
-                            self.controller.send(UiCommand::ToggleCompact);
-                        }
+                            if theme::header_icon_button(
+                                ui,
+                                pal,
+                                IconKind::Expand,
+                                false,
+                                tr(lang, "expand_tip"),
+                            )
+                            .clicked()
+                            {
+                                self.controller.send(UiCommand::ToggleCompact);
+                            }
+                        });
+                        let mut fmt = TextFormat::simple(FontId::proportional(12.0), pal.muted);
+                        fmt.line_height = Some(15.0);
+                        let mut job = LayoutJob::single_section(
+                            truncate_chars(&snap.status_sub, 88),
+                            fmt,
+                        );
+                        job.wrap.max_width = top_avail_w;
+                        job.wrap.max_rows = 2;
+                        ui.add(Label::new(job).wrap());
                     });
 
                     // Action row (36px height, 8px gap).
@@ -4640,14 +4940,16 @@ impl eframe::App for CargoDeckApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_recording();
-        let snap = self.controller.snapshot();
-        if self.commit_all_drafts(&snap) {
-            // Brief window so the async command loop persists pending edits before shutdown cancels it.
-            std::thread::sleep(Duration::from_millis(30));
-        }
+        self.controller.commit_drafts_sync(
+            &self.draft_code,
+            &self.draft_url,
+            &self.draft_tel_pass,
+        );
         cd_platform::register_app_hwnd(0);
-        self.instance_guard.take();
+        // Shut down Tokio, Deck HTTP server (port 29430), tray, hotkeys, and overlay BEFORE releasing
+        // the single-instance lock so a waiting `--restart` child never races on port or file locks.
         self.controller.shutdown();
+        self.instance_guard.take();
     }
 }
 
@@ -4810,6 +5112,17 @@ fn monitor_display_label(cur: &str, monitors: &[cd_platform::MonitorInfo], lang:
     }
     for (idx, m) in monitors.iter().enumerate() {
         if m.id == cur {
+            return format!(
+                "Monitor {}: {} ({}\u{00d7}{})",
+                idx + 1,
+                m.name,
+                m.width,
+                m.height
+            );
+        }
+    }
+    if let Ok(idx) = cur.trim().parse::<usize>() {
+        if let Some(m) = monitors.get(idx) {
             return format!(
                 "Monitor {}: {} ({}\u{00d7}{})",
                 idx + 1,
@@ -5066,11 +5379,23 @@ fn map_umlaut_text(text: &str) -> Option<(u32, &'static str, &'static str)> {
     if chars.next().is_some() {
         return None;
     }
+    let resolve_or_linux = |key: &str, linux_vk: u32| -> Option<u32> {
+        #[cfg(windows)]
+        {
+            let _ = linux_vk;
+            cd_platform::resolve_key_vk(key)
+        }
+        #[cfg(not(windows))]
+        {
+            Some(cd_platform::resolve_key_vk(key).unwrap_or(linux_vk))
+        }
+    };
     match ch {
-        'ö' | 'Ö' => Some((cd_platform::resolve_key_vk("ö").unwrap_or(0xC0), "ö", "Ö")),
-        'ä' | 'Ä' => Some((cd_platform::resolve_key_vk("ä").unwrap_or(0xDE), "ä", "Ä")),
-        'ü' | 'Ü' => Some((cd_platform::resolve_key_vk("ü").unwrap_or(0xBA), "ü", "Ü")),
-        'ß' => Some((cd_platform::resolve_key_vk("ß").unwrap_or(0xDB), "ß", "ß")),
+        'ö' | 'Ö' => Some((resolve_or_linux("ö", 0xC0)?, "ö", "Ö")),
+        'ä' | 'Ä' => Some((resolve_or_linux("ä", 0xDE)?, "ä", "Ä")),
+        'ü' | 'Ü' => Some((resolve_or_linux("ü", 0xBA)?, "ü", "Ü")),
+        'ß' => Some((resolve_or_linux("ß", 0xDB)?, "ß", "ß")),
+        '<' => Some((cd_platform::resolve_key_vk("<").unwrap_or(0xE2), "<less>", "<")),
         _ => None,
     }
 }
@@ -5524,6 +5849,32 @@ where
     for ev in events {
         if let Event::Text(text) = ev {
             if let Some((vk, linux_token, display_name)) = map_umlaut_text(text) {
+                return Some(resolve_recorded_parts(
+                    slot,
+                    RecordedKey {
+                        vk,
+                        linux_token: linux_token.to_string(),
+                        display_name: display_name.to_string(),
+                    },
+                    current_mods,
+                    cfg,
+                    lang,
+                    is_windows,
+                ));
+            }
+        }
+    }
+
+    // egui-winit intercepts Ctrl/Cmd+C/X/V (even with Alt held) as Copy/Cut/Paste events without Event::Key.
+    if current_mods.ctrl || current_mods.command {
+        for ev in events {
+            let clipboard_key = match ev {
+                Event::Copy => Some((0x43, "c", "C")),
+                Event::Cut => Some((0x58, "x", "X")),
+                Event::Paste(_) => Some((0x56, "v", "V")),
+                _ => None,
+            };
+            if let Some((vk, linux_token, display_name)) = clipboard_key {
                 return Some(resolve_recorded_parts(
                     slot,
                     RecordedKey {
@@ -6136,6 +6487,9 @@ mod tests {
             synced_url: cfg.url.clone(),
             synced_code: cfg.code.clone(),
             synced_tel_pass: String::new(),
+            pending_url: None,
+            pending_code: None,
+            pending_tel_pass: None,
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
@@ -6199,6 +6553,9 @@ mod tests {
             synced_url: cfg.url.clone(),
             synced_code: cfg.code.clone(),
             synced_tel_pass: String::new(),
+            pending_url: None,
+            pending_code: None,
+            pending_tel_pass: None,
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
@@ -6362,6 +6719,9 @@ mod tests {
             synced_url: cfg.url.clone(),
             synced_code: cfg.code.clone(),
             synced_tel_pass: String::new(),
+            pending_url: None,
+            pending_code: None,
+            pending_tel_pass: None,
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,

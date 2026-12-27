@@ -105,7 +105,7 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
                     .ok_or_else(|| "missing <outPng> for --overlay-shot".to_string())?
                     .clone();
                 let mut mode: u8 = 0;
-                let mut theme = "dark".to_string();
+                let mut theme = launch.theme.unwrap_or_else(|| "dark".to_string());
                 let mut j = i + 2;
                 while j < args.len() {
                     match args[j].as_str() {
@@ -365,6 +365,19 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
 
     let is_shot = opts.ui_shot.is_some();
     let is_ephemeral = is_shot || opts.demo_paired;
+
+    let (instance_tx, instance_rx) = mpsc::channel();
+    // Acquire single-instance lock BEFORE reading/writing config so `--restart` never races
+    // with the exiting instance's final `on_exit()` config save.
+    let instance_guard = if is_shot {
+        None
+    } else {
+        match cd_platform::acquire_single_instance(opts.restart, instance_tx.clone()) {
+            Ok(guard) => Some(guard),
+            Err(cd_platform::InstanceExists) => return ExitCode::SUCCESS,
+        }
+    };
+
     let config_existed = Config::config_path().exists();
     let mut cfg = if opts.demo_paired {
         Config::default()
@@ -386,19 +399,6 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
     };
     let auto_start = !is_shot && (opts.run || opts.was_running || start_hidden) && cfg.is_valid_code();
 
-    let (instance_tx, instance_rx) = mpsc::channel();
-    // Skip single-instance lock during automated `--ui-shot` captures so live sessions aren't disturbed.
-    // Move the guard into `CargoDeckApp` so `on_exit()` drops it cleanly even if `eframe::run_native`
-    // exits via `std::process::exit(0)`.
-    let instance_guard = if is_shot {
-        None
-    } else {
-        match cd_platform::acquire_single_instance(opts.restart, instance_tx.clone()) {
-            Ok(guard) => Some(guard),
-            Err(cd_platform::InstanceExists) => return ExitCode::SUCCESS,
-        }
-    };
-
     let controller = controller::AppController::start_with_mode(
         cfg.clone(),
         show_news,
@@ -408,12 +408,24 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
         is_ephemeral,
     );
 
-    let init_size = if cfg.compact {
+    // Defer creating the eframe/OpenGL window while hidden in the tray so autostart uses 0% CPU,
+    // never flashes a window at login, and exits cleanly on Tray Quit or self-update.
+    if start_hidden && !controller.wait_until_show_or_quit() {
+        controller.shutdown();
+        drop(instance_guard);
+        return ExitCode::SUCCESS;
+    }
+
+    let snap_now = controller.snapshot();
+    let cur_compact = snap_now.cfg.compact;
+    let cur_topmost = snap_now.cfg.topmost;
+
+    let init_size = if cur_compact {
         ui::COMPACT_SIZE
     } else {
         ui::FULL_SIZE
     };
-    let min_size = if cfg.compact {
+    let min_size = if cur_compact {
         ui::COMPACT_SIZE
     } else {
         ui::MIN_FULL_SIZE
@@ -422,14 +434,15 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(init_size)
         .with_min_inner_size(min_size)
-        .with_resizable(!cfg.compact)
-        .with_visible(!start_hidden)
+        .with_resizable(!cur_compact)
+        .with_maximize_button(!cur_compact)
+        .with_visible(true)
         .with_app_id("io.github.baneuncutted.CargoDeckScanner");
 
-    if cfg.compact {
+    if cur_compact {
         viewport = viewport.with_max_inner_size(ui::COMPACT_SIZE);
     }
-    if cfg.topmost {
+    if cur_topmost {
         viewport = viewport.with_always_on_top();
     }
     if let Some(icon) = theme::decode_app_icon() {
@@ -452,7 +465,7 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
                 cc,
                 controller,
                 initial_page,
-                start_hidden,
+                false,
                 ui_shot,
                 instance_guard,
             )))
@@ -460,7 +473,21 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("GUI failed to start: {e}");
+            let msg = format!("SC CargoDeck Capture GUI failed to start: {e}");
+            eprintln!("{msg}");
+            let log_path = Config::data_dir().join("scanner-fehler.log");
+            if let Some(parent) = log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .and_then(|mut f| {
+                    use std::io::Write as _;
+                    writeln!(f, "[{}] {msg}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"))
+                });
+            cd_platform::show_startup_error_dialog(APP_WINDOW_TITLE, &msg);
             ExitCode::FAILURE
         }
     }

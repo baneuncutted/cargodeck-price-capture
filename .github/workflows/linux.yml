@@ -12,6 +12,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ORT_VERSION: "1.20.1"
+
 jobs:
   verify:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
@@ -28,8 +31,26 @@ jobs:
           components: clippy
       - name: Clippy prüfen
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests ausführen
-        run: cargo test --workspace
+      - name: ONNX Runtime laden
+        run: |
+          set -euo pipefail
+          mkdir -p ort-tmp
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 5 \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
+            -o ort-tmp/ort.tgz
+          tar -xzf ort-tmp/ort.tgz -C ort-tmp
+          ORT_SO="$(find ort-tmp -type f -name 'libonnxruntime.so.*' | head -n 1)"
+          [ -n "$ORT_SO" ] || ORT_SO="$(find ort-tmp -name 'libonnxruntime.so' | head -n 1)"
+          [ -n "$ORT_SO" ] || { echo "Fehlt: libonnxruntime.so" >&2; exit 1; }
+          cp -L "$ORT_SO" ort-tmp/libonnxruntime.so
+          chmod 0755 ort-tmp/libonnxruntime.so
+      - name: Tests ausführen (Live-ORT)
+        run: |
+          set -euo pipefail
+          CARGODECK_REQUIRE_LIVE_ORT=1 ORT_DYLIB_PATH="$PWD/ort-tmp/libonnxruntime.so" cargo test --workspace
+      - name: Temporäre ORT-Dateien aufräumen
+        if: always()
+        run: rm -rf ort-tmp
       - name: Linux-Skripte prüfen
         run: |
           python3 -m py_compile linux/v2-shim.py
@@ -41,10 +62,8 @@ jobs:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      ORT_VERSION: "1.20.1"
     steps:
       - uses: actions/checkout@v4
       - name: Version gegen Release-Tag prüfen
@@ -53,7 +72,7 @@ jobs:
           TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          TAG_VER="${TAG_NAME#v}"
+          TAG_VER="${TAG_NAME#[vV]}"
           CARGO_VER="$(python3 -c 'import re; m = re.search(r"\[workspace\.package\][^\[]*?version\s*=\s*\"([^\"]+)\"", open("Cargo.toml", encoding="utf-8").read(), re.S); print(m.group(1) if m else "")')"
           if [ -z "$CARGO_VER" ]; then
             echo "Fehler: Konnte [workspace.package] version in Cargo.toml nicht lesen" >&2
@@ -125,6 +144,94 @@ jobs:
             find "$PKG" -type l
             exit 1
           fi
+      - name: Live-ORT OCR Smoke-Test
+        run: |
+          set -euo pipefail
+          ABS_PKG="$(cd out/cargodeck-price-capture-linux && pwd)"
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+          mkdir -p "$SMOKE/home" "$SMOKE/xdg" "$SMOKE/work"
+
+          python3 - "$SMOKE/in.png" <<'PY'
+          import struct, sys, zlib
+          W, H = 640, 320
+          FONT = {
+              'A': [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+              'C': [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+              'E': [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+              'H': [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+              'I': [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+              'L': [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+              'N': [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+              'O': [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+              'P': [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+              'R': [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+              'S': [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+              'T': [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+              'U': [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+              'V': [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+              'Y': [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+              '0': [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+              '1': [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+              '2': [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+              '5': [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+              '7': [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+              '/': [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+              ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+          }
+          buf = bytearray([16, 22, 30] * (W * H))
+          def draw(x0, y0, scale, text, rgb):
+              cx = x0
+              r, g, b = rgb
+              for ch in text:
+                  for row, mask in enumerate(FONT.get(ch, [0] * 7)):
+                      for col in range(5):
+                          if (mask >> (4 - col)) & 1:
+                              for dy in range(scale):
+                                  py = y0 + row * scale + dy
+                                  if 0 <= py < H:
+                                      base = py * W
+                                      for dx in range(scale):
+                                          px = cx + col * scale + dx
+                                          if 0 <= px < W:
+                                              idx = (base + px) * 3
+                                              buf[idx:idx + 3] = bytes((r, g, b))
+                  cx += 6 * scale
+          draw(40, 48, 4, 'SHOP INVENTORY', (235, 240, 248))
+          draw(40, 144, 4, 'LARANITE  120 SCU', (240, 245, 250))
+          draw(40, 240, 4, '2750 / SCU', (245, 220, 120))
+          def chunk(tag, data):
+              return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)
+          raw = b''.join(b'\x00' + bytes(buf[y * W * 3:(y + 1) * W * 3]) for y in range(H))
+          png = (
+              b'\x89PNG\r\n\x1a\n'
+              + chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))
+              + chunk(b'IDAT', zlib.compress(raw, 6))
+              + chunk(b'IEND', b'')
+          )
+          with open(sys.argv[1], 'wb') as fh:
+              fh.write(png)
+          PY
+
+          (
+            cd "$SMOKE/work"
+            env -u ORT_DYLIB_PATH -u CD_OCR_DIR HOME="$SMOKE/home" XDG_DATA_HOME="$SMOKE/xdg" \
+              "$ABS_PKG/ocr/cargodeck-scanner-bin" --ocr-test "$SMOKE/in.png" "$SMOKE/out.json"
+          )
+
+          python3 - "$SMOKE/out.json" <<'PY'
+          import json, re, sys
+          with open(sys.argv[1], encoding='utf-8') as fh:
+              res = json.load(fh)
+          print('OCR JSON:', json.dumps(res, ensure_ascii=False))
+          assert res.get('ok') is True, f"OCR ok != True: {res}"
+          assert res.get('engine') == 'paddle', f"OCR engine != 'paddle': {res.get('engine')}"
+          lines = [line for p in res.get('passes', []) for line in p.get('lines', [])]
+          assert len(lines) >= 2, f"Zu wenige OCR-Zeilen erkannt: {len(lines)}"
+          joined = ' '.join(line.get('t', '') for line in lines)
+          assert re.search(r'SHOP|LARANITE|SCU', joined, re.I), f"Terminal-Wörter fehlen: {joined!r}"
+          print(f"Live-ORT OCR Smoke-Test OK: {len(lines)} Zeilen -> {joined}")
+          PY
       - name: Paket bauen
         run: |
           set -euo pipefail

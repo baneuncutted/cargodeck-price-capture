@@ -112,9 +112,9 @@ fn build_manifest_xml(maj: u16, min: u16, pat: u16) -> String {
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">
-      <dpiAware>true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
     </windowsSettings>
   </application>
 </assembly>
@@ -128,6 +128,9 @@ fn build_rc_script(ico_path: &Path, maj: u16, min: u16, pat: u16) -> String {
         // Icon ID 1 is used by both Windows Explorer and `LoadIconW(hinst, MAKEINTRESOURCEW(1))`.
         rc.push_str(&format!("1 ICON \"{}\"\n\n", format_rc_path(ico_path)));
     } else {
+        if is_release_profile() {
+            panic!("app.ico not found at {}; release Windows builds require an embedded icon", ico_path.display());
+        }
         println!(
             "cargo:warning=app.ico not found at {}; embedding manifest and VERSIONINFO without icon",
             ico_path.display()
@@ -192,6 +195,9 @@ fn compile_gnu_resources(rc_path: &Path, out_dir: &Path) {
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
+                if is_release_profile() {
+                    panic!("{tool} failed ({}): {}", out.status, stderr.trim());
+                }
                 println!(
                     "cargo:warning={tool} failed ({}): {}",
                     out.status,
@@ -201,12 +207,18 @@ fn compile_gnu_resources(rc_path: &Path, out_dir: &Path) {
             }
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
+                if is_release_profile() {
+                    panic!("failed to invoke {tool}: {err}");
+                }
                 println!("cargo:warning=failed to invoke {tool}: {err}");
                 return;
             }
         }
     }
 
+    if is_release_profile() {
+        panic!("windres not found; release Windows GNU builds require embedded icon, manifest, and VERSIONINFO");
+    }
     println!(
         "cargo:warning=windres not found; skipping Windows icon, manifest, and VERSIONINFO embedding"
     );

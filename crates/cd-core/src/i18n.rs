@@ -482,7 +482,7 @@ static TABLE: &[(&str, (&str, &str, &str))] = &[
     ("sec_system", ("SYSTEM", "SYSTEM", "SYSTÈME")),
     ("seconds", ("Sek.", "sec", "s")),
     ("send_fail", ("Senden fehlgeschlagen ({0})", "Sending failed ({0})", "Échec de l'envoi ({0})")),
-    ("send_fail_n", ("Senden fehlgeschlagen, ist die Adresse richtig?", "Sending failed, is the address correct?", "Échec de l'envoi, l'adresse est-elle correcteu00A0?")),
+    ("send_fail_n", ("Senden fehlgeschlagen, ist die Adresse richtig?", "Sending failed, is the address correct?", "Échec de l'envoi, l'adresse est-elle correcte\u{00A0}?")),
     ("sent_look", ("{n} Preise erkannt{st}, schau auf die Seite", "{n} prices recognized{st}, check the website", "{n} prix reconnus{st}, vérifie sur le site")),
     ("sent_ok", ("{n} Preise erkannt{st}", "{n} prices recognized{st}", "{n} prix reconnus{st}")),
     ("shot", ("Aufnahme und Bildschirm", "Capture and display", "Capture et écran")),
@@ -637,5 +637,10 @@ mod tests {
             let n_with_st = tf(lang, "rows_notify", &["5", " · Area18"]);
             assert!(!n_with_st.contains("  "), "double space in rows_notify ({lang:?}): {n_with_st:?}");
         }
+        assert_eq!(
+            t(Lang::Fr, "send_fail_n"),
+            "Échec de l'envoi, l'adresse est-elle correcte\u{00A0}?"
+        );
+        assert!(!t(Lang::Fr, "send_fail_n").contains("u00A0"));
     }
 }

@@ -313,7 +313,11 @@ pub fn list_capture_backends() -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        vec!["gdi".to_string()]
+        vec![
+            "auto".to_string(),
+            "printwindow".to_string(),
+            "gdi".to_string(),
+        ]
     }
 }
 
@@ -500,8 +504,73 @@ pub fn resolve_key_vk(key: &str) -> Option<u32> {
     }
 }
 
+pub fn poll_pressed_numpad_or_iso_vk() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows::poll_pressed_numpad_or_iso_vk()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn vk_char_label(vk: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::vk_char_label(vk)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        None
+    }
+}
+
+pub fn has_german_umlaut_layout() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::has_german_umlaut_layout()
+    }
+    #[cfg(windows)]
+    {
+        windows::resolve_key_vk("ö").is_some()
+    }
+}
+
+pub fn show_startup_error_dialog(title: &str, msg: &str) {
+    #[cfg(windows)]
+    {
+        windows::show_startup_error_dialog(title, msg);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, msg);
+    }
+}
+
+fn overlay_monitor_extent(m: &MonitorInfo) -> (i32, i32) {
+    #[cfg(target_os = "linux")]
+    {
+        let scale = if m.scale.is_finite() && m.scale > 0.1 {
+            f64::from(m.scale)
+        } else {
+            1.0
+        };
+        let w = (f64::from(m.width) / scale).round().max(1.0) as i32;
+        let h = (f64::from(m.height) / scale).round().max(1.0) as i32;
+        (w, h)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let w = i32::try_from(m.width).unwrap_or(i32::MAX).max(1);
+        let h = i32::try_from(m.height).unwrap_or(i32::MAX).max(1);
+        (w, h)
+    }
+}
+
 /// Resolves the overlay's host monitor consistently across render scaling and window placement.
-/// Priority: custom `(cx + 20, cy + 20)` hit -> explicit `monitor` (id/name or 1-based index)
+/// Priority: custom `(cx + 20, cy + 20)` nearest monitor -> explicit `monitor` (id/name or 0-based index)
 /// -> detected Star Citizen monitor -> primary -> first.
 pub fn resolve_overlay_monitor(
     monitors: &[MonitorInfo],
@@ -517,15 +586,29 @@ pub fn resolve_overlay_monitor(
 
     if zone.trim().eq_ignore_ascii_case("custom") {
         if let (Some(cx), Some(cy)) = (custom_x, custom_y) {
-            let probe_x = cx.saturating_add(20);
-            let probe_y = cy.saturating_add(20);
-            if let Some(m) = monitors.iter().find(|m| {
-                let w = i32::try_from(m.width).unwrap_or(i32::MAX);
-                let h = i32::try_from(m.height).unwrap_or(i32::MAX);
-                probe_x >= m.x
-                    && probe_x < m.x.saturating_add(w)
-                    && probe_y >= m.y
-                    && probe_y < m.y.saturating_add(h)
+            let probe_x = i64::from(cx) + 20;
+            let probe_y = i64::from(cy) + 20;
+            if let Some(m) = monitors.iter().min_by_key(|m| {
+                let (w, h) = overlay_monitor_extent(m);
+                let x0 = i64::from(m.x);
+                let y0 = i64::from(m.y);
+                let x1 = x0 + i64::from(w) - 1;
+                let y1 = y0 + i64::from(h) - 1;
+                let dx = if probe_x < x0 {
+                    x0 - probe_x
+                } else if probe_x > x1 {
+                    probe_x - x1
+                } else {
+                    0
+                };
+                let dy = if probe_y < y0 {
+                    y0 - probe_y
+                } else if probe_y > y1 {
+                    probe_y - y1
+                } else {
+                    0
+                };
+                dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
             }) {
                 return Some(m.clone());
             }
@@ -541,7 +624,7 @@ pub fn resolve_overlay_monitor(
             return Some(m.clone());
         }
         if let Ok(idx) = pref.parse::<usize>() {
-            if let Some(m) = idx.checked_sub(1).and_then(|i| monitors.get(i)) {
+            if let Some(m) = monitors.get(idx) {
                 return Some(m.clone());
             }
         }
@@ -660,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_overlay_monitor_handles_custom_explicit_1based_sc_and_fallbacks() {
+    fn resolve_overlay_monitor_handles_custom_explicit_0based_sc_and_fallbacks() {
         let mons = sample_monitors();
 
         // Empty list yields None.
@@ -678,6 +761,18 @@ mod tests {
         .expect("custom monitor");
         assert_eq!(custom.id, r"\\.\DISPLAY2");
         assert_eq!(custom.scale, 1.5);
+
+        // Slight bezel overhang past DISPLAY2 clamps to nearest secondary monitor instead of Primary.
+        let overhang = resolve_overlay_monitor(
+            &mons,
+            "custom",
+            "auto",
+            Some(4600),
+            Some(100),
+            None,
+        )
+        .expect("bezel overhang nearest monitor");
+        assert_eq!(overhang.id, r"\\.\DISPLAY2");
 
         // Explicit monitor matched case-insensitively by id or name.
         let by_id = resolve_overlay_monitor(
@@ -702,22 +797,22 @@ mod tests {
         .expect("name match");
         assert_eq!(by_name.id, r"\\.\DISPLAY2");
 
-        // 1-based numeric index: "1" -> DISPLAY1, "2" -> DISPLAY2, "0"/"9" fall back.
+        // 0-based legacy v1.14 numeric index: "0" -> DISPLAY1, "1" -> DISPLAY2, out-of-range falls back.
         assert_eq!(
-            resolve_overlay_monitor(&mons, "mid_right", "1", None, None, None)
-                .expect("1-based first")
+            resolve_overlay_monitor(&mons, "mid_right", "0", None, None, None)
+                .expect("0-based first")
                 .id,
             r"\\.\DISPLAY1"
         );
         assert_eq!(
-            resolve_overlay_monitor(&mons, "mid_right", "2", None, None, None)
-                .expect("1-based second")
+            resolve_overlay_monitor(&mons, "mid_right", "1", None, None, None)
+                .expect("0-based second")
                 .id,
             r"\\.\DISPLAY2"
         );
         assert_eq!(
-            resolve_overlay_monitor(&mons, "mid_right", "0", None, None, Some(r"\\.\DISPLAY2"))
-                .expect("0 falls back to sc")
+            resolve_overlay_monitor(&mons, "mid_right", "9", None, None, Some(r"\\.\DISPLAY2"))
+                .expect("out-of-range falls back to sc")
                 .id,
             r"\\.\DISPLAY2"
         );
@@ -746,5 +841,50 @@ mod tests {
                 .id,
             r"\\.\DISPLAY2"
         );
+
+        // Linux HiDPI logical extent: 2560x1440@1.5 has logical width 1707, so x=1750 is on monitor 2.
+        #[cfg(target_os = "linux")]
+        {
+            let hidpi_mons = vec![
+                MonitorInfo {
+                    id: "DP-1".to_string(),
+                    name: "DP-1".to_string(),
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    work_x: 0,
+                    work_y: 0,
+                    work_w: 2560,
+                    work_h: 1440,
+                    scale: 1.5,
+                    primary: true,
+                },
+                MonitorInfo {
+                    id: "HDMI-1".to_string(),
+                    name: "HDMI-1".to_string(),
+                    x: 1707,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    work_x: 1707,
+                    work_y: 0,
+                    work_w: 1920,
+                    work_h: 1080,
+                    scale: 1.0,
+                    primary: false,
+                },
+            ];
+            let on_second = resolve_overlay_monitor(
+                &hidpi_mons,
+                "custom",
+                "auto",
+                Some(1750),
+                Some(100),
+                None,
+            )
+            .expect("logical monitor 2");
+            assert_eq!(on_second.id, "HDMI-1");
+        }
     }
 }

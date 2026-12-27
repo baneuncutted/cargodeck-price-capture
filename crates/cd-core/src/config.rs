@@ -163,6 +163,7 @@ impl fmt::Debug for Config {
             shot,
             screen,
         } = self;
+        let code_redacted = if code.is_empty() { "" } else { "<redacted>" };
         let tel_pass_redacted = if tel_pass.is_empty() {
             ""
         } else {
@@ -170,7 +171,7 @@ impl fmt::Debug for Config {
         };
         f.debug_struct("Config")
             .field("url", url)
-            .field("code", code)
+            .field("code", &code_redacted)
             .field("mode", mode)
             .field("interval", interval)
             .field("scan_key", scan_key)
@@ -417,12 +418,12 @@ impl Config {
             c.auto_key = v;
         }
         if let Some(v) = get_i64(map, &["ScanVk", "scan_vk"]) {
-            if v > 0 {
+            if (1..=254).contains(&v) {
                 c.scan_vk = v as u32;
             }
         }
         if let Some(v) = get_i64(map, &["AutoVk", "auto_vk"]) {
-            if v > 0 {
+            if (1..=254).contains(&v) {
                 c.auto_vk = v as u32;
             }
         }
@@ -508,34 +509,46 @@ impl Config {
         if let Some(v) = get_bool(map, &["OvlExcludeCapture", "ovl_exclude_capture"]) {
             c.ovl_exclude_capture = v;
         }
+        let mut has_ovl_key_vk = false;
         if let Some(v) = get_i64(map, &["OvlKeyVk", "ovl_key_vk"]) {
-            if v > 0 {
+            if (1..=254).contains(&v) {
                 c.ovl_key_vk = v as u32;
+                has_ovl_key_vk = true;
             }
         }
+        let mut has_lock_key_vk = false;
         if let Some(v) = get_i64(map, &["LockKeyVk", "lock_key_vk"]) {
-            if v > 0 {
+            if (1..=254).contains(&v) {
                 c.lock_key_vk = v as u32;
+                has_lock_key_vk = true;
             }
         }
+        let mut has_ovl_peek_vk = false;
         if let Some(v) = get_i64(map, &["OvlPeekVk", "ovl_peek_vk"]) {
-            if v > 0 {
+            if (1..=254).contains(&v) {
                 c.ovl_peek_vk = v as u32;
+                has_ovl_peek_vk = true;
             }
         }
+        let mut has_ovl_key = false;
         if let Some(v) = get_str(map, &["ovl_key", "OvlKey"]) {
             if !v.trim().is_empty() {
                 c.ovl_key = v;
+                has_ovl_key = true;
             }
         }
+        let mut has_lock_key = false;
         if let Some(v) = get_str(map, &["lock_key", "LockKey"]) {
             if !v.trim().is_empty() {
                 c.lock_key = v;
+                has_lock_key = true;
             }
         }
+        let mut has_peek_key = false;
         if let Some(v) = get_str(map, &["peek_key", "PeekKey"]) {
             if !v.trim().is_empty() {
                 c.peek_key = v;
+                has_peek_key = true;
             }
         }
         if let Some(v) = get_bool(map, &["AudioCopilot", "audio_copilot"]) {
@@ -647,6 +660,16 @@ impl Config {
         }
 
         c.normalize();
+        // Legacy v1.14 Windows configs only store numeric VKs; clear default string names when a custom VK was loaded.
+        if has_ovl_key_vk && !has_ovl_key && c.ovl_key_vk != 0x4F {
+            c.ovl_key.clear();
+        }
+        if has_lock_key_vk && !has_lock_key && c.lock_key_vk != 0x4C {
+            c.lock_key.clear();
+        }
+        if has_ovl_peek_vk && !has_peek_key && c.ovl_peek_vk != 0x77 {
+            c.peek_key.clear();
+        }
         c
     }
 
@@ -689,26 +712,29 @@ impl Config {
         if self.deck_port < 1024 {
             self.deck_port = DEFAULT_DECK_PORT;
         }
-        // Validate Windows overlay VKs against reserved navigation keys and duplicates.
-        if self.ovl_key_vk == 0 || RESERVED_OVL_VKS.contains(&self.ovl_key_vk) {
+        // Validate Windows VKs against invalid/modifier keys, reserved navigation keys, and duplicates.
+        if !is_valid_win_vk(self.ovl_key_vk) || RESERVED_OVL_VKS.contains(&self.ovl_key_vk) {
             self.ovl_key_vk = 0x4F;
         }
-        if self.lock_key_vk == 0
+        if !is_valid_win_vk(self.lock_key_vk)
             || RESERVED_OVL_VKS.contains(&self.lock_key_vk)
             || self.lock_key_vk == self.ovl_key_vk
         {
             self.lock_key_vk = if self.ovl_key_vk == 0x4C { 0x4B } else { 0x4C };
         }
-        if self.ovl_peek_vk == 0
+        if !is_valid_win_vk(self.ovl_peek_vk)
             || self.ovl_peek_vk == self.ovl_key_vk
             || self.ovl_peek_vk == self.lock_key_vk
         {
-            self.ovl_peek_vk = 0x77;
+            self.ovl_peek_vk = [0x77, 0x76, 0x75]
+                .into_iter()
+                .find(|&vk| vk != self.ovl_key_vk && vk != self.lock_key_vk)
+                .unwrap_or(0x77);
         }
-        if self.scan_vk == 0 {
+        if !is_valid_win_vk(self.scan_vk) {
             self.scan_vk = 0x78;
         }
-        if self.auto_vk == 0 || self.auto_vk == self.scan_vk {
+        if !is_valid_win_vk(self.auto_vk) || self.auto_vk == self.scan_vk {
             self.auto_vk = if self.scan_vk == 0x79 { 0x7A } else { 0x79 };
         }
         if self.ship_locs.len() > 8 {
@@ -780,9 +806,15 @@ impl Config {
             m.insert("OvlKeyVk".into(), self.ovl_key_vk.into());
             m.insert("LockKeyVk".into(), self.lock_key_vk.into());
             m.insert("OvlPeekVk".into(), self.ovl_peek_vk.into());
-            m.insert("OvlKey".into(), self.ovl_key.clone().into());
-            m.insert("LockKey".into(), self.lock_key.clone().into());
-            m.insert("PeekKey".into(), self.peek_key.clone().into());
+            if !self.ovl_key.trim().is_empty() {
+                m.insert("OvlKey".into(), self.ovl_key.clone().into());
+            }
+            if !self.lock_key.trim().is_empty() {
+                m.insert("LockKey".into(), self.lock_key.clone().into());
+            }
+            if !self.peek_key.trim().is_empty() {
+                m.insert("PeekKey".into(), self.peek_key.clone().into());
+            }
             m.insert("AudioCopilot".into(), self.audio_copilot.into());
             m.insert("DeckOn".into(), self.deck_on.into());
             m.insert("DeckLan".into(), self.deck_lan.into());
@@ -814,6 +846,8 @@ impl Config {
                 "PendingNotes".into(),
                 serde_json::to_value(&self.pending_notes).unwrap_or(Value::Object(Map::new())),
             );
+            m.insert("Shot".into(), self.shot.clone().into());
+            m.insert("Screen".into(), self.screen.clone().into());
         } else {
             m.insert("url".into(), self.url.clone().into());
             m.insert("code".into(), self.code.clone().into());
@@ -879,6 +913,10 @@ impl Config {
         }
         Value::Object(m)
     }
+}
+
+fn is_valid_win_vk(vk: u32) -> bool {
+    (1..=254).contains(&vk) && !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
 }
 
 pub fn sanitize_pair_code(raw: &str) -> String {
@@ -995,7 +1033,36 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, path) {
+    #[cfg(windows)]
+    let rename_res = (|| -> std::io::Result<()> {
+        for attempt in 1..=5u64 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32));
+                    if !retryable {
+                        return Err(e);
+                    }
+                    if let Ok(meta) = fs::metadata(path) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            // Windows-only: clears DOS FILE_ATTRIBUTE_READONLY before atomic replace.
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(path, perms);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(attempt * 20));
+                }
+            }
+        }
+        fs::rename(&tmp, path)
+    })();
+    #[cfg(not(windows))]
+    let rename_res = fs::rename(&tmp, path);
+
+    if let Err(e) = rename_res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -1181,12 +1248,15 @@ mod tests {
     }
 
     #[test]
-    fn config_debug_redacts_tel_pass() {
+    fn config_debug_redacts_tel_pass_and_pair_code() {
         let mut cfg = Config::default();
         assert!(!format!("{cfg:?}").contains("<redacted>"));
 
+        cfg.code = "K7M9P2Q4R8T3".to_string();
         cfg.tel_pass = "top-secret-telemetry-passphrase".to_string();
         let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("code: \"<redacted>\""));
+        assert!(!dbg.contains("K7M9P2Q4R8T3"));
         assert!(dbg.contains("tel_pass: \"<redacted>\""));
         assert!(!dbg.contains("top-secret-telemetry-passphrase"));
     }
@@ -1223,6 +1293,8 @@ mod tests {
             ovl_key: "<ctrl>+<alt>+ö".to_string(),
             lock_key: "<ctrl>+<alt>+ä".to_string(),
             peek_key: "ü".to_string(),
+            shot: "dxgi".to_string(),
+            screen: "monitor-2".to_string(),
             ..Config::default()
         };
         cfg.normalize();
@@ -1235,6 +1307,8 @@ mod tests {
         assert_eq!(obj.get("OvlKeyVk").and_then(Value::as_u64), Some(0xC0));
         assert_eq!(obj.get("LockKeyVk").and_then(Value::as_u64), Some(0xDE));
         assert_eq!(obj.get("OvlPeekVk").and_then(Value::as_u64), Some(0xBA));
+        assert_eq!(obj.get("Shot").and_then(Value::as_str), Some("dxgi"));
+        assert_eq!(obj.get("Screen").and_then(Value::as_str), Some("monitor-2"));
 
         let restored = Config::from_raw_map(obj);
         assert_eq!(restored.ovl_key, "<ctrl>+<alt>+ö");
@@ -1243,8 +1317,11 @@ mod tests {
         assert_eq!(restored.ovl_key_vk, 0xC0);
         assert_eq!(restored.lock_key_vk, 0xDE);
         assert_eq!(restored.ovl_peek_vk, 0xBA);
+        assert_eq!(restored.shot, "dxgi");
+        assert_eq!(restored.screen, "monitor-2");
 
-        // Legacy v1.14.1 Windows config without OvlKey/LockKey/PeekKey strings must load cleanly
+        // Legacy v1.14.1 Windows config without OvlKey/LockKey/PeekKey strings clears mismatched defaults
+        // and omits empty key strings when re-serialized to Windows JSON.
         let legacy: Value = serde_json::json!({
             "Url": "https://sccargodeck.com",
             "OvlLocked": true,
@@ -1256,8 +1333,72 @@ mod tests {
         assert_eq!(legacy_cfg.ovl_key_vk, 0x50);
         assert_eq!(legacy_cfg.lock_key_vk, 0x4B);
         assert_eq!(legacy_cfg.ovl_peek_vk, 0x76);
-        assert_eq!(legacy_cfg.ovl_key, "<ctrl>+<alt>+o");
-        assert_eq!(legacy_cfg.lock_key, "<ctrl>+<alt>+l");
-        assert_eq!(legacy_cfg.peek_key, "<f8>");
+        assert_eq!(legacy_cfg.ovl_key, "");
+        assert_eq!(legacy_cfg.lock_key, "");
+        assert_eq!(legacy_cfg.peek_key, "");
+
+        let legacy_win = legacy_cfg.to_platform_json_for(true);
+        let legacy_obj = legacy_win.as_object().expect("legacy win json");
+        assert!(!legacy_obj.contains_key("OvlKey"));
+        assert!(!legacy_obj.contains_key("LockKey"));
+        assert!(!legacy_obj.contains_key("PeekKey"));
+
+        // Default VKs without string keys keep default labels
+        let legacy_defaults: Value = serde_json::json!({
+            "Url": "https://sccargodeck.com",
+            "OvlLocked": true,
+            "OvlKeyVk": 0x4F,
+            "LockKeyVk": 0x4C,
+            "OvlPeekVk": 0x77
+        });
+        let def_cfg = Config::from_raw_map(legacy_defaults.as_object().expect("defaults"));
+        assert_eq!(def_cfg.ovl_key, "<ctrl>+<alt>+o");
+        assert_eq!(def_cfg.lock_key, "<ctrl>+<alt>+l");
+        assert_eq!(def_cfg.peek_key, "<f8>");
+    }
+
+    #[test]
+    fn windows_vk_validation_rejects_modifiers_out_of_range_and_resolves_peek_collisions() {
+        assert!(!is_valid_win_vk(0));
+        assert!(!is_valid_win_vk(255));
+        for modifier in [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            assert!(!is_valid_win_vk(modifier), "modifier {modifier:#x} must be rejected");
+        }
+        assert!(is_valid_win_vk(0x78));
+        assert!(is_valid_win_vk(0xC0));
+
+        // Out-of-range and modifier VKs in raw JSON fall back safely to valid defaults.
+        let raw: Value = serde_json::json!({
+            "ScanVk": 0x11,
+            "AutoVk": 999,
+            "OvlKeyVk": 0xA0,
+            "LockKeyVk": 0x5B,
+            "OvlPeekVk": 0x12
+        });
+        let cfg = Config::from_raw_map(raw.as_object().expect("raw obj"));
+        assert_eq!(cfg.scan_vk, 0x78);
+        assert_eq!(cfg.auto_vk, 0x79);
+        assert_eq!(cfg.ovl_key_vk, 0x4F);
+        assert_eq!(cfg.lock_key_vk, 0x4C);
+        assert_eq!(cfg.ovl_peek_vk, 0x77);
+
+        // Collision fallback for ovl_peek_vk picks first free VK from [0x77, 0x76, 0x75].
+        let mut c1 = Config {
+            ovl_key_vk: 0x77,
+            lock_key_vk: 0x4C,
+            ovl_peek_vk: 0x77,
+            ..Config::default()
+        };
+        c1.normalize();
+        assert_eq!(c1.ovl_peek_vk, 0x76);
+
+        let mut c2 = Config {
+            ovl_key_vk: 0x77,
+            lock_key_vk: 0x76,
+            ovl_peek_vk: 0x76,
+            ..Config::default()
+        };
+        c2.normalize();
+        assert_eq!(c2.ovl_peek_vk, 0x75);
     }
 }

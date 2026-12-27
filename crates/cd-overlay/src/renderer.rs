@@ -151,6 +151,10 @@ impl OverlayRenderer {
         self.visit_tracker.update(aid, stop_name, step, tel, now_ms)
     }
 
+    pub fn want_cargo_grid(&self, snap: &OverlaySnapshot, auto_load: &AutoLoadCache) -> bool {
+        snap.want_cargo_grid_with_tracker(auto_load, Some(&self.visit_tracker))
+    }
+
     pub fn render(
         &mut self,
         snap: &OverlaySnapshot,
@@ -167,7 +171,7 @@ impl OverlayRenderer {
 
         let ph = snap.phase();
         let is_zen = snap.is_zen_with_tracker(auto_load, Some(&self.visit_tracker));
-        let want_grid = snap.want_cargo_grid_with_tracker(auto_load, Some(&self.visit_tracker));
+        let want_grid = self.want_cargo_grid(snap, auto_load);
         let want_w_logical = if is_zen {
             W_ZEN
         } else if matches!(ph, "mining" | "salvage")
@@ -230,9 +234,10 @@ impl OverlayRenderer {
 
         // Emit hit zones in rendered window-local coordinates so all platform backends
         // (Win32, Wayland, X11) hit-test accurately against raw pointer coordinates.
-        if snap.oled_shift != (0, 0) {
-            let sx = snap.oled_shift.0 as f32;
-            let sy = snap.oled_shift.1 as f32;
+        let (ox, oy) = snap.effective_oled_shift();
+        if (ox, oy) != (0, 0) {
+            let sx = ox as f32;
+            let sy = oy as f32;
             for hz in &mut hit_zones {
                 hz.x += sx;
                 hz.y += sy;
@@ -240,13 +245,19 @@ impl OverlayRenderer {
         }
         let wf_bounds = width as f32;
         let hf_bounds = height as f32;
-        hit_zones.retain(|hz| {
-            hz.w > 0.0
-                && hz.h > 0.0
-                && hz.x >= 0.0
-                && hz.y >= 0.0
-                && hz.x + hz.w <= wf_bounds
-                && hz.y + hz.h <= hf_bounds
+        hit_zones.retain_mut(|hz| {
+            if hz.w <= 0.0 || hz.h <= 0.0 {
+                return false;
+            }
+            let x0 = hz.x.max(0.0);
+            let y0 = hz.y.max(0.0);
+            let x1 = (hz.x + hz.w).min(wf_bounds);
+            let y1 = (hz.y + hz.h).min(hf_bounds);
+            hz.x = x0;
+            hz.y = y0;
+            hz.w = x1 - x0;
+            hz.h = y1 - y0;
+            hz.w > 0.0 && hz.h > 0.0
         });
 
         let rgba_premul = pixmap.take();
@@ -291,7 +302,8 @@ impl OverlayRenderer {
         let bg_a = (snap.target_bg_alpha(auto_load) * 255.0)
             .round()
             .clamp(76.0, 250.0) as u8;
-        let (sx, sy) = (snap.oled_shift.0 as f32, snap.oled_shift.1 as f32);
+        let (ox, oy) = snap.effective_oled_shift();
+        let (sx, sy) = (ox as f32, oy as f32);
 
         // True 12 px rounded layered shell (2.5 px inset when OLED pixel-shift is active)
         if let Some(pm) = pixmap.as_deref_mut() {
@@ -328,7 +340,7 @@ impl OverlayRenderer {
         let aid = json_str(act.and_then(|a| a.get("id")));
         let eff_locked = snap.eff_locked();
         let esc_drag = snap.esc_drag();
-        let want_grid = snap.want_cargo_grid_with_tracker(auto_load, Some(&self.visit_tracker));
+        let want_grid = self.want_cargo_grid(snap, auto_load);
         let is_zen = snap.is_zen_with_tracker(auto_load, Some(&self.visit_tracker));
 
         // ---- 1-Line Zen HUD (~36 px)
@@ -1000,6 +1012,37 @@ impl OverlayRenderer {
                 s(20.0),
                 TextAlign::Left,
             );
+        } else if snap.picker && snap.locked {
+            let l_lbl = t_or(lang, "ov_locked_short");
+            let lw = self.tw(l_lbl, 11.0 * k, false) + s(8.0);
+            self.txt(
+                pixmap.as_deref_mut(),
+                sx,
+                sy,
+                head,
+                13.0 * k,
+                true,
+                pal.text,
+                x,
+                y,
+                (w - lw).max(0.0),
+                s(20.0),
+                TextAlign::Left,
+            );
+            self.txt(
+                pixmap.as_deref_mut(),
+                sx,
+                sy,
+                l_lbl,
+                11.0 * k,
+                false,
+                pal.dim,
+                x,
+                y,
+                w,
+                s(20.0),
+                TextAlign::Right,
+            );
         } else {
             let mut right_used = self.lock_pill(
                 pixmap.as_deref_mut(),
@@ -1388,24 +1431,38 @@ impl OverlayRenderer {
         if snap.picker {
             let pins = snap.data.get("pins").and_then(Value::as_array);
             if pins.is_none_or(Vec::is_empty) {
-                self.txt(
+                let msg = t_or(lang, "ov_nopins");
+                let line_h = s(16.0);
+                let raw_h = self.measure_wrapped_height(msg, 12.0 * k, false, w, line_h);
+                let msg_h = (raw_h.ceil() + s(2.0)).clamp(s(20.0), s(72.0));
+                self.txt_wrapped(
                     pixmap.as_deref_mut(),
                     sx,
                     sy,
-                    t_or(lang, "ov_nopins"),
+                    msg,
                     12.0 * k,
                     false,
                     pal.muted,
                     x,
                     y,
                     w,
-                    s(20.0),
-                    TextAlign::Left,
+                    msg_h,
+                    line_h,
                 );
-                y += s(28.0);
+                y += msg_h + s(8.0);
             } else if let Some(pins) = pins {
-                let sel = snap.picker_sel.min(pins.len().min(6).saturating_sub(1));
-                for (i, pn) in pins.iter().take(6).enumerate() {
+                let total_pins = pins.len().min(6);
+                let sel = snap.picker_sel.min(total_pins.saturating_sub(1));
+                let avail_h = (max_h_eff - y - s(44.0)).max(0.0);
+                let max_vis = ((avail_h / s(58.0).max(1.0)).floor() as usize).clamp(1, 6);
+                let vis_cnt = total_pins.min(max_vis);
+                let win_start = if sel + 1 > vis_cnt {
+                    (sel + 1 - vis_cnt).min(total_pins.saturating_sub(vis_cnt))
+                } else {
+                    0
+                };
+                let win_end = (win_start + vis_cnt).min(total_pins);
+                for (i, pn) in pins.iter().enumerate().take(win_end).skip(win_start) {
                     let pid = json_str(pn.get("id"));
                     let pt_raw = json_str(pn.get("title"));
                     let pt = if pt_raw.is_empty() { "?" } else { pt_raw }
@@ -1502,10 +1559,11 @@ impl OverlayRenderer {
         } else {
             &c_leaf
         };
-        let dist_m = nav
-            .as_ref()
-            .and_then(|n| n.show_dist)
-            .or_else(|| snap.tel.as_ref().and_then(|t| t.qt_dist_m));
+        let dist_m = match nav.as_ref() {
+            Some(n) => n.show_dist,
+            None => snap.tel.as_ref().and_then(|t| t.qt_dist_m),
+        }
+        .filter(|d| d.is_finite() && *d > 0.0);
         let at_dest = nav
             .as_ref()
             .map(|n| n.at_final)
@@ -3410,7 +3468,9 @@ impl OverlayRenderer {
 
             let pos_lbl = json_str(cur_q.get("pos")).trim();
             let pw_pos = if !pos_lbl.is_empty() {
-                let pw_p = self.tw(pos_lbl, 11.0 * k, true) + s(12.0);
+                let nat_w = self.tw(pos_lbl, 11.0 * k, true) + s(12.0);
+                let max_pw = (w * 0.40).floor().max(s(20.0));
+                let pw_p = nat_w.min(max_pw);
                 let px_p = x + w - pw_p - s(8.0);
                 draw_box(
                     pixmap.as_deref_mut(),
@@ -3425,6 +3485,7 @@ impl OverlayRenderer {
                     pal.line2,
                     s(5.0),
                 );
+                let inset = if pw_p < nat_w { s(5.0) } else { 0.0 };
                 self.txt(
                     pixmap.as_deref_mut(),
                     sx,
@@ -3433,9 +3494,9 @@ impl OverlayRenderer {
                     11.0 * k,
                     true,
                     pal.text,
-                    px_p,
+                    px_p + inset,
                     y + s(4.0),
-                    pw_p,
+                    (pw_p - inset * 2.0).max(0.0),
                     s(18.0),
                     TextAlign::Center,
                 );
@@ -3472,7 +3533,7 @@ impl OverlayRenderer {
                 pal.text,
                 x + s(24.0),
                 y + s(3.0),
-                (w - s(34.0) - pw_pos).max(s(40.0)),
+                (w - s(38.0) - pw_pos).max(s(40.0)),
                 s(20.0),
                 TextAlign::Left,
             );
@@ -5870,12 +5931,13 @@ mod tests {
             .count();
         assert!(foot_red >= 15, "negative session_profit must draw red pixels in footer, got {foot_red}");
 
-        // 6. Picker clamps out-of-range picker_sel and works while locked
+        // 6. Picker clamps out-of-range picker_sel and works while locked without inverted Lock button
         let (tel_p, data_p) = sample_test_data(0);
         let pick_locked = OverlaySnapshot {
             locked: true,
             picker: true,
             picker_sel: 99,
+            zone: "custom".to_string(),
             tel: Some(tel_p),
             data: data_p,
             ..OverlaySnapshot::default()
@@ -5884,6 +5946,14 @@ mod tests {
         let out_pick = renderer.render(&pick_locked, &auto_load, 1.0, 900);
         assert_valid_render(&out_pick, 388);
         assert!(out_pick.hit_zones.iter().any(|h| h.cmd == "pick"));
+        assert!(
+            !out_pick.hit_zones.iter().any(|h| h.cmd == "lock"),
+            "locked Route Picker must not emit an inverted 'lock' HitZone"
+        );
+        assert!(
+            !out_pick.hit_zones.iter().any(|h| h.cmd == "reset_pos"),
+            "locked Route Picker must not emit a 'reset_pos' HitZone"
+        );
         let pick_hz = out_pick
             .hit_zones
             .iter()
@@ -5895,5 +5965,145 @@ mod tests {
                 .is_some(),
             "Route Picker must remain clickable even when overlay is locked"
         );
+    }
+
+    #[test]
+    fn oled_shift_disabled_ignored_and_picker_empty_and_windowed_rows_and_pos_pill_regressions() {
+        let mut renderer = OverlayRenderer::new();
+        let auto_load = AutoLoadCache::default();
+
+        // 1. oled=false ignores stale oled_shift; oled=true clamps to [-2, 2]
+        let (tel, data) = sample_test_data(0);
+        let base = OverlaySnapshot {
+            oled: false,
+            oled_shift: (0, 0),
+            locked: false,
+            tel: Some(tel.clone()),
+            data: data.clone(),
+            ..OverlaySnapshot::default()
+        };
+        let stale_off = OverlaySnapshot {
+            oled: false,
+            oled_shift: (9, -7),
+            ..base.clone()
+        };
+        let out_base = renderer.render(&base, &auto_load, 1.0, 900);
+        let out_stale = renderer.render(&stale_off, &auto_load, 1.0, 900);
+        assert_eq!(out_base.hit_zones, out_stale.hit_zones);
+        assert_eq!(out_base.rgba_premul, out_stale.rgba_premul);
+
+        let clamped_on = OverlaySnapshot {
+            oled: true,
+            oled_shift: (9, -7),
+            ..base.clone()
+        };
+        let exact_on = OverlaySnapshot {
+            oled: true,
+            oled_shift: (2, -2),
+            ..base.clone()
+        };
+        let out_clamped = renderer.render(&clamped_on, &auto_load, 1.0, 900);
+        let out_exact = renderer.render(&exact_on, &auto_load, 1.0, 900);
+        assert_eq!(out_clamped.hit_zones, out_exact.hit_zones);
+
+        // 2. Empty Route Picker wraps ov_nopins multi-line instead of clipping to 1 line
+        let mut empty_data = data.clone();
+        empty_data["pins"] = json!([]);
+        let empty_pick = OverlaySnapshot {
+            lang: Lang::De,
+            picker: true,
+            locked: false,
+            tel: Some(tel.clone()),
+            data: empty_data,
+            ..OverlaySnapshot::default()
+        };
+        let out_empty_pick = renderer.render(&empty_pick, &auto_load, 1.0, 900);
+        assert_valid_render(&out_empty_pick, 388);
+        assert!(
+            out_empty_pick.hit_zones.iter().any(|h| h.cmd == "picker"),
+            "empty Route Picker must retain Back button"
+        );
+        // Single-line ov_nopins was 112px (12 top + 28 header + 28 msg + 44 back);
+        // wrapped multi-line ov_nopins must grow taller than single-line layout.
+        assert!(
+            out_empty_pick.height > 112,
+            "wrapped ov_nopins should expand picker height past 112px, got {}",
+            out_empty_pick.height
+        );
+
+        // 3. Route Picker with 6 pins under tight max_h caps rows using sliding window anchored on sel
+        //    so Back button always fits and selected pin is always rendered & clickable.
+        let mut six_data = data.clone();
+        six_data["pins"] = Value::Array(
+            (1..=6)
+                .map(|i| {
+                    json!({
+                        "id": format!("pin-{i}"),
+                        "title": format!("Station {i} → Outpost {i}"),
+                        "ship": "C2 Hercules",
+                        "profit": i * 100_000,
+                        "stops": [{ "name": "A" }, { "name": "B" }]
+                    })
+                })
+                .collect(),
+        );
+        let tight_pick = OverlaySnapshot {
+            picker: true,
+            picker_sel: 5,
+            locked: false,
+            ship_bar: false,
+            tel: Some(tel.clone()),
+            data: six_data,
+            ..OverlaySnapshot::default()
+        };
+        let max_h = 260_u32;
+        let out_tight = renderer.render(&tight_pick, &auto_load, 1.0, max_h);
+        assert_valid_render(&out_tight, 388);
+        assert!(out_tight.height <= max_h);
+        let pick_ids: Vec<&str> = out_tight
+            .hit_zones
+            .iter()
+            .filter(|h| h.cmd == "pick")
+            .map(|h| h.id.as_str())
+            .collect();
+        assert!(!pick_ids.is_empty() && pick_ids.len() < 6);
+        assert!(
+            pick_ids.contains(&"pin-6"),
+            "sliding window must include selected pin-6, got {pick_ids:?}"
+        );
+        assert!(
+            out_tight.hit_zones.iter().any(|h| h.cmd == "picker"),
+            "Back button must remain present and clickable under tight max_h"
+        );
+
+        // 4. Partially clipped hit zones under tight max_h are intersected instead of dropped
+        let out_clip = renderer.render(&base, &auto_load, 1.0, 140);
+        assert_valid_render(&out_clip, 388);
+        for hz in &out_clip.hit_zones {
+            assert!(
+                hz.w > 0.0
+                    && hz.h > 0.0
+                    && hz.x >= 0.0
+                    && hz.y >= 0.0
+                    && hz.x + hz.w <= out_clip.width as f32
+                    && hz.y + hz.h <= out_clip.height as f32
+            );
+        }
+
+        // 5. 3D stage step card caps overly long `pos` pill cleanly without panic/overflow
+        let (tel_g, mut data_g) = sample_test_data(2);
+        data_g["cargoMap"]["seq"][0]["pos"] = json!("NOSE · M4 · M3 · M2 · M1 · UPPER DECK");
+        let grid_snap = OverlaySnapshot {
+            locked: false,
+            grid_manual: true,
+            grid_stage: 1,
+            grid_stage_manual: true,
+            tel: Some(tel_g),
+            data: data_g,
+            ..OverlaySnapshot::default()
+        };
+        assert!(renderer.want_cargo_grid(&grid_snap, &auto_load));
+        let out_grid = renderer.render(&grid_snap, &auto_load, 1.0, 1000);
+        assert_valid_render(&out_grid, 388);
     }
 }

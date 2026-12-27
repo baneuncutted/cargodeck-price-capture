@@ -16,27 +16,33 @@ static PRICE_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 static SUFFIX_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(\s*/\s*)[S5$][CcGgOo0][A-Za-z0-9]{0,2}").expect("valid SUFFIX_RE")
+    Regex::new(r"(?i)^(\s*/\s*)[S5$][CcGgOo0]([UuVv0l1])?").expect("valid SUFFIX_RE")
 });
 
 static UNIT_SUFFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^(\s*/\s*)[Uu][NnMmRr][Ii1l][Tt]").expect("valid UNIT_SUFFIX_RE"));
 
-static ZERO_DEC_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^0[.,][0-9]{1,4}$").expect("valid ZERO_DEC_RE"));
-
-static THOU_DEC_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[0-9]{1,3}(?:[.,' ][0-9]{3})+[.,][0-9]{1,2}$").expect("valid THOU_DEC_RE")
+static KM_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^([0-9]+(?:[.,][0-9]{1,4})?)\s*([kKmM])$").expect("valid KM_RE")
 });
 
-static THOU_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[0-9]{1,3}(?:[.,' ][0-9]{3})+$").expect("valid THOU_RE"));
+static ZERO_DEC_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^0+[.,][0-9]{1,4}$").expect("valid ZERO_DEC_RE"));
+
+static THOU_DEC_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"^[1-9][0-9]{0,2}(?:(?:,[0-9]{3})+\.[0-9]{1,2}|(?:\.[0-9]{3})+,[0-9]{1,2}|(?:'[0-9]{3})+[.,][0-9]{1,2}|(?: [0-9]{3})+[.,][0-9]{1,2})$",
+    )
+    .expect("valid THOU_DEC_RE")
+});
+
+static THOU_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^[1-9][0-9]{0,2}(?:(?:,[0-9]{3})+|(?:\.[0-9]{3})+|(?:'[0-9]{3})+|(?: [0-9]{3})+)$")
+        .expect("valid THOU_RE")
+});
 
 static DEC_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[0-9]+[.,][0-9]{1,2}$").expect("valid DEC_RE"));
-
-static LONG_DEC_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[.,][0-9]{3,}$").expect("valid LONG_DEC_RE"));
 
 static TERMINAL_WORDS_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
@@ -76,14 +82,16 @@ pub fn tidy_line(raw: &str) -> String {
             .last()
             .is_some_and(|b| matches!(b, b'k' | b'K' | b'm' | b'M'))
         {
-            let filtered: String = raw_n
-                .chars()
-                .map(|c| if c == ',' { '.' } else { c })
-                .filter(|c| c.is_ascii_digit() || matches!(c, '.' | 'k' | 'K' | 'm' | 'M'))
-                .collect();
-            strip_leading_zeros_before_digit(&filtered).to_string()
+            if let Some(km) = KM_RE.captures(raw_n) {
+                let num = km.get(1).map_or("", |m| m.as_str()).replace(',', ".");
+                let unit = km.get(2).map_or("", |m| m.as_str());
+                format!("{}{}", strip_leading_zeros_before_digit(&num), unit)
+            } else {
+                String::new()
+            }
         } else if ZERO_DEC_RE.is_match(raw_n) {
-            raw_n.replace(',', ".")
+            let dotted = raw_n.replace(',', ".");
+            strip_leading_zeros_before_digit(&dotted).to_string()
         } else if THOU_DEC_RE.is_match(raw_n) {
             let sep = raw_n.rfind(['.', ',']).unwrap_or(0);
             let int_digits: String = raw_n[..sep]
@@ -106,18 +114,32 @@ pub fn tidy_line(raw: &str) -> String {
         } else if DEC_RE.is_match(raw_n) {
             let dotted = raw_n.replace(',', ".");
             strip_leading_zeros_before_digit(&dotted).to_string()
-        } else if !raw_n.contains(' ') && !LONG_DEC_RE.is_match(raw_n) {
-            // Guard against fusing space-separated columns or stripping 3+ decimal digits.
-            let digits: String = raw_n.chars().filter(|c| c.is_ascii_digit()).collect();
-            digits.trim_start_matches('0').to_string()
+        } else if raw_n.bytes().all(|b| b.is_ascii_digit()) {
+            raw_n.trim_start_matches('0').to_string()
         } else {
             String::new()
         };
 
         if !n.is_empty() {
-            let suf1 = SUFFIX_RE.replace(suffix_raw, "${1}SCU");
-            let suf2 = UNIT_SUFFIX_RE.replace(&suf1, "${1}UNIT");
-            t = format!("{}{}{}", if had_cur { "¤" } else { "" }, n, suf2);
+            let suf = if let Some(sc) = SUFFIX_RE.captures(suffix_raw) {
+                let full = sc.get(0).expect("full match");
+                let lead = sc.get(1).map_or("", |m| m.as_str());
+                let mut replace_end = full.end();
+                if let Some(g2) = sc.get(2) {
+                    if matches!(g2.as_str(), "0" | "1")
+                        && suffix_raw
+                            .as_bytes()
+                            .get(full.end())
+                            .is_some_and(|b| b.is_ascii_digit())
+                    {
+                        replace_end = g2.start();
+                    }
+                }
+                format!("{lead}SCU{}", &suffix_raw[replace_end..])
+            } else {
+                UNIT_SUFFIX_RE.replace(suffix_raw, "${1}UNIT").into_owned()
+            };
+            t = format!("{}{}{}", if had_cur { "¤" } else { "" }, n, suf);
         }
     }
 
@@ -197,6 +219,24 @@ mod tests {
         assert_eq!(tidy_line("¤0,000,000 / SCU"), "¤0,000,000 / SCU");
         // Sub-unit zero-decimal ("0,000") matches ZeroDecRe and normalizes comma to dot.
         assert_eq!(tidy_line("¤0,000 / SCU"), "¤0.000/ SCU");
+    }
+
+    #[test]
+    fn tidy_v201_hotfix_reproducers_prevent_price_and_suffix_corruption() {
+        // Mixed separators across space-separated columns must never fuse.
+        assert_eq!(tidy_line("64 125,000 / SCU"), "64 125,000 / SCU");
+        // Mixed comma + dot with 3 trailing digits must never fuse into 1234500.
+        assert_eq!(tidy_line("¤1,234.500 / SCU"), "¤1,234.500 / SCU");
+        // Multi-zero sub-unit decimal must normalize to 0.500 rather than matching THOU_RE.
+        assert_eq!(tidy_line("¤00.500 / SCU"), "¤0.500/ SCU");
+        // Space-separated column before K-suffixed number must never fuse into 641.2K.
+        assert_eq!(tidy_line("64 1.2K / SCU"), "64 1.2K / SCU");
+        // Trailing dot after decimal must not fall into fallback digit-stripping -> 45.
+        assert_eq!(tidy_line("¤0.45. / SCU"), "¤0.45. / SCU");
+        // Adjacent trailing digits or words after SCU/SC must not be eaten by SUFFIX_RE.
+        assert_eq!(tidy_line("¤1,250 / SCU120"), "¤1250/ SCU120");
+        assert_eq!(tidy_line("¤1,250 / SC120"), "¤1250/ SCU120");
+        assert_eq!(tidy_line("¤1,250 / SCUHIGH"), "¤1250/ SCUHIGH");
     }
 
     #[test]

@@ -455,6 +455,9 @@ impl AutoLoadCache {
         let Some(tx) = data.get("tx").and_then(Value::as_array) else {
             return;
         };
+        if tx.is_empty() {
+            return;
+        }
         let mut yes = HashSet::new();
         let mut no = HashSet::new();
         let mut sys_yes = HashSet::new();
@@ -518,6 +521,10 @@ impl AutoLoadCache {
         no.retain(|k| !yes.contains(k));
         yes.retain(|k| !ambig.contains(k));
 
+        if yes.is_empty() && no.is_empty() && sys_yes.is_empty() && sys_no.is_empty() {
+            return;
+        }
+
         self.yes = yes;
         self.no = no;
         self.sys_yes = sys_yes;
@@ -556,7 +563,10 @@ impl AutoLoadCache {
         }
         let pl = place.trim();
         let norm = norm_shop_al(nm);
-        let mut sy = sys.trim().to_ascii_lowercase();
+        let mut sy = resolve_astro(sys, &[]).0.to_ascii_lowercase();
+        if sy.is_empty() && !sys.trim().is_empty() {
+            sy = sys.trim().to_ascii_lowercase();
+        }
         if sy.is_empty() {
             let comb_sys = format!("{nm} {pl}");
             if let Some(m) = LOC_PAREN_SYS_RE.captures(&comb_sys) {
@@ -583,9 +593,15 @@ impl AutoLoadCache {
                     res = Some(false);
                 }
             }
-            if res.is_none() && norm.chars().count() >= 3 && !norm.contains("gateway") {
+            if res.is_none()
+                && norm.chars().count() >= 3
+                && !norm.contains("gateway")
+                && !is_bare_body(&norm)
+                && !SC_NO_AUTOLOAD_RE.is_match(&format!("{nm} {pl}"))
+            {
                 for yn in &self.yes {
                     if yn.chars().count() >= 5
+                        && !yn.contains("gateway")
                         && (yn.contains(&norm) || norm.contains(yn.as_str()))
                     {
                         res = Some(true);
@@ -946,7 +962,7 @@ pub fn build_nav_plan(
     };
 
     let qt_dest = tel.qt_dest.trim();
-    let qt_dist = tel.qt_dist_m.filter(|d| d.is_finite());
+    let qt_dist = tel.qt_dist_m.filter(|d| d.is_finite() && *d > 0.0);
     let qt_state = if tel.qt_state.is_empty() {
         "off"
     } else {
@@ -958,7 +974,9 @@ pub fn build_nav_plan(
     let is_station_loc = SC_STATION_LOC_RE.is_match(loc_cur) && !SC_SURFACE_RE.is_match(loc_cur);
     let in_atmo = tel.in_atmo
         || (!is_station_loc
-            && tel.alt_m.is_some_and(|a| a.is_finite() && a < 22_000.0)
+            && tel.alt_m.is_some_and(|a| {
+                a.is_finite() && a < 22_000.0 && (a != 0.0 || tel.radar_alt_m.is_some())
+            })
             && in_ship);
     let need_orbit_up =
         in_ship && !is_station_loc && (in_atmo || (landed && SC_SURFACE_RE.is_match(loc_cur)));
@@ -966,7 +984,7 @@ pub fn build_nav_plan(
     let same_or_unknown_sys = cur_sys.is_empty() || dst_sys.is_empty() || cur_sys == dst_sys;
     let loc_matches_dst =
         !dst_name.is_empty() && same_or_unknown_sys && norm_loc_match(loc_cur, &dst_name);
-    let on_site_phys = !in_ship || landed;
+    let on_site_phys = landed || (!in_ship && tel.landed != Some(false));
     let at_final = !dst_name.is_empty()
         && same_or_unknown_sys
         && on_site_phys
@@ -1355,7 +1373,15 @@ pub fn pick_nav_stop_idx(
     .0;
     let sys_ok_nxt = cur_sys.is_empty() || nxt_sys.is_empty() || cur_sys == nxt_sys;
 
-    if !nxt_nm.is_empty() && !loc_cur.is_empty() && sys_ok_nxt && norm_loc_match(loc_cur, nxt_nm) {
+    let on_site_phys = tel.landed == Some(true) || (!tel.in_ship && tel.landed != Some(false));
+    if !nxt_nm.is_empty()
+        && !loc_cur.is_empty()
+        && sys_ok_nxt
+        && norm_loc_match(loc_cur, nxt_nm)
+        && !norm_loc_match(cur_nm, nxt_nm)
+        && on_site_phys
+        && visit_tracker.is_none_or(|vt| vt.has_visited_or_traded(aid, step))
+    {
         return step + 1;
     }
     if !cur_sys.is_empty()
@@ -1399,7 +1425,12 @@ pub fn update_leg_progress(
         tracker.clear();
         tracker.key = key;
     }
-    let dist = nav.show_dist.or(tel.qt_dist_m).filter(|d| d.is_finite());
+    let dist = if nav.cross_sys {
+        nav.show_dist
+    } else {
+        nav.show_dist.or(tel.qt_dist_m)
+    }
+    .filter(|d| d.is_finite() && *d > 0.0);
     let qt_st = if tel.qt_state.is_empty() {
         "off"
     } else {
@@ -2175,5 +2206,259 @@ mod tests {
         let empty_cache = AutoLoadCache::default();
         assert!(empty_cache.stop_auto_load_by_name("Port Tressler", "", "", ""));
         assert!(!empty_cache.stop_auto_load_by_name("Shubin Mining Facility SCD-1", "", "", ""));
+    }
+
+    #[test]
+    fn deep_space_omitted_or_zero_alt_does_not_climb_to_orbit() {
+        let cache = AutoLoadCache::default();
+        let stop_mt = json!({
+            "name": "Port Tressler",
+            "sys": "Stanton",
+            "sell": [{"item": "Gold"}]
+        });
+        let stop_pyro = json!({
+            "name": "Ruin Station",
+            "sys": "Pyro",
+            "sell": [{"item": "Gold"}]
+        });
+
+        // Omitted altitude (None) in deep space must NOT trigger "Climb to orbit".
+        let tel_none = TelemetryState {
+            system: "Stanton".into(),
+            loc: "Stanton System".into(),
+            in_ship: true,
+            landed: Some(false),
+            in_atmo: false,
+            alt_m: None,
+            radar_alt_m: None,
+            ..Default::default()
+        };
+        let nav_none = build_nav_plan(
+            &tel_none,
+            Some(&stop_mt),
+            "",
+            "",
+            "",
+            None,
+            &cache,
+            Lang::En,
+        );
+        assert!(!nav_none.is_climb);
+        assert_ne!(nav_none.step1, "Climb to orbit");
+        assert_ne!(nav_none.badge_mode, "atmo");
+
+        // Explicit 0.0 altitude in deep space (radar_alt_m=None) also must NOT trigger "Climb to orbit".
+        let tel_zero = TelemetryState {
+            alt_m: Some(0.0),
+            ..tel_none.clone()
+        };
+        let nav_zero = build_nav_plan(
+            &tel_zero,
+            Some(&stop_pyro),
+            "",
+            "",
+            "",
+            None,
+            &cache,
+            Lang::En,
+        );
+        assert!(!nav_zero.is_climb);
+        assert_eq!(nav_zero.step1, "Pyro Gateway");
+
+        // Sea-level 0.0 altitude WITH radar_alt_m present IS low planetary flight -> Climb to orbit.
+        let tel_surface_zero = TelemetryState {
+            alt_m: Some(0.0),
+            radar_alt_m: Some(15.0),
+            ..tel_none
+        };
+        let nav_surface = build_nav_plan(
+            &tel_surface_zero,
+            Some(&stop_mt),
+            "",
+            "",
+            "",
+            None,
+            &cache,
+            Lang::En,
+        );
+        assert!(nav_surface.is_climb);
+        assert_eq!(nav_surface.step1, "Climb to orbit");
+    }
+
+    #[test]
+    fn qt_dist_zero_does_not_trigger_false_arrival_or_progress() {
+        let cache = AutoLoadCache::default();
+        let stop_mt = json!({
+            "name": "Port Tressler",
+            "sys": "Stanton",
+            "sell": [{"item": "Gold"}]
+        });
+        let stop_pyro = json!({
+            "name": "Ruin Station",
+            "sys": "Pyro",
+            "sell": [{"item": "Gold"}]
+        });
+
+        // Same-system qt_dist_m == Some(0.0) must NOT report at_final or near_final.
+        let tel_same = TelemetryState {
+            system: "Stanton".into(),
+            loc: "Everus Harbor".into(),
+            in_ship: false,
+            qt_dest: "Port Tressler".into(),
+            qt_dist_m: Some(0.0),
+            ..Default::default()
+        };
+        let nav_same = build_nav_plan(
+            &tel_same,
+            Some(&stop_mt),
+            "",
+            "",
+            "",
+            None,
+            &cache,
+            Lang::En,
+        );
+        assert!(!nav_same.at_final);
+        assert!(!nav_same.near_final);
+        assert!(nav_same.show_dist.is_none());
+
+        // Cross-system qt_dist_m == Some(0.0) pointing at gateway must NOT report at_gw.
+        let tel_gw = TelemetryState {
+            system: "Stanton".into(),
+            loc: "Stanton System".into(),
+            in_ship: true,
+            landed: Some(false),
+            qt_dest: "Pyro Gateway".into(),
+            qt_dist_m: Some(0.0),
+            ..Default::default()
+        };
+        let nav_gw = build_nav_plan(
+            &tel_gw,
+            Some(&stop_pyro),
+            "",
+            "",
+            "",
+            None,
+            &cache,
+            Lang::En,
+        );
+        assert!(!nav_gw.at_gw);
+        assert!(!nav_gw.at_final);
+        assert!(!nav_gw.near_final);
+        assert!(nav_gw.show_dist.is_none());
+
+        // update_leg_progress must ignore cross-system tel.qt_dist_m when nav.show_dist is None.
+        let mut tracker = LegProgressTracker::default();
+        let tel_cross_other = TelemetryState {
+            in_ship: true,
+            qt_state: "off".into(),
+            qt_dist_m: Some(12_000.0),
+            ..Default::default()
+        };
+        let nav_cross = NavPlan {
+            cross_sys: true,
+            step1: "Pyro Gateway".into(),
+            show_dist: None,
+            target_idx: 1,
+            ..Default::default()
+        };
+        assert_eq!(update_leg_progress(&mut tracker, &nav_cross, &tel_cross_other), 0.0);
+        assert!(tracker.start_dist.is_none());
+    }
+
+    #[test]
+    fn standing_in_flying_ship_and_pick_nav_stop_idx_guards() {
+        let cache = AutoLoadCache::default();
+        let stops = vec![
+            json!({ "name": "Everus Harbor", "sys": "Stanton" }),
+            json!({ "name": "Port Tressler", "sys": "Stanton" }),
+        ];
+
+        // Standing up inside a flying ship (in_ship=false, landed=Some(false)) is NOT physically on site.
+        let tel_stand_fly = TelemetryState {
+            system: "Stanton".into(),
+            loc: "Port Tressler".into(),
+            in_ship: false,
+            landed: Some(false),
+            ..Default::default()
+        };
+        let nav = build_nav_plan(
+            &tel_stand_fly,
+            Some(&stops[1]),
+            "",
+            "",
+            "",
+            None,
+            &cache,
+            Lang::En,
+        );
+        assert!(!nav.at_final);
+        assert_eq!(pick_nav_stop_idx(&stops, 0, Some(&tel_stand_fly), None, "r1"), 0);
+
+        // Parked at Stop 1 before visiting/trading Stop 0 -> stay on Stop 0 when visit_tracker is present.
+        let tel_landed_1 = TelemetryState {
+            system: "Stanton".into(),
+            loc: "Port Tressler".into(),
+            in_ship: true,
+            landed: Some(true),
+            ..Default::default()
+        };
+        let mut vt = StopVisitTracker::new();
+        assert_eq!(
+            pick_nav_stop_idx(&stops, 0, Some(&tel_landed_1), Some(&vt), "r1"),
+            0
+        );
+
+        // Once Stop 0 is traded, landing at Stop 1 advances to 1.
+        vt.mark_trade_step("r1", "Everus Harbor", 0, "Everus Harbor");
+        assert_eq!(
+            pick_nav_stop_idx(&stops, 0, Some(&tel_landed_1), Some(&vt), "r1"),
+            1
+        );
+
+        // Consecutive identical stops must NOT auto-skip step 0.
+        let dup_stops = vec![
+            json!({ "name": "Port Tressler", "sys": "Stanton" }),
+            json!({ "name": "Port Tressler", "sys": "Stanton" }),
+        ];
+        vt.mark_trade_step("r-dup", "Port Tressler", 0, "Port Tressler");
+        assert_eq!(
+            pick_nav_stop_idx(&dup_stops, 0, Some(&tel_landed_1), Some(&vt), "r-dup"),
+            0
+        );
+    }
+
+    #[test]
+    fn auto_load_cache_bare_bodies_sys_norm_and_empty_tx() {
+        let mut cache = AutoLoadCache::default();
+        let api_data = json!({
+            "tx": [
+                { "shop": "Stanton Gateway", "sys": "Pyro", "autoLoad": true },
+                { "shop": "Nyx Gateway", "sys": "Pyro", "autoLoad": true },
+                { "shop": "Pyro Gateway", "sys": "Stanton", "autoLoad": true },
+                { "shop": "Pyro Gateway", "sys": "Nyx", "autoLoad": false },
+                { "shop": "Lorville", "sys": "Stanton", "autoLoad": true },
+                { "shop": "Port Tressler", "sys": "Stanton", "autoLoad": true }
+            ]
+        });
+        cache.update_from_api_data(&api_data);
+        assert!(cache.is_populated());
+
+        // Bare system/body names must NEVER fuzzy-match gateway entries in `yes`.
+        assert!(!cache.stop_auto_load_by_name("Stanton", "", "", ""));
+        assert!(!cache.stop_auto_load_by_name("Nyx", "", "", ""));
+
+        // Unnormalized "Nyx System" / "Stanton System" must normalize to hit sys_no / sys_yes.
+        assert!(!cache.stop_auto_load_by_name("Pyro Gateway", "", "", "Nyx System"));
+        assert!(cache.stop_auto_load_by_name("Pyro Gateway", "", "", "Stanton System"));
+
+        // Surface outpost whose name contains a cached city must NOT fuzzy-match `yes`.
+        assert!(!cache.stop_auto_load_by_name("HDMS-Edmond Lorville", "Hurston", "", "Stanton"));
+
+        // Empty `tx: []` must NOT wipe an already-populated cache.
+        cache.update_from_api_data(&json!({ "tx": [] }));
+        assert!(cache.is_populated());
+        assert!(cache.stop_auto_load_by_name("Port Tressler", "", "", "Stanton"));
+        assert!(!cache.stop_auto_load_by_name("Pyro Gateway", "", "", "Nyx System"));
     }
 }

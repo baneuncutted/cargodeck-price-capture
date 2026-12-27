@@ -1094,11 +1094,11 @@ pub fn link_button(ui: &mut Ui, pal: &AppPalette, label: &str, with_arrow: bool)
 
 /// Neutral status pill (`24px` tall, `r=6px`, strictly `pal.panel2` fill + `1px pal.line2` + `12px` semibold `fg`).
 /// Never uses muddy tinted backgrounds (`DESIGN_SYSTEM.md` §1.9).
-pub fn pill_badge(ui: &mut Ui, pal: &AppPalette, text: &str, fg: Color32) {
+pub fn pill_badge(ui: &mut Ui, pal: &AppPalette, text: &str, fg: Color32) -> Response {
     let font = resolve_semibold(ui, 12.0);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let size = vec2((galley.size().x + 22.0).ceil(), 24.0);
-    let (rect, _resp) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         p.rect(
@@ -1116,6 +1116,7 @@ pub fn pill_badge(ui: &mut Ui, pal: &AppPalette, text: &str, fg: Color32) {
             fg,
         );
     }
+    resp
 }
 
 /// Keycap badge (`24px` tall, `r=6px`, `pal.bg2` fill + `1px pal.line2` + `pal.accent` mono `12px` semibold).
@@ -1458,7 +1459,7 @@ pub fn seg_control(
     let natural_w = (min_seg_w * count + total_gap + pad * 2.0).ceil();
 
     let total_w = if fill_width {
-        ui.available_width().max(natural_w)
+        ui.available_width().max(count * 24.0 + total_gap + pad * 2.0)
     } else {
         natural_w
     };

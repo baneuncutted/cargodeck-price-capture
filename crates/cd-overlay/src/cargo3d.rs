@@ -243,6 +243,13 @@ enum IsoGeom {
         cap_b: bool,
         is_nose: bool,
     },
+    BayFloor {
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+        l: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -284,9 +291,8 @@ impl Ord for DepthKey {
     }
 }
 
-/// Kahn topological sort with a camera-depth min-heap tie-breaker for exact back-to-front
-/// painter's ordering of 3D axis-aligned boxes and spindle segments.
-fn topo_sort_indices(items: &[IsoItem], cam: &Camera) -> Vec<usize> {
+/// Exact O(M²) Kahn topological sort with camera-depth min-heap tie-breaker for small scenes.
+fn kahn_topo_sort(items: &[IsoItem], cam: &Camera) -> Vec<usize> {
     let n = items.len();
     if n <= 1 {
         return (0..n).collect();
@@ -369,6 +375,170 @@ fn topo_sort_indices(items: &[IsoItem], cam: &Camera) -> Vec<usize> {
         let mut rem: Vec<usize> = (0..n).filter(|&i| !visited[i]).collect();
         rem.sort_by(|&a, &b| depths[a].total_cmp(&depths[b]).then_with(|| a.cmp(&b)));
         res.extend(rem);
+    }
+    res
+}
+
+/// Kahn topological sort with a camera-depth min-heap tie-breaker for exact back-to-front
+/// painter's ordering of 3D axis-aligned boxes, bay floors, and spindle segments.
+/// Switches to an O(N log N) coarse-group fast path when `items.len() > 260`.
+fn topo_sort_indices(items: &[IsoItem], cam: &Camera) -> Vec<usize> {
+    const FAST_THRESHOLD: usize = 260;
+    let n = items.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+    if n <= FAST_THRESHOLD {
+        return kahn_topo_sort(items, cam);
+    }
+
+    let depths: Vec<f32> = items
+        .iter()
+        .map(|it| {
+            (it.x0 + it.x1) * 0.5 * cam.vx
+                + (it.y0 + it.y1) * 0.5 * cam.vy
+                + (it.z0 + it.z1) * 0.5 * cam.vz
+        })
+        .collect();
+    let cmp_item = |&a: &usize, &b: &usize| {
+        depths[a]
+            .total_cmp(&depths[b])
+            .then_with(|| items[a].y0.total_cmp(&items[b].y0))
+            .then_with(|| a.cmp(&b))
+    };
+
+    let mut struct_indices: Vec<usize> = Vec::new();
+    let mut crate_indices: Vec<usize> = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        if matches!(it.geom, IsoGeom::Crate { .. }) {
+            crate_indices.push(i);
+        } else {
+            struct_indices.push(i);
+        }
+    }
+
+    // Pure crate scenes or excessive structural items: direct O(N log N) sort.
+    if struct_indices.is_empty() || struct_indices.len() > 128 {
+        let mut res: Vec<usize> = (0..n).collect();
+        res.sort_by(cmp_item);
+        return res;
+    }
+
+    let has_spindle = struct_indices
+        .iter()
+        .any(|&i| matches!(items[i].geom, IsoGeom::Spindle { .. }));
+    let floor_indices: Vec<usize> = struct_indices
+        .iter()
+        .copied()
+        .filter(|&i| matches!(items[i].geom, IsoGeom::BayFloor { .. }))
+        .collect();
+
+    // Partition crates into coarse spatial groups so macro-Kahn stays O(1) while preserving
+    // exact occlusion against hull spindles and multi-level bay floors.
+    let mut groups: BTreeMap<(i8, u8, i32), Vec<usize>> = BTreeMap::new();
+    for ci in crate_indices {
+        let it = &items[ci];
+        let key = if has_spindle {
+            let cz = (it.z0 + it.z1) * 0.5;
+            let arm_dir: i8 = if it.y0 >= 0.5 {
+                0
+            } else if it.y1 <= -0.5 {
+                2
+            } else if it.x0 >= 0.5 {
+                1
+            } else if it.x1 <= -0.5 {
+                3
+            } else {
+                4
+            };
+            let is_inner = u8::from(
+                it.x0.abs().min(it.x1.abs()) < 1.5 && it.y0.abs().min(it.y1.abs()) < 1.5,
+            );
+            let z_band = (cz / 5.95).floor() as i32;
+            (arm_dir, is_inner, z_band)
+        } else if !floor_indices.is_empty() {
+            let cx = (it.x0 + it.x1) * 0.5;
+            let cz = (it.z0 + it.z1) * 0.5;
+            let mut best_fl: Option<(usize, f32)> = None;
+            for &fi in &floor_indices {
+                let fl = &items[fi];
+                if cx >= fl.x0 - 0.5
+                    && cx <= fl.x1 + 0.5
+                    && cz >= fl.z0 - 0.5
+                    && cz <= fl.z1 + 0.5
+                    && it.y0 >= fl.y1 - 0.05
+                    && best_fl.is_none_or(|(_, by)| fl.y1 > by)
+                {
+                    best_fl = Some((fi, fl.y1));
+                }
+            }
+            match best_fl {
+                Some((fi, _)) => (0, 0, fi as i32),
+                None => (1, 0, it.y0.floor() as i32),
+            }
+        } else {
+            (0, 0, it.y0.floor() as i32)
+        };
+        groups.entry(key).or_default().push(ci);
+    }
+
+    if struct_indices.len() + groups.len() > FAST_THRESHOLD {
+        let mut res: Vec<usize> = (0..n).collect();
+        res.sort_by(cmp_item);
+        return res;
+    }
+
+    enum MacroNode {
+        Single(usize),
+        Group(Vec<usize>),
+    }
+
+    let mut macro_nodes: Vec<MacroNode> =
+        Vec::with_capacity(struct_indices.len() + groups.len());
+    let mut macro_items: Vec<IsoItem> =
+        Vec::with_capacity(struct_indices.len() + groups.len());
+
+    for si in struct_indices {
+        macro_items.push(items[si]);
+        macro_nodes.push(MacroNode::Single(si));
+    }
+    for (_, mut members) in groups {
+        let mut x0 = f32::INFINITY;
+        let mut y0 = f32::INFINITY;
+        let mut z0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut y1 = f32::NEG_INFINITY;
+        let mut z1 = f32::NEG_INFINITY;
+        for &mi in &members {
+            let it = &items[mi];
+            x0 = x0.min(it.x0);
+            y0 = y0.min(it.y0);
+            z0 = z0.min(it.z0);
+            x1 = x1.max(it.x1);
+            y1 = y1.max(it.y1);
+            z1 = z1.max(it.z1);
+        }
+        members.sort_by(cmp_item);
+        let first_geom = items[members[0]].geom;
+        macro_items.push(IsoItem {
+            x0,
+            y0,
+            z0,
+            x1,
+            y1,
+            z1,
+            geom: first_geom,
+        });
+        macro_nodes.push(MacroNode::Group(members));
+    }
+
+    let macro_order = kahn_topo_sort(&macro_items, cam);
+    let mut res = Vec::with_capacity(n);
+    for mi in macro_order {
+        match &macro_nodes[mi] {
+            MacroNode::Single(idx) => res.push(*idx),
+            MacroNode::Group(members) => res.extend_from_slice(members),
+        }
     }
     res
 }
@@ -1158,6 +1328,82 @@ fn draw_spindle_3d(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_bay_floor_3d(
+    pixmap: &mut Pixmap,
+    mask: Option<&Mask>,
+    proj: &Projector,
+    ic: &IsoColors,
+    k: f32,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    l: f32,
+) {
+    let bfl_paint = paint_rgb(ic.bfl_top, 255);
+    let bfl_edge_paint = paint_rgb(ic.bfl_edge, 255);
+    let bfl_edge_stroke = Stroke {
+        width: 0.8 * k,
+        ..Stroke::default()
+    };
+    let bfl_grid_paint = paint_rgba(ic.bfl_grid);
+    let bfl_grid_stroke = Stroke {
+        width: 0.65 * k,
+        ..Stroke::default()
+    };
+    let bfl_brk_paint = paint_rgba(ic.bfl_brk);
+    let bfl_brk_stroke = Stroke {
+        width: 1.2 * k,
+        ..Stroke::default()
+    };
+
+    let fl_q = [
+        proj.proj(x, y, z),
+        proj.proj(x + w, y, z),
+        proj.proj(x + w, y, z + l),
+        proj.proj(x, y, z + l),
+    ];
+    fill_poly(pixmap, &fl_q, &bfl_paint, mask);
+    stroke_poly(pixmap, &fl_q, &bfl_edge_paint, &bfl_edge_stroke, mask);
+    for gi in 1..(w as i32).min(64) {
+        stroke_line(
+            pixmap,
+            proj.proj(x + gi as f32, y + 0.01, z),
+            proj.proj(x + gi as f32, y + 0.01, z + l),
+            &bfl_grid_paint,
+            &bfl_grid_stroke,
+            mask,
+        );
+    }
+    for gj in 1..(l as i32).min(64) {
+        stroke_line(
+            pixmap,
+            proj.proj(x, y + 0.01, z + gj as f32),
+            proj.proj(x + w, y + 0.01, z + gj as f32),
+            &bfl_grid_paint,
+            &bfl_grid_stroke,
+            mask,
+        );
+    }
+    let bl_f = (w * 0.25).min(l * 0.25).min(0.45);
+    for (cx_e, sx_d) in [(x, bl_f), (x + w, -bl_f)] {
+        for (cz_e, sz_d) in [(z, bl_f), (z + l, -bl_f)] {
+            stroke_polyline(
+                pixmap,
+                &[
+                    proj.proj(cx_e + sx_d, y + 0.02, cz_e),
+                    proj.proj(cx_e, y + 0.02, cz_e),
+                    proj.proj(cx_e, y + 0.02, cz_e + sz_d),
+                ],
+                &bfl_brk_paint,
+                &bfl_brk_stroke,
+                mask,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_iso_item(
     pixmap: &mut Pixmap,
     mask: Option<&Mask>,
@@ -1243,7 +1489,242 @@ fn draw_iso_item(
         } => draw_spindle_3d(
             pixmap, mask, proj, ic, k, r1, r2, z1, z2, is_col, cap_f, cap_b, is_nose,
         ),
+        IsoGeom::BayFloor { x, y, z, w, l } => {
+            draw_bay_floor_3d(pixmap, mask, proj, ic, k, x, y, z, w, l);
+        }
     }
+}
+
+type HullBayRec<'a> = (usize, &'a Value, Vec<[i32; 10]>);
+type HullArmMap<'a> = HashMap<(usize, usize), (&'a Value, Vec<[i32; 10]>)>;
+
+/// Maps Hull bays within one spindle ring onto orthogonal arms `(0..=3)` and radial columns.
+/// Diagonal/unspecified arms (`arm < 0` or `arm > 3`, e.g. Hull A/B `arm == 4`) are assigned
+/// round-robin per `col`, and colliding `(arm, col)` slots always advance `col`.
+fn assign_hull_ring_arms<'a>(arms: &[HullBayRec<'a>]) -> HullArmMap<'a> {
+    let mut arm_map: HullArmMap<'a> = HashMap::new();
+    let mut col_arm_next: HashMap<usize, usize> = HashMap::new();
+    for (_, bay_node, blks) in arms {
+        let raw_a = json_i32(bay_node.get("arm"), -1);
+        let mut col = json_i32(bay_node.get("col"), 0).clamp(0, 16) as usize;
+        let a_idx = if (0..=3).contains(&raw_a) {
+            raw_a as usize
+        } else {
+            let c = col_arm_next.entry(col).or_insert(0);
+            let a = *c % 4;
+            *c += 1;
+            a
+        };
+        while col < 16 && arm_map.contains_key(&(a_idx, col)) {
+            col += 1;
+        }
+        if let Some(existing) = arm_map.get_mut(&(a_idx, col)) {
+            existing.1.extend_from_slice(blks);
+        } else {
+            arm_map.insert((a_idx, col), (*bay_node, blks.clone()));
+        }
+    }
+    arm_map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_hull_crate(
+    items: &mut Vec<IsoItem>,
+    cx0: f32,
+    cy0: f32,
+    cz0: f32,
+    cx1: f32,
+    cy1: f32,
+    cz1: f32,
+    b_col: (u8, u8, u8),
+    scu_val: i32,
+    in_stage: bool,
+) {
+    let gx = 0.08_f32.min((cx1 - cx0) * 0.16);
+    let gy = 0.08_f32.min((cy1 - cy0) * 0.16);
+    let gz = 0.08_f32.min((cz1 - cz0) * 0.16);
+    let a = cx0 + gx;
+    let b_ = cy0 + gy;
+    let c_ = cz0 + gz;
+    let d = cx1 - gx;
+    let e = cy1 - gy;
+    let f = cz1 - gz;
+    if !a.is_finite()
+        || !b_.is_finite()
+        || !c_.is_finite()
+        || !d.is_finite()
+        || !e.is_finite()
+        || !f.is_finite()
+        || d <= a
+        || e <= b_
+        || f <= c_
+    {
+        return;
+    }
+    items.push(IsoItem {
+        x0: a,
+        y0: b_,
+        z0: c_,
+        x1: d,
+        y1: e,
+        z1: f,
+        geom: IsoGeom::Crate {
+            x0: a,
+            y0: b_,
+            z0: c_,
+            x1: d,
+            y1: e,
+            z1: f,
+            base_col: b_col,
+            scu_val,
+            ghost: !in_stage,
+            stamp_side: true,
+        },
+    });
+}
+
+/// Two-pass vertical deck layout: accumulates max bay height per clamped level plus 1.0 clearance.
+fn compute_level_y_offsets(bays: &[&Value], max_h: i32) -> HashMap<i32, f32> {
+    let mut lvl_max_h: BTreeMap<i32, f32> = BTreeMap::new();
+    for &b in bays.iter().take(24) {
+        let lvl = json_i32(b.get("lvl"), 0).clamp(-8, 8);
+        let bhb = clamp_finite_pos(json_f64(b.get("h")), 1.0, 64.0, max_h.max(2) as f32);
+        lvl_max_h
+            .entry(lvl)
+            .and_modify(|mh| *mh = mh.max(bhb))
+            .or_insert(bhb);
+    }
+    let mut lvl_y: HashMap<i32, f32> = HashMap::with_capacity(lvl_max_h.len());
+    let mut y_acc = 0.0_f32;
+    for (lvl, mh) in lvl_max_h {
+        lvl_y.insert(lvl, y_acc);
+        y_acc += mh + 1.0;
+    }
+    lvl_y
+}
+
+struct NormBay {
+    bi: usize,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    l: f32,
+    h: f32,
+    lbl: String,
+}
+
+#[derive(Debug, Clone)]
+struct CatZRow {
+    z_min: f32,
+    z_max: f32,
+    x_min: f32,
+    y_min: f32,
+    lbl: String,
+}
+
+fn format_cat_row_label(raw: &str, row_idx: usize, row_count: usize) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "front"
+        || lower == "nose"
+        || lower == "bow"
+        || lower.starts_with("front_")
+        || lower.starts_with("front ")
+        || lower.starts_with("nose_")
+        || lower.starts_with("nose ")
+    {
+        return "NOSE".to_string();
+    }
+    if lower.starts_with("module") || lower.starts_with("mod_") || lower.starts_with("mod ") {
+        let digits: String = lower
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(num) = digits.parse::<u32>() {
+            if num > 0 {
+                return format!("M{num}");
+            }
+        }
+    }
+    if row_count == 5
+        && (trimmed.is_empty()
+            || lower.contains("module")
+            || lower.contains("front")
+            || lower.contains("nose")
+            || lower.contains("catwalk")
+            || lower.contains("walkway")
+            || trimmed.chars().count() > 5)
+    {
+        return if row_idx == 0 {
+            "NOSE".to_string()
+        } else {
+            format!("M{}", 5 - row_idx)
+        };
+    }
+    if trimmed.is_empty() {
+        format!("M{}", row_idx + 1)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Clusters Caterpillar bays sharing a Z-slice (e.g. main bay + side walkway) into unified Z-rows
+/// so gold bulkheads and module labels appear once per cargo module rather than per sub-grid.
+fn cluster_cat_z_rows(norm_bays: &[NormBay]) -> Vec<CatZRow> {
+    let mut sorted_z: Vec<&NormBay> = norm_bays.iter().collect();
+    sorted_z.sort_by(|a, b| {
+        a.z.total_cmp(&b.z)
+            .then_with(|| a.x.total_cmp(&b.x))
+            .then_with(|| a.bi.cmp(&b.bi))
+    });
+
+    let is_side_lbl = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        l.contains("walk") || l.contains("side") || l.contains("catwalk")
+    };
+
+    let mut raw_rows: Vec<(CatZRow, f32)> = Vec::new();
+    for b in sorted_z {
+        let area = b.w * b.l;
+        if let Some((last, best_area)) = raw_rows.last_mut() {
+            if b.z <= last.z_max + 0.65 {
+                last.z_max = last.z_max.max(b.z + b.l);
+                last.x_min = last.x_min.min(b.x);
+                last.y_min = last.y_min.min(b.y);
+                let take_lbl = !b.lbl.is_empty()
+                    && (last.lbl.is_empty()
+                        || (is_side_lbl(&last.lbl) && !is_side_lbl(&b.lbl))
+                        || (is_side_lbl(&last.lbl) == is_side_lbl(&b.lbl) && area > *best_area));
+                if take_lbl {
+                    last.lbl = b.lbl.clone();
+                    *best_area = area;
+                }
+                continue;
+            }
+        }
+        raw_rows.push((
+            CatZRow {
+                z_min: b.z,
+                z_max: b.z + b.l,
+                x_min: b.x,
+                y_min: b.y,
+                lbl: b.lbl.clone(),
+            },
+            area,
+        ));
+    }
+
+    let row_count = raw_rows.len();
+    raw_rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mut r, _))| {
+            r.lbl = format_cat_row_label(&r.lbl, i, row_count);
+            r
+        })
+        .collect()
 }
 
 /// Renders the complete 3D isometric CAD Cargo Grid (`deck`, `multi`, `cat`, or `hull` spindle)
@@ -1385,21 +1866,18 @@ pub fn render_iso_stage(
 
     let cam = Camera::new(kind, cam_m);
     let ax = s(8.0);
-    let ay = s(8.0);
+    let ay = s(6.0);
     let aw = (wf - s(16.0)).max(20.0);
-    let ah = (ghf - s(16.0)).max(20.0);
+    let ah = (ghf - s(28.0)).max(20.0);
 
     if kind == "hull" {
-        type HullBayRec<'a> = (usize, &'a Value, Vec<[i32; 10]>);
-        type HullArmMap<'a> = HashMap<(usize, usize), (&'a Value, Vec<[i32; 10]>)>;
-
         let mut rings: BTreeMap<i32, Vec<HullBayRec<'_>>> = BTreeMap::new();
         for (bi, &bay) in bays.iter().enumerate() {
             let rk = json_i32(bay.get("ring"), 0);
             let bls = by_bay.get(&bi).cloned().unwrap_or_default();
             rings.entry(rk).or_default().push((bi, bay, bls));
         }
-        let mut r_list: Vec<(i32, Vec<HullBayRec<'_>>)> = rings.into_iter().take(3).collect();
+        let mut r_list: Vec<(i32, Vec<HullBayRec<'_>>)> = rings.into_iter().take(9).collect();
         if r_list.is_empty() {
             r_list.push((0, Vec::new()));
         }
@@ -1462,8 +1940,8 @@ pub fn render_iso_stage(
         };
 
         let add_clamp = |items: &mut Vec<IsoItem>, arm_idx: usize, zm: f32| {
-            let c1 = sp_r - 0.05;
-            let c2 = arm_r0 + 0.06;
+            let c1 = sp_r + 0.01;
+            let c2 = arm_r0 - 0.01;
             let hw = 0.24;
             let hl = 0.28;
             let (x1, y1, x2, y2) = match arm_idx {
@@ -1554,27 +2032,7 @@ pub fn render_iso_stage(
                 add_clamp(&mut items, ci, rz_mid);
             }
 
-            let mut arm_map: HullArmMap<'_> = HashMap::new();
-            for (ai, (_, bay_node, blks)) in arms.iter().enumerate() {
-                let raw_a = json_i32(bay_node.get("arm"), -1);
-                let a_idx = if raw_a >= 0 {
-                    (raw_a as usize) % 4
-                } else {
-                    ai % 4
-                };
-                let has_col = bay_node.get("col").is_some_and(|v| !v.is_null());
-                let mut col = json_i32(bay_node.get("col"), 0).clamp(0, 16) as usize;
-                if !has_col {
-                    while col < 16 && arm_map.contains_key(&(a_idx, col)) {
-                        col += 1;
-                    }
-                }
-                if let Some(existing) = arm_map.get_mut(&(a_idx, col)) {
-                    existing.1.extend_from_slice(blks);
-                } else {
-                    arm_map.insert((a_idx, col), (*bay_node, blks.clone()));
-                }
-            }
+            let arm_map = assign_hull_ring_arms(arms);
 
             for a_idx in 0..4 {
                 let mut cols: Vec<usize> = arm_map
@@ -1649,15 +2107,16 @@ pub fn render_iso_stage(
                         continue;
                     }
 
-                    let mut add_arm_crate = |l_lo: f32,
-                                             l_hi: f32,
-                                             r_lo: f32,
-                                             r_hi: f32,
-                                             z_lo: f32,
-                                             z_hi: f32,
-                                             b_col: (u8, u8, u8),
-                                             scu_val: i32,
-                                             in_stage: bool| {
+                    let add_arm_crate = |items: &mut Vec<IsoItem>,
+                                         l_lo: f32,
+                                         l_hi: f32,
+                                         r_lo: f32,
+                                         r_hi: f32,
+                                         z_lo: f32,
+                                         z_hi: f32,
+                                         b_col: (u8, u8, u8),
+                                         scu_val: i32,
+                                         in_stage: bool| {
                         let (cx0, cx1, cy0, cy1) = match a_idx {
                             0 => (
                                 bx1 + (bx2 - bx1) * l_lo,
@@ -1686,38 +2145,9 @@ pub fn render_iso_stage(
                         };
                         let cz0 = bz1 + (bz2 - bz1) * z_lo;
                         let cz1 = bz1 + (bz2 - bz1) * z_hi;
-                        let gx = 0.08_f32.min((cx1 - cx0) * 0.16);
-                        let gy = 0.08_f32.min((cy1 - cy0) * 0.16);
-                        let gz = 0.08_f32.min((cz1 - cz0) * 0.16);
-                        let a = cx0 + gx;
-                        let b_ = cy0 + gy;
-                        let c_ = cz0 + gz;
-                        let d = cx1 - gx;
-                        let e = cy1 - gy;
-                        let f = cz1 - gz;
-                        if d <= a || e <= b_ || f <= c_ {
-                            return;
-                        }
-                        items.push(IsoItem {
-                            x0: a,
-                            y0: b_,
-                            z0: c_,
-                            x1: d,
-                            y1: e,
-                            z1: f,
-                            geom: IsoGeom::Crate {
-                                x0: a,
-                                y0: b_,
-                                z0: c_,
-                                x1: d,
-                                y1: e,
-                                z1: f,
-                                base_col: b_col,
-                                scu_val,
-                                ghost: !in_stage,
-                                stamp_side: true,
-                            },
-                        });
+                        push_hull_crate(
+                            items, cx0, cy0, cz0, cx1, cy1, cz1, b_col, scu_val, in_stage,
+                        );
                     };
 
                     if ablks.len() == 1 {
@@ -1726,30 +2156,76 @@ pub fn render_iso_stage(
                         let stepn = bl[9];
                         let b_col = block_col(stn, stepn);
                         let ssum = bl[7];
-                        // Clean Windows Hull arm subdivision formula
-                        let n_rad: usize = if ssum >= 64 { 2 } else { 1 };
-                        let n_lat: usize = if ssum >= 32 { 2 } else { 1 };
-                        let per_scu = if ssum <= 0 {
-                            0
-                        } else {
-                            (f64::from(ssum) / ((n_rad * n_lat) as f64))
-                                .round()
-                                .max(1.0) as i32
-                        };
                         let in_stage = seq_all.is_empty() || step_idx_of(stepn) <= eff_stage;
-                        for ir in 0..n_rad {
-                            for il in 0..n_lat {
-                                add_arm_crate(
-                                    il as f32 / n_lat as f32,
-                                    (il + 1) as f32 / n_lat as f32,
-                                    ir as f32 / n_rad as f32,
-                                    (ir + 1) as f32 / n_rad as f32,
-                                    0.0,
-                                    1.0,
-                                    b_col,
-                                    per_scu,
-                                    in_stage,
-                                );
+                        let has_real_bounds = ssum <= 32
+                            && bl[1] >= 0
+                            && bl[2] >= 0
+                            && bl[3] >= 0
+                            && bl[4] > 0
+                            && bl[5] > 0
+                            && bl[6] > 0
+                            && ssum <= bl[4].saturating_mul(bl[5]).saturating_mul(bl[6]);
+                        if has_real_bounds {
+                            let bay_w = clamp_finite_pos(json_f64(bay_val.get("w")), 1.0, 64.0, 1.0)
+                                .max(bl[1].saturating_add(bl[4]) as f32)
+                                .max(1.0);
+                            let bay_h = clamp_finite_pos(json_f64(bay_val.get("h")), 1.0, 64.0, 1.0)
+                                .max(bl[2].saturating_add(bl[5]) as f32)
+                                .max(1.0);
+                            let bay_l = clamp_finite_pos(json_f64(bay_val.get("l")), 1.0, 64.0, 1.0)
+                                .max(bl[3].saturating_add(bl[6]) as f32)
+                                .max(1.0);
+                            let x_lo = (bl[1] as f32 / bay_w).clamp(0.0, 1.0);
+                            let x_hi = (bl[1].saturating_add(bl[4]) as f32 / bay_w).clamp(0.0, 1.0);
+                            let y_lo = (bl[2] as f32 / bay_h).clamp(0.0, 1.0);
+                            let y_hi = (bl[2].saturating_add(bl[5]) as f32 / bay_h).clamp(0.0, 1.0);
+                            let z_lo = (bl[3] as f32 / bay_l).clamp(0.0, 1.0);
+                            let z_hi = (bl[3].saturating_add(bl[6]) as f32 / bay_l).clamp(0.0, 1.0);
+                            push_hull_crate(
+                                &mut items,
+                                bx1 + (bx2 - bx1) * x_lo,
+                                by1 + (by2 - by1) * y_lo,
+                                bz1 + (bz2 - bz1) * z_lo,
+                                bx1 + (bx2 - bx1) * x_hi,
+                                by1 + (by2 - by1) * y_hi,
+                                bz1 + (bz2 - bz1) * z_hi,
+                                b_col,
+                                ssum,
+                                in_stage,
+                            );
+                        } else {
+                            // Synthetic Hull arm subdivision when block represents aggregated >32 SCU cargo
+                            let n_rad: usize = if ssum >= 64 { 2 } else { 1 };
+                            let n_lat: usize = if ssum > 32 { 2 } else { 1 };
+                            let n_z: usize = if ssum > 32 {
+                                (ssum as usize).div_ceil(32 * n_rad * n_lat).clamp(1, 8)
+                            } else {
+                                1
+                            };
+                            let per_scu = if ssum <= 0 {
+                                0
+                            } else {
+                                (f64::from(ssum) / ((n_rad * n_lat * n_z) as f64))
+                                    .round()
+                                    .max(1.0) as i32
+                            };
+                            for ir in 0..n_rad {
+                                for il in 0..n_lat {
+                                    for iz in 0..n_z {
+                                        add_arm_crate(
+                                            &mut items,
+                                            il as f32 / n_lat as f32,
+                                            (il + 1) as f32 / n_lat as f32,
+                                            ir as f32 / n_rad as f32,
+                                            (ir + 1) as f32 / n_rad as f32,
+                                            iz as f32 / n_z as f32,
+                                            (iz + 1) as f32 / n_z as f32,
+                                            b_col,
+                                            per_scu,
+                                            in_stage,
+                                        );
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -1791,13 +2267,20 @@ pub fn render_iso_stage(
                                 let stepn = bl[9];
                                 let b_col = block_col(stn, stepn);
                                 let in_stage = seq_all.is_empty() || step_idx_of(stepn) <= eff_stage;
-                                add_arm_crate(
-                                    (bl[1] as f32 / bay_w).clamp(0.0, 1.0),
-                                    (bl[1].saturating_add(bl[4]) as f32 / bay_w).clamp(0.0, 1.0),
-                                    (bl[2] as f32 / bay_h).clamp(0.0, 1.0),
-                                    (bl[2].saturating_add(bl[5]) as f32 / bay_h).clamp(0.0, 1.0),
-                                    (bl[3] as f32 / bay_l).clamp(0.0, 1.0),
-                                    (bl[3].saturating_add(bl[6]) as f32 / bay_l).clamp(0.0, 1.0),
+                                let x_lo = (bl[1] as f32 / bay_w).clamp(0.0, 1.0);
+                                let x_hi = (bl[1].saturating_add(bl[4]) as f32 / bay_w).clamp(0.0, 1.0);
+                                let y_lo = (bl[2] as f32 / bay_h).clamp(0.0, 1.0);
+                                let y_hi = (bl[2].saturating_add(bl[5]) as f32 / bay_h).clamp(0.0, 1.0);
+                                let z_lo = (bl[3] as f32 / bay_l).clamp(0.0, 1.0);
+                                let z_hi = (bl[3].saturating_add(bl[6]) as f32 / bay_l).clamp(0.0, 1.0);
+                                push_hull_crate(
+                                    &mut items,
+                                    bx1 + (bx2 - bx1) * x_lo,
+                                    by1 + (by2 - by1) * y_lo,
+                                    bz1 + (bz2 - bz1) * z_lo,
+                                    bx1 + (bx2 - bx1) * x_hi,
+                                    by1 + (by2 - by1) * y_hi,
+                                    bz1 + (bz2 - bz1) * z_hi,
                                     b_col,
                                     bl[7],
                                     in_stage,
@@ -1814,6 +2297,7 @@ pub fn render_iso_stage(
                                 let b_col = block_col(stn, stepn);
                                 let in_stage = seq_all.is_empty() || step_idx_of(stepn) <= eff_stage;
                                 add_arm_crate(
+                                    &mut items,
                                     il as f32 / n_lat as f32,
                                     (il + 1) as f32 / n_lat as f32,
                                     ir as f32 / n_rad as f32,
@@ -1860,8 +2344,13 @@ pub fn render_iso_stage(
             true,
             false,
         );
+        let is_top = cam_m % 3 == 2;
         for (_, rzm) in &ring_centers {
-            world_pts.push((0.0, max_arm_outer + 1.65, *rzm));
+            if is_top {
+                world_pts.push((-(max_arm_outer + 1.65), 0.0, *rzm));
+            } else {
+                world_pts.push((0.0, max_arm_outer + 1.65, *rzm));
+            }
         }
 
         let (min_x, max_x, min_y, max_y) = bounds_2d(&world_pts, &cam);
@@ -1887,10 +2376,25 @@ pub fn render_iso_stage(
             );
         }
 
+        let lbl_w = s(28.0);
         for (rlbl, rzm) in &ring_centers {
-            let pt = proj.proj(0.0, max_arm_outer + 1.45, *rzm);
-            let lx = (pt.0 - s(14.0)).clamp(ax + 2.0, (ax + aw - s(28.0)).max(ax + 2.0));
-            let ly = (pt.1 - s(7.0)).clamp(ay + 1.0, (ay + ah - s(16.0)).max(ay + 1.0));
+            let (lx, ly, align) = if is_top {
+                let pt = proj.proj(-(max_arm_outer + 1.25), 0.0, *rzm);
+                let left_arm_x = proj.proj(-max_arm_outer, 0.0, *rzm).0;
+                let right_edge = pt.0.min(left_arm_x - s(4.0));
+                let x_pos = (right_edge - lbl_w)
+                    .clamp(ax + 2.0, (ax + aw - lbl_w).max(ax + 2.0));
+                let y_pos = (pt.1 - s(7.0))
+                    .clamp(ay + 1.0, (ay + ah - s(16.0)).max(ay + 1.0));
+                (x_pos, y_pos, TextAlign::Right)
+            } else {
+                let pt = proj.proj(0.0, max_arm_outer + 1.45, *rzm);
+                let x_pos = (pt.0 - s(14.0))
+                    .clamp(ax + 2.0, (ax + aw - lbl_w).max(ax + 2.0));
+                let y_pos = (pt.1 - s(7.0))
+                    .clamp(ay + 1.0, (ay + ah - s(16.0)).max(ay + 1.0));
+                (x_pos, y_pos, TextAlign::Center)
+            };
             draw_text_aligned(
                 &mut pixmap,
                 mask_ref,
@@ -1903,24 +2407,13 @@ pub fn render_iso_stage(
                 (pal.muted.0, pal.muted.1, pal.muted.2, 240),
                 lx,
                 ly,
-                s(28.0),
+                lbl_w,
                 s(14.0),
-                TextAlign::Center,
+                align,
             );
         }
     } else {
         // Deck / Multi-Bay / Caterpillar unified 3D ship deck
-        struct NormBay {
-            bi: usize,
-            x: f32,
-            y: f32,
-            z: f32,
-            w: f32,
-            l: f32,
-            h: f32,
-            lbl: String,
-        }
-
         let mut norm_bays: Vec<NormBay> = Vec::new();
         if kind == "cat" {
             let z_vals: HashSet<i32> = bays
@@ -1982,6 +2475,7 @@ pub fn render_iso_stage(
                 })
                 .collect();
             let same_pos = bays.len() > 1 && distinct_pos.len() <= 1;
+            let lvl_y = compute_level_y_offsets(&bays, max_h);
             let mut x_acc = 0.0_f32;
             for (bi, &b) in bays.iter().take(24).enumerate() {
                 let bwb = clamp_finite_pos(json_f64(b.get("w")), 1.0, 64.0, 4.0);
@@ -1997,7 +2491,8 @@ pub fn render_iso_stage(
                 } else {
                     clamp_finite(json_f64(b.get("z")), -512.0, 512.0, 0.0)
                 };
-                let byb = (json_i32(b.get("lvl"), 0).clamp(-8, 8) as f32) * 3.0;
+                let lvl = json_i32(b.get("lvl"), 0).clamp(-8, 8);
+                let byb = lvl_y.get(&lvl).copied().unwrap_or(0.0);
                 if same_pos {
                     x_acc += bwb + 1.2;
                 }
@@ -2049,6 +2544,11 @@ pub fn render_iso_stage(
             b.x -= cx_w;
             b.z -= cz_w;
         }
+        let cat_rows: Vec<CatZRow> = if kind == "cat" {
+            cluster_cat_z_rows(&norm_bays)
+        } else {
+            Vec::new()
+        };
 
         let span_w = (bx_max - bx_min).max(2.0);
         let span_l = (bz_max - bz_min).max(2.0);
@@ -2089,8 +2589,10 @@ pub fn render_iso_stage(
                     fit_pts.push((cx0, b.y + b.h, cz0));
                 }
             }
-            if kind == "cat" {
-                fit_pts.push((dx1 - 0.85, dy_top + 0.05, b.z + b.l * 0.5));
+        }
+        if kind == "cat" {
+            for row in &cat_rows {
+                fit_pts.push((dx1 - 0.85, dy_top + 0.05, (row.z_min + row.z_max) * 0.5));
             }
         }
         let (min_x, max_x, min_y, max_y) = bounds_2d(&fit_pts, &cam);
@@ -2149,16 +2651,14 @@ pub fn render_iso_stage(
             .collect();
         stroke_poly(&mut pixmap, &in_p, &in_paint, &in_stroke, mask_ref);
 
-        if kind == "cat" && norm_bays.len() > 1 {
+        if kind == "cat" && cat_rows.len() > 1 {
             let bk_paint = paint_rgba(ic.dk_bulk);
             let bk_stroke = Stroke {
                 width: 1.15 * k,
                 ..Stroke::default()
             };
-            let mut sorted_z: Vec<&NormBay> = norm_bays.iter().collect();
-            sorted_z.sort_by(|a, b| a.z.total_cmp(&b.z));
-            for pair in sorted_z.windows(2) {
-                let bz_mid = (pair[0].z + pair[0].l + pair[1].z) * 0.5;
+            for i in 0..(cat_rows.len() - 1) {
+                let bz_mid = (cat_rows[i].z_max + cat_rows[i + 1].z_min) * 0.5;
                 stroke_line(
                     &mut pixmap,
                     proj.proj(dx1 + 0.35, dy_top + 0.02, bz_mid),
@@ -2227,76 +2727,25 @@ pub fn render_iso_stage(
             mask_ref,
         );
 
-        // Bay floors, 1-SCU floor grids, corner brackets, and 3D crate/slot items
-        let bfl_paint = paint_rgb(ic.bfl_top, 255);
-        let bfl_edge_paint = paint_rgb(ic.bfl_edge, 255);
-        let bfl_edge_stroke = Stroke {
-            width: 0.8 * k,
-            ..Stroke::default()
-        };
-        let bfl_grid_paint = paint_rgba(ic.bfl_grid);
-        let bfl_grid_stroke = Stroke {
-            width: 0.65 * k,
-            ..Stroke::default()
-        };
-        let bfl_brk_paint = paint_rgba(ic.bfl_brk);
-        let bfl_brk_stroke = Stroke {
-            width: 1.2 * k,
-            ..Stroke::default()
-        };
-
+        // Bay floors, 1-SCU floor grids, corner brackets, and 3D crate/slot items sorted together
+        // so lower-deck crates never overdraw upper-deck floors on multi-level ships.
         let mut crate_items: Vec<IsoItem> = Vec::new();
         for b in &norm_bays {
-            let fl_q = [
-                proj.proj(b.x, b.y, b.z),
-                proj.proj(b.x + b.w, b.y, b.z),
-                proj.proj(b.x + b.w, b.y, b.z + b.l),
-                proj.proj(b.x, b.y, b.z + b.l),
-            ];
-            fill_poly(&mut pixmap, &fl_q, &bfl_paint, mask_ref);
-            stroke_poly(
-                &mut pixmap,
-                &fl_q,
-                &bfl_edge_paint,
-                &bfl_edge_stroke,
-                mask_ref,
-            );
-            for gi in 1..(b.w as i32).min(64) {
-                stroke_line(
-                    &mut pixmap,
-                    proj.proj(b.x + gi as f32, b.y + 0.01, b.z),
-                    proj.proj(b.x + gi as f32, b.y + 0.01, b.z + b.l),
-                    &bfl_grid_paint,
-                    &bfl_grid_stroke,
-                    mask_ref,
-                );
-            }
-            for gj in 1..(b.l as i32).min(64) {
-                stroke_line(
-                    &mut pixmap,
-                    proj.proj(b.x, b.y + 0.01, b.z + gj as f32),
-                    proj.proj(b.x + b.w, b.y + 0.01, b.z + gj as f32),
-                    &bfl_grid_paint,
-                    &bfl_grid_stroke,
-                    mask_ref,
-                );
-            }
-            let bl_f = (b.w * 0.25).min(b.l * 0.25).min(0.45);
-            for (cx_e, sx_d) in [(b.x, bl_f), (b.x + b.w, -bl_f)] {
-                for (cz_e, sz_d) in [(b.z, bl_f), (b.z + b.l, -bl_f)] {
-                    stroke_polyline(
-                        &mut pixmap,
-                        &[
-                            proj.proj(cx_e + sx_d, b.y + 0.02, cz_e),
-                            proj.proj(cx_e, b.y + 0.02, cz_e),
-                            proj.proj(cx_e, b.y + 0.02, cz_e + sz_d),
-                        ],
-                        &bfl_brk_paint,
-                        &bfl_brk_stroke,
-                        mask_ref,
-                    );
-                }
-            }
+            crate_items.push(IsoItem {
+                x0: b.x,
+                y0: b.y - 0.05,
+                z0: b.z,
+                x1: b.x + b.w,
+                y1: b.y,
+                z1: b.z + b.l,
+                geom: IsoGeom::BayFloor {
+                    x: b.x,
+                    y: b.y,
+                    z: b.z,
+                    w: b.w,
+                    l: b.l,
+                },
+            });
 
             let bblks = by_bay.get(&b.bi).filter(|v| !v.is_empty());
             if let Some(bblks) = bblks {
@@ -2386,17 +2835,18 @@ pub fn render_iso_stage(
         }
 
         if kind == "cat" {
-            let is_top = cam_m % 3 == 2;
-            let lbl_w = s(34.0);
-            for b in &norm_bays {
-                let z_mid = b.z + b.l * 0.5;
+            let cam_idx = cam_m % 3;
+            let align_left_outside = cam_idx == 1 || cam_idx == 2;
+            let lbl_w = s(36.0);
+            for row in &cat_rows {
+                let z_mid = (row.z_min + row.z_max) * 0.5;
                 let pt = proj.proj(
-                    if is_top { dx1 - 0.85 } else { dx1 - 0.45 },
+                    if align_left_outside { dx1 - 0.85 } else { dx1 - 0.45 },
                     dy_top + 0.05,
                     z_mid,
                 );
-                let (lx, align) = if is_top {
-                    let left_crate_x = proj.proj(b.x, b.y, z_mid).0;
+                let (lx, align) = if align_left_outside {
+                    let left_crate_x = proj.proj(row.x_min, row.y_min, z_mid).0;
                     let right_edge = pt.0.min(left_crate_x - s(4.0));
                     let x_pos = (right_edge - lbl_w)
                         .clamp(ax + 2.0, (ax + aw - lbl_w).max(ax + 2.0));
@@ -2415,7 +2865,7 @@ pub fn render_iso_stage(
                     font_family,
                     10.0 * k,
                     false,
-                    &b.lbl,
+                    &row.lbl,
                     (pal.muted.0, pal.muted.1, pal.muted.2, 240),
                     lx,
                     ly,
@@ -2845,5 +3295,546 @@ mod tests {
             diff_px >= 60,
             "ghost crate on ROG White light theme must have strong visible stroke/fill contrast, got {diff_px} pixels"
         );
+    }
+
+    #[test]
+    fn hull_arm_4_round_robin_and_collision_col_advance_never_collapse() {
+        use crate::palette::DARK_PAL;
+        use serde_json::json;
+
+        // Hull B (512 SCU): 4 diagonal `arm == 4` bays in ring 0 + a 5th colliding bay on col 0
+        let bays_v = [
+            json!({ "ring": 0, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 }),
+            json!({ "ring": 0, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 }),
+            json!({ "ring": 0, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 }),
+            json!({ "ring": 0, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 }),
+            json!({ "ring": 0, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 }),
+        ];
+        let recs: Vec<HullBayRec<'_>> = bays_v
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b, vec![[i as i32, 0, 0, 0, 2, 2, 4, 16, 1, 1]]))
+            .collect();
+        let map = assign_hull_ring_arms(&recs);
+        assert_eq!(map.len(), 5, "all 5 bays must occupy distinct (arm, col) slots");
+        for a in 0..4 {
+            assert!(
+                map.contains_key(&(a, 0)),
+                "arm {a} col 0 must be populated via round-robin"
+            );
+        }
+        assert!(
+            map.contains_key(&(0, 1)),
+            "5th colliding bay must advance to (arm=0, col=1) instead of merging onto (0,0)"
+        );
+        assert_eq!(map[&(0, 0)].1.len(), 1);
+        assert_eq!(map[&(0, 1)].1.len(), 1);
+
+        // Explicit colliding (arm=2, col=0) bays also advance col even when `col` is present
+        let explicit_v = [
+            json!({ "ring": 0, "arm": 2, "col": 0, "w": 4, "l": 8, "h": 4 }),
+            json!({ "ring": 0, "arm": 2, "col": 0, "w": 4, "l": 8, "h": 4 }),
+        ];
+        let exp_recs: Vec<HullBayRec<'_>> = explicit_v
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b, vec![[i as i32, 0, 0, 0, 2, 2, 4, 16, 1, 1]]))
+            .collect();
+        let exp_map = assign_hull_ring_arms(&exp_recs);
+        assert!(exp_map.contains_key(&(2, 0)));
+        assert!(exp_map.contains_key(&(2, 1)));
+
+        // Full render of Hull B (arm == 4) and 5-ring Hull (verifying >3 ring cap) across all cameras
+        let mut font_sys = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let hull_b = json!({
+            "kind": "hull",
+            "maxH": 4,
+            "bays": [
+                { "ring": 0, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 0, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 1, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 1, "arm": 4, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 2, "arm": 0, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 3, "arm": 1, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 4, "arm": 2, "col": 0, "w": 4, "l": 8, "h": 4 }
+            ],
+            "blocks": [
+                [0, 0, 0, 0, 2, 2, 4, 32, 1, 1],
+                [1, 0, 0, 0, 2, 2, 4, 256, 1, 1],
+                [2, 0, 0, 0, 2, 2, 4, 32, 1, 1],
+                [2, 2, 0, 0, 2, 2, 4, 32, 1, 1],
+                [5, 0, 0, 0, 2, 2, 4, 32, 1, 1],
+                [6, 0, 0, 0, 2, 2, 4, 32, 1, 1]
+            ],
+            "seq": [{ "s": 1, "item": "Titanium", "scu": 416 }]
+        });
+        for cam_m in 0..3_u8 {
+            let pm = render_iso_stage(
+                hull_b.as_object().expect("hull_b map"),
+                1,
+                cam_m,
+                &DARK_PAL,
+                Lang::En,
+                360,
+                204,
+                1.0,
+                &mut font_sys,
+                &mut swash_cache,
+                "Inter",
+            )
+            .expect("hull_b pixmap");
+            assert!(pm.data().iter().any(|&b| b != 0));
+        }
+    }
+
+    #[test]
+    fn multi_level_y_offsets_and_bay_floor_topo_sort_prevent_deck_overlap() {
+        use crate::palette::DARK_PAL;
+        use serde_json::json;
+
+        let b0 = json!({ "w": 6, "l": 8, "h": 4, "lvl": 0 });
+        let b1 = json!({ "w": 6, "l": 8, "h": 3, "lvl": 1 });
+        let b2 = json!({ "w": 4, "l": 6, "h": 2, "lvl": 2 });
+        let bays = [&b0, &b1, &b2];
+        let lvl_y = compute_level_y_offsets(&bays, 4);
+        assert!((lvl_y[&0] - 0.0).abs() < 1e-4);
+        assert!(
+            (lvl_y[&1] - 5.0).abs() < 1e-4,
+            "level 1 must start at max_h(lvl 0) + 1.0 = 5.0, got {}",
+            lvl_y[&1]
+        );
+        assert!(
+            (lvl_y[&2] - 9.0).abs() < 1e-4,
+            "level 2 must start at 5.0 + 3.0 + 1.0 = 9.0, got {}",
+            lvl_y[&2]
+        );
+
+        // Verify BayFloor topo-sort ordering: lower floor < lower crate < upper floor < upper crate
+        let cam = Camera::new("multi", 0);
+        let items = vec![
+            // 0: upper crate (inserted first to verify sorting)
+            IsoItem {
+                x0: 0.06,
+                y0: 5.02,
+                z0: 0.06,
+                x1: 1.94,
+                y1: 6.95,
+                z1: 1.94,
+                geom: IsoGeom::Crate {
+                    x0: 0.06,
+                    y0: 5.02,
+                    z0: 0.06,
+                    x1: 1.94,
+                    y1: 6.95,
+                    z1: 1.94,
+                    base_col: (200, 160, 60),
+                    scu_val: 8,
+                    ghost: false,
+                    stamp_side: false,
+                },
+            },
+            // 1: upper floor
+            IsoItem {
+                x0: 0.0,
+                y0: 4.95,
+                z0: 0.0,
+                x1: 6.0,
+                y1: 5.0,
+                z1: 8.0,
+                geom: IsoGeom::BayFloor {
+                    x: 0.0,
+                    y: 5.0,
+                    z: 0.0,
+                    w: 6.0,
+                    l: 8.0,
+                },
+            },
+            // 2: lower crate (tall 4-high crate reaching y=3.95)
+            IsoItem {
+                x0: 0.06,
+                y0: 0.02,
+                z0: 0.06,
+                x1: 1.94,
+                y1: 3.95,
+                z1: 1.94,
+                geom: IsoGeom::Crate {
+                    x0: 0.06,
+                    y0: 0.02,
+                    z0: 0.06,
+                    x1: 1.94,
+                    y1: 3.95,
+                    z1: 1.94,
+                    base_col: (60, 180, 120),
+                    scu_val: 16,
+                    ghost: false,
+                    stamp_side: false,
+                },
+            },
+            // 3: lower floor
+            IsoItem {
+                x0: 0.0,
+                y0: -0.05,
+                z0: 0.0,
+                x1: 6.0,
+                y1: 0.0,
+                z1: 8.0,
+                geom: IsoGeom::BayFloor {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 6.0,
+                    l: 8.0,
+                },
+            },
+        ];
+        let order = topo_sort_indices(&items, &cam);
+        assert_eq!(order, vec![3, 2, 1, 0]);
+
+        // Full multi-level render sanity
+        let mut font_sys = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let multi = json!({
+            "kind": "multi",
+            "maxH": 4,
+            "bays": [
+                { "x": 0, "z": 0, "w": 6, "l": 8, "h": 4, "lvl": 0, "lbl": "Lower" },
+                { "x": 0, "z": 0, "w": 6, "l": 8, "h": 3, "lvl": 1, "lbl": "Upper" }
+            ],
+            "blocks": [
+                [0, 0, 0, 0, 2, 4, 4, 32, 1, 1],
+                [1, 0, 0, 0, 2, 2, 4, 16, 2, 2]
+            ],
+            "seq": [
+                { "s": 1, "item": "Beryl", "scu": 32 },
+                { "s": 2, "item": "Gold", "scu": 16 }
+            ]
+        });
+        let pm = render_iso_stage(
+            multi.as_object().expect("multi map"),
+            2,
+            0,
+            &DARK_PAL,
+            Lang::En,
+            360,
+            204,
+            1.0,
+            &mut font_sys,
+            &mut swash_cache,
+            "Inter",
+        )
+        .expect("multi pixmap");
+        assert!(pm.data().iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn caterpillar_z_row_clustering_formats_labels_and_deduplicates_bulkheads() {
+        use crate::palette::DARK_PAL;
+        use serde_json::json;
+
+        // 9 sub-bays across 5 Z-rows (main + walkway side bays sharing Z)
+        let norm = vec![
+            NormBay { bi: 0, x: -2.0, y: 0.0, z: 0.0, w: 4.0, l: 4.0, h: 3.0, lbl: "front".into() },
+            NormBay { bi: 1, x: -3.0, y: 0.0, z: 5.5, w: 4.0, l: 6.0, h: 3.0, lbl: "module_04".into() },
+            NormBay { bi: 2, x: 1.5, y: 0.0, z: 5.8, w: 1.0, l: 5.0, h: 2.0, lbl: "module_04_catwalk".into() },
+            NormBay { bi: 3, x: -3.0, y: 0.0, z: 13.0, w: 4.0, l: 6.0, h: 3.0, lbl: "module_03".into() },
+            NormBay { bi: 4, x: 1.5, y: 0.0, z: 13.0, w: 1.0, l: 6.0, h: 2.0, lbl: "walkway".into() },
+            NormBay { bi: 5, x: -3.0, y: 0.0, z: 20.5, w: 4.0, l: 6.0, h: 3.0, lbl: "module_02".into() },
+            NormBay { bi: 6, x: 1.5, y: 0.0, z: 20.6, w: 1.0, l: 5.5, h: 2.0, lbl: "module_02_side".into() },
+            NormBay { bi: 7, x: -3.0, y: 0.0, z: 28.0, w: 4.0, l: 6.0, h: 3.0, lbl: "module_01".into() },
+            NormBay { bi: 8, x: 1.5, y: 0.0, z: 28.2, w: 1.0, l: 5.0, h: 2.0, lbl: "module_01_side".into() },
+        ];
+        let rows = cluster_cat_z_rows(&norm);
+        assert_eq!(rows.len(), 5, "9 side-by-side bays must cluster into 5 Z-rows");
+        let labels: Vec<&str> = rows.iter().map(|r| r.lbl.as_str()).collect();
+        assert_eq!(labels, vec!["NOSE", "M4", "M3", "M2", "M1"]);
+        // Bulkheads sit strictly between consecutive Z-rows (4 bulkheads, never inside a module)
+        for i in 0..4 {
+            let bz = (rows[i].z_max + rows[i + 1].z_min) * 0.5;
+            assert!(bz > rows[i].z_max && bz < rows[i + 1].z_min);
+        }
+
+        // Full render of real-coord Caterpillar across all 3 cameras
+        let mut font_sys = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let cat_real = json!({
+            "kind": "cat",
+            "maxH": 3,
+            "bays": [
+                { "x": -2, "z": 0, "w": 4, "l": 4, "h": 3, "lbl": "front" },
+                { "x": -3, "z": 5.5, "w": 4, "l": 6, "h": 3, "lbl": "module_04" },
+                { "x": 1.5, "z": 5.8, "w": 1, "l": 5, "h": 2, "lbl": "module_04_catwalk" },
+                { "x": -3, "z": 13.0, "w": 4, "l": 6, "h": 3, "lbl": "module_03" },
+                { "x": -3, "z": 20.5, "w": 4, "l": 6, "h": 3, "lbl": "module_02" },
+                { "x": -3, "z": 28.0, "w": 4, "l": 6, "h": 3, "lbl": "module_01" }
+            ],
+            "blocks": [
+                [0, 0, 0, 0, 2, 2, 4, 16, 1, 1],
+                [1, 0, 0, 0, 2, 2, 6, 24, 1, 1],
+                [2, 0, 0, 0, 1, 1, 4, 4, 1, 1],
+                [3, 0, 0, 0, 2, 2, 6, 24, 2, 2]
+            ],
+            "seq": [
+                { "s": 1, "item": "Titanium", "scu": 44 },
+                { "s": 2, "item": "Gold", "scu": 24 }
+            ]
+        });
+        for cam_m in 0..3_u8 {
+            let pm = render_iso_stage(
+                cat_real.as_object().expect("cat_real"),
+                2,
+                cam_m,
+                &DARK_PAL,
+                Lang::De,
+                360,
+                204,
+                1.0,
+                &mut font_sys,
+                &mut swash_cache,
+                "Inter",
+            )
+            .expect("cat_real pixmap");
+            assert!(pm.data().iter().any(|&b| b != 0));
+        }
+    }
+
+    #[test]
+    fn topo_sort_fast_path_handles_large_scenes_and_preserves_floor_occlusion() {
+        let cam = Camera::new("multi", 0);
+        let mut items: Vec<IsoItem> = Vec::with_capacity(322);
+        // 0: upper floor (y = 5.0), 1: lower floor (y = 0.0)
+        items.push(IsoItem {
+            x0: 0.0,
+            y0: 4.95,
+            z0: 0.0,
+            x1: 20.0,
+            y1: 5.0,
+            z1: 20.0,
+            geom: IsoGeom::BayFloor {
+                x: 0.0,
+                y: 5.0,
+                z: 0.0,
+                w: 20.0,
+                l: 20.0,
+            },
+        });
+        items.push(IsoItem {
+            x0: 0.0,
+            y0: -0.05,
+            z0: 0.0,
+            x1: 20.0,
+            y1: 0.0,
+            z1: 20.0,
+            geom: IsoGeom::BayFloor {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 20.0,
+                l: 20.0,
+            },
+        });
+        // 160 crates on lower deck (y: 0.02..3.95) + 160 crates on upper deck (y: 5.02..7.95)
+        for ix in 0..16 {
+            for iz in 0..10 {
+                let x0 = ix as f32 + 0.06;
+                let z0 = iz as f32 + 0.06;
+                items.push(IsoItem {
+                    x0,
+                    y0: 0.02,
+                    z0,
+                    x1: x0 + 0.88,
+                    y1: 3.95,
+                    z1: z0 + 0.88,
+                    geom: IsoGeom::Crate {
+                        x0,
+                        y0: 0.02,
+                        z0,
+                        x1: x0 + 0.88,
+                        y1: 3.95,
+                        z1: z0 + 0.88,
+                        base_col: (80, 180, 120),
+                        scu_val: 1,
+                        ghost: false,
+                        stamp_side: false,
+                    },
+                });
+                items.push(IsoItem {
+                    x0,
+                    y0: 5.02,
+                    z0,
+                    x1: x0 + 0.88,
+                    y1: 7.95,
+                    z1: z0 + 0.88,
+                    geom: IsoGeom::Crate {
+                        x0,
+                        y0: 5.02,
+                        z0,
+                        x1: x0 + 0.88,
+                        y1: 7.95,
+                        z1: z0 + 0.88,
+                        base_col: (220, 170, 60),
+                        scu_val: 1,
+                        ghost: false,
+                        stamp_side: false,
+                    },
+                });
+            }
+        }
+        assert!(items.len() > 260);
+        let order = topo_sort_indices(&items, &cam);
+        assert_eq!(order.len(), items.len());
+        let pos_upper_floor = order.iter().position(|&idx| idx == 0).expect("upper floor");
+        let pos_lower_floor = order.iter().position(|&idx| idx == 1).expect("lower floor");
+        assert!(pos_lower_floor < pos_upper_floor);
+        for (pos, &idx) in order.iter().enumerate() {
+            if idx >= 2 {
+                if items[idx].y0 < 1.0 {
+                    assert!(
+                        pos > pos_lower_floor && pos < pos_upper_floor,
+                        "lower crate must paint after lower floor and before upper floor"
+                    );
+                } else {
+                    assert!(
+                        pos > pos_upper_floor,
+                        "upper crate must paint after upper floor"
+                    );
+                }
+            }
+        }
+
+        // Also test fast path with Hull Spindle + > 260 crates on back (-Y) vs front (+Y) arms
+        let hull_cam = Camera::new("hull", 0);
+        let mut hull_items: Vec<IsoItem> = Vec::with_capacity(300);
+        // 0: central spindle segment
+        hull_items.push(IsoItem {
+            x0: -1.32,
+            y0: -1.32,
+            z0: -2.0,
+            x1: 1.32,
+            y1: 1.32,
+            z1: 2.0,
+            geom: IsoGeom::Spindle {
+                r1: 1.32,
+                r2: 1.32,
+                z1: -2.0,
+                z2: 2.0,
+                is_col: true,
+                cap_f: true,
+                cap_b: true,
+                is_nose: false,
+            },
+        });
+        // 150 crates on bottom arm (-Y: y in [-4.0, -1.62]) + 150 crates on top arm (+Y: y in [1.62, 4.0])
+        for i in 0..150_usize {
+            let fx = -1.0 + (i % 10) as f32 * 0.2;
+            let fz = -1.8 + (i / 10) as f32 * 0.24;
+            hull_items.push(IsoItem {
+                x0: fx,
+                y0: -3.8,
+                z0: fz,
+                x1: fx + 0.16,
+                y1: -1.7,
+                z1: fz + 0.2,
+                geom: IsoGeom::Crate {
+                    x0: fx,
+                    y0: -3.8,
+                    z0: fz,
+                    x1: fx + 0.16,
+                    y1: -1.7,
+                    z1: fz + 0.2,
+                    base_col: (180, 120, 80),
+                    scu_val: 1,
+                    ghost: false,
+                    stamp_side: true,
+                },
+            });
+            hull_items.push(IsoItem {
+                x0: fx,
+                y0: 1.7,
+                z0: fz,
+                x1: fx + 0.16,
+                y1: 3.8,
+                z1: fz + 0.2,
+                geom: IsoGeom::Crate {
+                    x0: fx,
+                    y0: 1.7,
+                    z0: fz,
+                    x1: fx + 0.16,
+                    y1: 3.8,
+                    z1: fz + 0.2,
+                    base_col: (80, 180, 220),
+                    scu_val: 1,
+                    ghost: false,
+                    stamp_side: true,
+                },
+            });
+        }
+        assert!(hull_items.len() > 260);
+        let hull_order = topo_sort_indices(&hull_items, &hull_cam);
+        assert_eq!(hull_order.len(), hull_items.len());
+        let pos_spindle = hull_order.iter().position(|&idx| idx == 0).expect("spindle");
+        for (pos, &idx) in hull_order.iter().enumerate() {
+            if idx >= 1 {
+                if hull_items[idx].y1 < 0.0 {
+                    assert!(
+                        pos < pos_spindle,
+                        "bottom-arm (-Y) crate must paint before spindle"
+                    );
+                } else {
+                    assert!(
+                        pos > pos_spindle,
+                        "top-arm (+Y) crate must paint after spindle"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hull_distinct_grid_and_single_block_and_top_view_labels_render_cleanly() {
+        use crate::palette::DARK_PAL;
+        use serde_json::json;
+
+        let mut font_sys = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+
+        // Hull C arm 1 (+X) with distinct grid crates at asymmetrical (x, y) positions,
+        // arm 0 with single real-bounds 16 SCU crate, arm 2 with 384 SCU synthetic Z-subdivision.
+        let hull_c = json!({
+            "kind": "hull",
+            "maxH": 4,
+            "bays": [
+                { "ring": 0, "arm": 0, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 0, "arm": 1, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 0, "arm": 2, "col": 0, "w": 4, "l": 8, "h": 4 },
+                { "ring": 0, "arm": 3, "col": 0, "w": 4, "l": 8, "h": 4 }
+            ],
+            "blocks": [
+                [0, 0, 0, 0, 2, 2, 4, 16, 1, 1],
+                [1, 0, 0, 0, 2, 1, 4, 8, 1, 1],
+                [1, 2, 2, 4, 2, 2, 4, 16, 1, 1],
+                [2, 0, 0, 0, 4, 4, 8, 384, 1, 1],
+                [3, 0, 0, 0, 2, 2, 4, 16, 1, 1],
+                [3, 2, 0, 4, 2, 2, 4, 16, 1, 1]
+            ],
+            "seq": [{ "s": 1, "item": "Beryl", "scu": 456 }]
+        });
+        for cam_m in 0..3_u8 {
+            let pm = render_iso_stage(
+                hull_c.as_object().expect("hull_c"),
+                1,
+                cam_m,
+                &DARK_PAL,
+                Lang::En,
+                360,
+                204,
+                1.0,
+                &mut font_sys,
+                &mut swash_cache,
+                "Inter",
+            )
+            .expect("hull_c pixmap");
+            assert!(pm.data().iter().any(|&b| b != 0));
+        }
     }
 }

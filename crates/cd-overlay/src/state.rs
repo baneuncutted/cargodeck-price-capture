@@ -3,7 +3,7 @@
 
 use crate::palette::OverlayTheme;
 use cd_core::config::Config;
-use cd_core::flightnav::{norm_loc_match, pick_nav_stop_idx, AutoLoadCache};
+use cd_core::flightnav::{norm_loc_match, pick_nav_stop_idx, resolve_astro, AutoLoadCache};
 use cd_core::i18n::Lang;
 use cd_core::telemetry::{StopVisitTracker, TelemetryState};
 use serde_json::{json, Value};
@@ -211,13 +211,11 @@ impl OverlaySnapshot {
                     let step = json_usize(act.get("step"), 0).min(stops.len() - 1);
                     let aid = json_str(act.get("id"));
                     let idx = pick_nav_stop_idx(stops, step, self.tel.as_ref(), visit_tracker, aid);
-                    if !loc_cur.is_empty()
-                        && norm_loc_match(loc_cur, json_str(stops[idx].get("name")))
-                    {
+                    if stop_matches_current_loc(self.tel.as_ref(), loc_cur, &stops[idx]) {
                         return auto_load.stop_auto_load(&stops[idx]);
                     }
-                    if !loc_cur.is_empty()
-                        && norm_loc_match(loc_cur, json_str(stops[step].get("name")))
+                    if idx != step
+                        && stop_matches_current_loc(self.tel.as_ref(), loc_cur, &stops[step])
                     {
                         return auto_load.stop_auto_load(&stops[step]);
                     }
@@ -262,11 +260,20 @@ impl OverlaySnapshot {
             return true;
         }
         if tel.landed == Some(true) && !tel.loc.trim().is_empty() {
+            let loc_cur = tel.loc.trim();
             if let Some(act) = self.data.get("active").and_then(Value::as_object) {
                 if let Some(stops) = act.get("stops").and_then(Value::as_array) {
                     if !stops.is_empty() {
                         let step = json_usize(act.get("step"), 0).min(stops.len() - 1);
-                        if norm_loc_match(&tel.loc, json_str(stops[step].get("name")))
+                        let aid = json_str(act.get("id"));
+                        let idx = pick_nav_stop_idx(stops, step, Some(tel), visit_tracker, aid);
+                        if stop_matches_current_loc(Some(tel), loc_cur, &stops[idx])
+                            && !auto_load.stop_auto_load(&stops[idx])
+                        {
+                            return true;
+                        }
+                        if idx != step
+                            && stop_matches_current_loc(Some(tel), loc_cur, &stops[step])
                             && !auto_load.stop_auto_load(&stops[step])
                         {
                             return true;
@@ -324,6 +331,15 @@ impl OverlaySnapshot {
         };
         let dim = if self.oled_dim { 0.55 } else { 1.0 };
         ((255.0 * mul * dim).round() as i32).clamp(10, 255) as u8
+    }
+
+    /// Active OLED pixel-shift offset clamped to `[-2, 2]`, or `(0, 0)` when OLED protection is off.
+    pub fn effective_oled_shift(&self) -> (i32, i32) {
+        if self.oled {
+            (self.oled_shift.0.clamp(-2, 2), self.oled_shift.1.clamp(-2, 2))
+        } else {
+            (0, 0)
+        }
     }
 
     /// Returns the matching interactive hit zone for window-local cursor coordinates `(px, py)`,
@@ -580,6 +596,28 @@ pub fn sample_test_data(mode: u8) -> (TelemetryState, Value) {
     (tel, data)
 }
 
+fn stop_matches_current_loc(tel: Option<&TelemetryState>, loc_cur: &str, stop: &Value) -> bool {
+    if loc_cur.is_empty() || !norm_loc_match(loc_cur, json_str(stop.get("name"))) {
+        return false;
+    }
+    let Some(t) = tel else {
+        return true;
+    };
+    let mut cur_parts: Vec<&str> = Vec::with_capacity(t.loc_path.len() + 1);
+    cur_parts.push(loc_cur);
+    for p in &t.loc_path {
+        cur_parts.push(p.as_str());
+    }
+    let (cur_sys, _, _) = resolve_astro(&t.system, &cur_parts);
+    let stop_parts = [
+        json_str(stop.get("name")),
+        json_str(stop.get("place")),
+        json_str(stop.get("key")),
+    ];
+    let (stop_sys, _, _) = resolve_astro(json_str(stop.get("sys")), &stop_parts);
+    cur_sys.is_empty() || stop_sys.is_empty() || cur_sys.eq_ignore_ascii_case(&stop_sys)
+}
+
 pub(crate) fn json_str(v: Option<&Value>) -> &str {
     v.and_then(Value::as_str).unwrap_or("")
 }
@@ -755,6 +793,25 @@ mod tests {
         assert_eq!(snap.effective_global_alpha(), 10);
         snap.ghost_mul = 1.0;
         assert_eq!(snap.effective_global_alpha(), 140);
+    }
+
+    #[test]
+    fn effective_oled_shift_gates_on_oled_flag_and_clamps_range() {
+        let mut snap = OverlaySnapshot {
+            oled: false,
+            oled_shift: (2, -1),
+            ..OverlaySnapshot::default()
+        };
+        assert_eq!(snap.effective_oled_shift(), (0, 0));
+
+        snap.oled = true;
+        assert_eq!(snap.effective_oled_shift(), (2, -1));
+
+        snap.oled_shift = (15, -42);
+        assert_eq!(snap.effective_oled_shift(), (2, -2));
+
+        snap.oled_shift = (-3, 0);
+        assert_eq!(snap.effective_oled_shift(), (-2, 0));
     }
 
     #[test]

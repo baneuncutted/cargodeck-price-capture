@@ -1,4 +1,6 @@
 use image::RgbImage;
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::OcrLine;
@@ -9,15 +11,98 @@ pub struct TabHint {
     pub conf: f32,
 }
 
-/// Extracts uppercase ASCII letters only so noisy `"BUY "` / `"[SELL]"` / `"BUY | SELL"` tags match cleanly.
-pub(crate) fn ascii_tag(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphabetic() {
-            out.push(b.to_ascii_uppercase() as char);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabTag {
+    Buy,
+    Sell,
+    BuySell,
+}
+
+static BUY_TAG_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^[B8]UY$").expect("valid BUY_TAG_RE"));
+static SELL_TAG_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^[S5$]E[L1I][L1I]$").expect("valid SELL_TAG_RE"));
+static BUYSELL_TAG_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^[B8]UY(?:[\s|/\\\-•·:]+|\s+[Il1]\s+)?[S5$]E[L1I][L1I]$")
+        .expect("valid BUYSELL_TAG_RE")
+});
+
+fn is_outer_wrapper(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '[' | ']'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '|'
+                | '/'
+                | '\\'
+                | '-'
+                | '_'
+                | '—'
+                | '–'
+                | '•'
+                | '·'
+                | ':'
+                | ';'
+                | '.'
+                | ','
+                | '!'
+                | '?'
+                | '\''
+                | '"'
+                | '`'
+                | '~'
+                | '*'
+                | '+'
+                | '='
+                | '^'
+                | '#'
+                | '@'
+        )
+}
+
+/// Classifies standalone `BUY`, `SELL`, or fused `BUY | SELL` tab labels while trimming outer
+/// wrapper punctuation and optional whitespace-separated `I`/`l` border glyphs without stripping
+/// interior digits or currency signs.
+pub(crate) fn classify_tab_tag(s: &str) -> Option<TabTag> {
+    let mut trimmed = s.trim_matches(is_outer_wrapper);
+    loop {
+        let before = trimmed;
+        if let Some(rest) = trimmed
+            .strip_prefix('I')
+            .or_else(|| trimmed.strip_prefix('l'))
+        {
+            if rest.starts_with(char::is_whitespace) {
+                trimmed = rest.trim_matches(is_outer_wrapper);
+            }
+        }
+        if let Some(rest) = trimmed
+            .strip_suffix('I')
+            .or_else(|| trimmed.strip_suffix('l'))
+        {
+            if rest.ends_with(char::is_whitespace) {
+                trimmed = rest.trim_matches(is_outer_wrapper);
+            }
+        }
+        if trimmed == before {
+            break;
         }
     }
-    out
+
+    if BUY_TAG_RE.is_match(trimmed) {
+        Some(TabTag::Buy)
+    } else if SELL_TAG_RE.is_match(trimmed) {
+        Some(TabTag::Sell)
+    } else if BUYSELL_TAG_RE.is_match(trimmed) {
+        Some(TabTag::BuySell)
+    } else {
+        None
+    }
 }
 
 /// Compares visual brightness/highlight of the `BUY` and `SELL` tabs (or a fused `"BUYSELL"` box)
@@ -38,23 +123,25 @@ pub fn detect_tab_highlight(img: &RgbImage, lines: &[OcrLine], min_conf: f32) ->
     let mut max_y = 0i32;
 
     for l in lines {
+        if l.t.is_empty() || l.c < min_conf || l.h <= 4 || l.w <= 4 {
+            continue;
+        }
         if l.y < min_y {
             min_y = l.y;
         }
         if l.y + l.h > max_y {
             max_y = l.y + l.h;
         }
-        if l.t.is_empty() || l.c < min_conf || l.h <= 4 || l.w <= 4 {
-            continue;
+        match classify_tab_tag(&l.t) {
+            Some(TabTag::Buy) => buys.push(l),
+            Some(TabTag::Sell) => sells.push(l),
+            Some(TabTag::BuySell) if (l.w as f64) >= (l.h as f64) * 2.5 => fused.push(l),
+            _ => {}
         }
-        let tag = ascii_tag(&l.t);
-        if tag == "BUY" {
-            buys.push(l);
-        } else if tag == "SELL" {
-            sells.push(l);
-        } else if tag == "BUYSELL" && (l.w as f64) >= (l.h as f64) * 2.5 {
-            fused.push(l);
-        }
+    }
+
+    if (buys.is_empty() || sells.is_empty()) && fused.is_empty() {
+        return None;
     }
 
     let span_y = ((ih as f64) * 0.25).max((max_y - min_y) as f64);
@@ -110,10 +197,18 @@ pub fn detect_tab_highlight(img: &RgbImage, lines: &[OcrLine], min_conf: f32) ->
         if let Some(f) = top_f {
             if f.w > 0 {
                 let bw = (((f.w as f64) * 0.42).round() as i32).max(4);
+                let (sa, ca) = (f.a as f64).sin_cos();
+                let fcx = f.x as f64 + f.w as f64 * 0.5;
+                let fcy = f.y as f64 + f.h as f64 * 0.5;
+                let du = (f.w - bw) as f64 * 0.5;
+                let bcx = fcx - du * ca;
+                let bcy = fcy - du * sa;
+                let scx = fcx + du * ca;
+                let scy = fcy + du * sa;
                 best_b = Some(OcrLine {
                     t: "BUY".to_string(),
-                    x: f.x,
-                    y: f.y,
+                    x: (bcx - bw as f64 * 0.5).round() as i32,
+                    y: (bcy - f.h as f64 * 0.5).round() as i32,
                     w: bw,
                     h: f.h,
                     c: f.c,
@@ -121,14 +216,14 @@ pub fn detect_tab_highlight(img: &RgbImage, lines: &[OcrLine], min_conf: f32) ->
                 });
                 best_s = Some(OcrLine {
                     t: "SELL".to_string(),
-                    x: f.x + f.w - bw,
-                    y: f.y,
+                    x: (scx - bw as f64 * 0.5).round() as i32,
+                    y: (scy - f.h as f64 * 0.5).round() as i32,
                     w: bw,
                     h: f.h,
                     c: f.c,
                     a: f.a,
                 });
-                best_dx = (f.w - bw).max(1) as f64;
+                best_dx = ((f.w - bw) as f64 * ca.abs()).max(1.0);
             }
         }
     }
@@ -310,5 +405,40 @@ mod tests {
             mk_line("SELL", 340, 60, 70, 22, 0.95),
         ];
         assert!(detect_tab_highlight(&img, &lines, 0.65).is_none());
+    }
+
+    #[test]
+    fn classify_tab_tag_handles_ocr_lookalikes_and_rejects_prices() {
+        assert_eq!(classify_tab_tag("BUY"), Some(TabTag::Buy));
+        assert_eq!(classify_tab_tag("[8UY]"), Some(TabTag::Buy));
+        assert_eq!(classify_tab_tag("I BUY I"), Some(TabTag::Buy));
+        assert_eq!(classify_tab_tag("l buy l"), Some(TabTag::Buy));
+        assert_eq!(classify_tab_tag("5ELL"), Some(TabTag::Sell));
+        assert_eq!(classify_tab_tag("$ELL"), Some(TabTag::Sell));
+        assert_eq!(classify_tab_tag("SEL1"), Some(TabTag::Sell));
+        assert_eq!(classify_tab_tag("BUY I SELL"), Some(TabTag::BuySell));
+        assert_eq!(classify_tab_tag("| 8UY • 5EL1 |"), Some(TabTag::BuySell));
+        assert_eq!(classify_tab_tag("BUYSELL"), Some(TabTag::BuySell));
+
+        assert_eq!(classify_tab_tag("BUY ¤1,250"), None);
+        assert_eq!(classify_tab_tag("SELL 100"), None);
+        assert_eq!(classify_tab_tag("QUICK BUY"), None);
+        assert_eq!(classify_tab_tag("CANNOT SELL"), None);
+    }
+
+    #[test]
+    fn tilted_fused_buysell_rotates_split_centers() {
+        let mut img = RgbImage::from_pixel(800, 600, Rgb([15, 18, 22]));
+        // Fused box centered at (320, 140), w=240, h=24, tilted by +0.35 rad (~20 deg).
+        // du = (240 - 101) * 0.5 = 69.5; cos(0.35) ~= 0.939, sin(0.35) ~= 0.343
+        // BUY center ~= (255, 116), SELL center ~= (385, 164).
+        // Put dim glow at horizontal unrotated right (385, 140) and bright glow at rotated SELL (385, 164).
+        fill_rect(&mut img, 215, 86, 295, 146, [25, 28, 34]);
+        fill_rect(&mut img, 345, 140, 425, 200, [60, 215, 245]);
+        let mut fused = mk_line("BUY I SELL", 200, 128, 240, 24, 0.92);
+        fused.a = 0.35;
+        let lines = vec![fused, mk_line("COMMODITIES", 200, 520, 180, 24, 0.95)];
+        let hint = detect_tab_highlight(&img, &lines, 0.65).expect("tilted fused tab hint");
+        assert_eq!(hint.hint, "BUYS");
     }
 }

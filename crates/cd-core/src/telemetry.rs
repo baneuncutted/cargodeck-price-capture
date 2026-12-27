@@ -8,8 +8,10 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -683,6 +685,7 @@ pub struct StopVisitTracker {
     last_step: usize,
     stops: HashMap<(String, usize), StopVisitRec>,
     stop_names: HashMap<(String, usize), String>,
+    away_from_next: HashSet<(String, usize)>,
 }
 
 impl StopVisitTracker {
@@ -695,6 +698,7 @@ impl StopVisitTracker {
         self.last_step = 0;
         self.stops.clear();
         self.stop_names.clear();
+        self.away_from_next.clear();
     }
 
     /// Marks the active stop `(aid, last_step)` as traded after confirming `shop_or_loc` matches `stop_name`.
@@ -711,6 +715,7 @@ impl StopVisitTracker {
             self.last_step = 0;
             self.stops.clear();
             self.stop_names.clear();
+            self.away_from_next.clear();
         }
         let active_key = (aid.to_string(), self.last_step);
         if let Some(known_nm) = self.stop_names.get(&active_key) {
@@ -738,6 +743,7 @@ impl StopVisitTracker {
             self.route_id = aid.to_string();
             self.stops.clear();
             self.stop_names.clear();
+            self.away_from_next.clear();
         }
         self.last_step = step;
         if !cur_nm.is_empty() {
@@ -754,9 +760,28 @@ impl StopVisitTracker {
         self.stops.retain(|(k_aid, st), _| !(k_aid == aid && *st >= step));
         self.stop_names
             .retain(|(k_aid, st), _| !(k_aid == aid && *st >= step));
+        self.away_from_next
+            .retain(|(k_aid, st)| !(k_aid == aid && *st >= step));
         if aid == self.route_id && self.last_step >= step {
             self.last_step = step;
         }
+    }
+
+    pub fn note_away_from_next(&mut self, aid: &str, step: usize, at_next: bool) {
+        if aid != self.route_id {
+            self.route_id = aid.to_string();
+            self.last_step = step;
+            self.stops.clear();
+            self.stop_names.clear();
+            self.away_from_next.clear();
+        }
+        if !at_next {
+            self.away_from_next.insert((aid.to_string(), step));
+        }
+    }
+
+    pub fn was_away_from_next(&self, aid: &str, step: usize) -> bool {
+        self.away_from_next.contains(&(aid.to_string(), step))
     }
 
     pub fn has_visited_or_traded(&self, aid: &str, step: usize) -> bool {
@@ -779,6 +804,18 @@ impl StopVisitTracker {
         tel: &TelemetryState,
         now_ms: u64,
     ) -> bool {
+        self.update_with_sys(aid, stop_name, step, tel, now_ms, "")
+    }
+
+    pub fn update_with_sys(
+        &mut self,
+        aid: &str,
+        stop_name: &str,
+        step: usize,
+        tel: &TelemetryState,
+        now_ms: u64,
+        stop_sys: &str,
+    ) -> bool {
         if !tel.in_game || tel.in_menu {
             return false;
         }
@@ -795,12 +832,36 @@ impl StopVisitTracker {
         let alt_m = tel.alt_m.filter(|v| v.is_finite());
         let radar_m = tel.radar_alt_m.filter(|v| v.is_finite());
         let ph = tel.phase.as_str();
-        let at_cur = !loc_cur.is_empty() && crate::flightnav::norm_loc_match(loc_cur, cur_nm);
+        let loc_path_joined = tel.loc_path.join(" ");
+        let cur_sys = {
+            let resolved =
+                crate::flightnav::resolve_astro(&tel.system, &[loc_cur, loc_path_joined.as_str()])
+                    .0;
+            if !resolved.is_empty() {
+                resolved
+            } else {
+                tel.system.trim().to_string()
+            }
+        };
+        let stop_sys_norm = {
+            let resolved = crate::flightnav::resolve_astro(stop_sys, &[cur_nm]).0;
+            if !resolved.is_empty() {
+                resolved
+            } else {
+                stop_sys.trim().to_string()
+            }
+        };
+        let sys_ok = cur_sys.is_empty()
+            || stop_sys_norm.is_empty()
+            || cur_sys.eq_ignore_ascii_case(&stop_sys_norm);
+        let at_cur =
+            !loc_cur.is_empty() && sys_ok && crate::flightnav::norm_loc_match(loc_cur, cur_nm);
 
         if aid != self.route_id {
             self.route_id = aid.to_string();
             self.stops.clear();
             self.stop_names.clear();
+            self.away_from_next.clear();
         }
         self.last_step = step;
         let key = (aid.to_string(), step);
@@ -811,7 +872,7 @@ impl StopVisitTracker {
             return true;
         }
 
-        if at_cur && !in_ship {
+        if at_cur && !in_ship && landed != Some(false) {
             if let Some(prev_ms) = rec.foot_last_ms {
                 let dt = (now_ms.saturating_sub(prev_ms) as f64 / 1000.0).clamp(0.0, 5.0);
                 rec.on_foot_secs += dt;
@@ -1059,6 +1120,18 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
+fn read_tag(buf: &[u8], pos: &mut usize) -> Option<(u32, u8)> {
+    let tag = read_varint(buf, pos)?;
+    if tag > u64::from(u32::MAX) {
+        return None;
+    }
+    let fn_num = (tag >> 3) as u32;
+    if fn_num == 0 {
+        return None;
+    }
+    Some((fn_num, (tag & 7) as u8))
+}
+
 fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let ln = read_varint(buf, pos)?;
     let ln_usize = usize::try_from(ln).ok()?;
@@ -1123,11 +1196,9 @@ fn dec_avail_active(buf: &[u8]) -> bool {
     let mut act = false;
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if wt == 0 && fn_num == 2 {
             let Some(v) = read_varint(buf, &mut pos) else {
                 break;
@@ -1145,11 +1216,9 @@ fn dec_gauge_pct(buf: &[u8]) -> Option<f32> {
     let mut mx: Option<f32> = None;
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if wt == 5 && (fn_num == 1 || fn_num == 2) {
             let Some(v) = read_f32(buf, &mut pos) else {
                 break;
@@ -1182,11 +1251,9 @@ fn dec_loc_name(buf: &[u8]) -> String {
     let mut disp = String::new();
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if wt == 2 && (fn_num == 1 || fn_num == 2) {
             let Some(sl) = read_bytes(buf, &mut pos) else {
                 break;
@@ -1212,11 +1279,9 @@ fn dec_contract_details(buf: &[u8]) -> TelemetryContract {
     let mut c = TelemetryContract::default();
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if wt == 2 && matches!(fn_num, 1..=4) {
             let Some(sl) = read_bytes(buf, &mut pos) else {
                 break;
@@ -1229,11 +1294,9 @@ fn dec_contract_details(buf: &[u8]) -> TelemetryContract {
                     let mut opos = 0;
                     let mut otxt = String::new();
                     while opos < sl.len() {
-                        let Some(otag) = read_varint(sl, &mut opos) else {
+                        let Some((ofn, owt)) = read_tag(sl, &mut opos) else {
                             break;
                         };
-                        let ofn = (otag >> 3) as u32;
-                        let owt = (otag & 7) as u8;
                         if ofn == 1 && owt == 2 {
                             let Some(osl) = read_bytes(sl, &mut opos) else {
                                 break;
@@ -1274,11 +1337,9 @@ pub fn decode_response_frame(buf: &[u8]) -> RawTelFrame {
     let mut f = RawTelFrame::default();
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if wt != 2 {
             if !skip_field(buf, &mut pos, wt) {
                 break;
@@ -1292,11 +1353,9 @@ pub fn decode_response_frame(buf: &[u8]) -> RawTelFrame {
             1 => {
                 let mut p = 0;
                 while p < sl.len() {
-                    let Some(ht) = read_varint(sl, &mut p) else {
+                    let Some((hfn, hwt)) = read_tag(sl, &mut p) else {
                         break;
                     };
-                    let hfn = (ht >> 3) as u32;
-                    let hwt = (ht & 7) as u8;
                     if hfn == 1 && hwt == 0 {
                         let Some(seq) = read_varint(sl, &mut p) else {
                             break;
@@ -1320,11 +1379,9 @@ pub fn decode_response_frame(buf: &[u8]) -> RawTelFrame {
 fn decode_weapons(buf: &[u8], f: &mut RawTelFrame) {
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if fn_num == 5 && wt == 2 {
             let Some(sl) = read_bytes(buf, &mut pos) else {
                 break;
@@ -1333,11 +1390,9 @@ fn decode_weapons(buf: &[u8], f: &mut RawTelFrame) {
             let mut ct: i32 = 0;
             let mut amt: i32 = 0;
             while p < sl.len() {
-                let Some(ct_tag) = read_varint(sl, &mut p) else {
+                let Some((cfn, cwt)) = read_tag(sl, &mut p) else {
                     break;
                 };
-                let cfn = (ct_tag >> 3) as u32;
-                let cwt = (ct_tag & 7) as u8;
                 if cwt == 0 && (cfn == 1 || cfn == 2) {
                     let Some(v) = read_varint(sl, &mut p) else {
                         break;
@@ -1365,11 +1420,9 @@ fn decode_weapons(buf: &[u8], f: &mut RawTelFrame) {
 fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if fn_num == 2 && wt == 2 {
             let Some(sl) = read_bytes(buf, &mut pos) else {
                 break;
@@ -1378,11 +1431,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
             f.health.get_or_insert(0.0);
             let mut p = 0;
             while p < sl.len() {
-                let Some(st) = read_varint(sl, &mut p) else {
+                let Some((sfn, swt)) = read_tag(sl, &mut p) else {
                     break;
                 };
-                let sfn = (st >> 3) as u32;
-                let swt = (st & 7) as u8;
                 if swt == 2 && (sfn == 1 || sfn == 2) {
                     let Some(sv) = read_bytes(sl, &mut p) else {
                         break;
@@ -1404,11 +1455,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                     };
                     let mut dp = 0;
                     while dp < sv.len() {
-                        let Some(dt) = read_varint(sv, &mut dp) else {
+                        let Some((dfn, dwt)) = read_tag(sv, &mut dp) else {
                             break;
                         };
-                        let dfn = (dt >> 3) as u32;
-                        let dwt = (dt & 7) as u8;
                         if dfn == 1 && dwt == 0 {
                             let Some(dv) = read_varint(sv, &mut dp) else {
                                 break;
@@ -1429,11 +1478,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                     };
                     let mut ap = 0;
                     while ap < sv.len() {
-                        let Some(at) = read_varint(sv, &mut ap) else {
+                        let Some((afn, awt)) = read_tag(sv, &mut ap) else {
                             break;
                         };
-                        let afn = (at >> 3) as u32;
-                        let awt = (at & 7) as u8;
                         if awt == 0 && matches!(afn, 8..=10) {
                             let Some(av) = read_varint(sv, &mut ap) else {
                                 break;
@@ -1464,11 +1511,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                     f.shields_on = Some(false);
                     let mut pp = 0;
                     while pp < sv.len() {
-                        let Some(pt) = read_varint(sv, &mut pp) else {
+                        let Some((pfn, pwt)) = read_tag(sv, &mut pp) else {
                             break;
                         };
-                        let pfn = (pt >> 3) as u32;
-                        let pwt = (pt & 7) as u8;
                         if pwt == 0 {
                             let Some(pv) = read_varint(sv, &mut pp) else {
                                 break;
@@ -1502,11 +1547,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                     f.shield.get_or_insert(0.0);
                     let mut sp = 0;
                     while sp < sv.len() {
-                        let Some(sht) = read_varint(sv, &mut sp) else {
+                        let Some((shfn, shwt)) = read_tag(sv, &mut sp) else {
                             break;
                         };
-                        let shfn = (sht >> 3) as u32;
-                        let shwt = (sht & 7) as u8;
                         if shfn == 1 && shwt == 5 {
                             let Some(v) = read_f32(sv, &mut sp) else {
                                 break;
@@ -1542,11 +1585,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                     };
                     let mut mp = 0;
                     while mp < sv.len() {
-                        let Some(mt) = read_varint(sv, &mut mp) else {
+                        let Some((mfn, mwt)) = read_tag(sv, &mut mp) else {
                             break;
                         };
-                        let mfn = (mt >> 3) as u32;
-                        let mwt = (mt & 7) as u8;
                         if mfn == 1 && mwt == 0 {
                             let Some(mv) = read_varint(sv, &mut mp) else {
                                 break;
@@ -1574,11 +1615,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
 fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if wt != 2 {
             if !skip_field(buf, &mut pos, wt) {
                 break;
@@ -1593,11 +1632,9 @@ fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
                 f.is_landed.get_or_insert(false);
                 let mut p = 0;
                 while p < sl.len() {
-                    let Some(st) = read_varint(sl, &mut p) else {
+                    let Some((sfn, swt)) = read_tag(sl, &mut p) else {
                         break;
                     };
-                    let sfn = (st >> 3) as u32;
-                    let swt = (st & 7) as u8;
                     if sfn == 1 && swt == 0 {
                         let Some(v) = read_varint(sl, &mut p) else {
                             break;
@@ -1623,11 +1660,9 @@ fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
             2 => {
                 let mut p = 0;
                 while p < sl.len() {
-                    let Some(st) = read_varint(sl, &mut p) else {
+                    let Some((sfn, swt)) = read_tag(sl, &mut p) else {
                         break;
                     };
-                    let sfn = (st >> 3) as u32;
-                    let swt = (st & 7) as u8;
                     if sfn == 5 && swt == 2 {
                         let Some(cv) = read_bytes(sl, &mut p) else {
                             break;
@@ -1642,14 +1677,12 @@ fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
                 f.speed_ms.get_or_insert(0.0);
                 f.h2_fuel.get_or_insert(0.0);
                 f.qt_fuel.get_or_insert(0.0);
-                f.alt_m.get_or_insert(0.0);
+                // Leave alt_m as None when proto3 omits field 6 (deep space), matching radar_alt_m.
                 let mut p = 0;
                 while p < sl.len() {
-                    let Some(it) = read_varint(sl, &mut p) else {
+                    let Some((ifn, iwt)) = read_tag(sl, &mut p) else {
                         break;
                     };
-                    let ifn = (it >> 3) as u32;
-                    let iwt = (it & 7) as u8;
                     if iwt == 5 {
                         let Some(fv) = read_f32(sl, &mut p) else {
                             break;
@@ -1671,11 +1704,9 @@ fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
                         f.boost_pct.get_or_insert(0.0);
                         let mut bp = 0;
                         while bp < bsl.len() {
-                            let Some(bt) = read_varint(bsl, &mut bp) else {
+                            let Some((bfn, bwt)) = read_tag(bsl, &mut bp) else {
                                 break;
                             };
-                            let bfn = (bt >> 3) as u32;
-                            let bwt = (bt & 7) as u8;
                             if bfn == 3 && bwt == 5 {
                                 let Some(bv) = read_f32(bsl, &mut bp) else {
                                     break;
@@ -1699,11 +1730,9 @@ fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
 fn decode_quantum(buf: &[u8], f: &mut RawTelFrame) {
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if fn_num == 1 && wt == 0 {
             let Some(v) = read_varint(buf, &mut pos) else {
                 break;
@@ -1743,22 +1772,18 @@ fn decode_quantum(buf: &[u8], f: &mut RawTelFrame) {
 fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if fn_num == 1 && wt == 2 {
             let Some(vsl) = read_bytes(buf, &mut pos) else {
                 break;
             };
             let mut vp = 0;
             while vp < vsl.len() {
-                let Some(vt) = read_varint(vsl, &mut vp) else {
+                let Some((vfn, vwt)) = read_tag(vsl, &mut vp) else {
                     break;
                 };
-                let vfn = (vt >> 3) as u32;
-                let vwt = (vt & 7) as u8;
                 if vfn == 2 && vwt == 2 {
                     let Some(osl) = read_bytes(vsl, &mut vp) else {
                         break;
@@ -1781,11 +1806,9 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
             f.uec.get_or_insert(0);
             let mut p = 0;
             while p < sl.len() {
-                let Some(st) = read_varint(sl, &mut p) else {
+                let Some((sfn, swt)) = read_tag(sl, &mut p) else {
                     break;
                 };
-                let sfn = (st >> 3) as u32;
-                let swt = (st & 7) as u8;
                 if swt == 0 {
                     let Some(v) = read_varint(sl, &mut p) else {
                         break;
@@ -1804,11 +1827,9 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
                     };
                     let mut lp = 0;
                     while lp < lsl.len() {
-                        let Some(lt) = read_varint(lsl, &mut lp) else {
+                        let Some((lfn, lwt)) = read_tag(lsl, &mut lp) else {
                             break;
                         };
-                        let lfn = (lt >> 3) as u32;
-                        let lwt = (lt & 7) as u8;
                         if lfn == 1 && lwt == 2 {
                             let Some(nsl) = read_bytes(lsl, &mut lp) else {
                                 break;
@@ -1838,11 +1859,9 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
                     f.has_contract = true;
                     let mut cp = 0;
                     while cp < csl.len() {
-                        let Some(ct) = read_varint(csl, &mut cp) else {
+                        let Some((cfn, cwt)) = read_tag(csl, &mut cp) else {
                             break;
                         };
-                        let cfn = (ct >> 3) as u32;
-                        let cwt = (ct & 7) as u8;
                         if cfn == 1 && cwt == 0 {
                             let Some(cv) = read_varint(csl, &mut cp) else {
                                 break;
@@ -1868,11 +1887,9 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
             let mut breath = false;
             let mut ep = 0;
             while ep < esl.len() {
-                let Some(et) = read_varint(esl, &mut ep) else {
+                let Some((efn, ewt)) = read_tag(esl, &mut ep) else {
                     break;
                 };
-                let efn = (et >> 3) as u32;
-                let ewt = (et & 7) as u8;
                 if efn == 1 && ewt == 5 {
                     let Some(v) = read_f32(esl, &mut ep) else {
                         break;
@@ -1906,11 +1923,9 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
 fn decode_game(buf: &[u8], f: &mut RawTelFrame) {
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
+        let Some((fn_num, wt)) = read_tag(buf, &mut pos) else {
             break;
         };
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 7) as u8;
         if wt == 0 && (fn_num == 1 || fn_num == 2) {
             let Some(v) = read_varint(buf, &mut pos) else {
                 break;
@@ -1927,11 +1942,9 @@ fn decode_game(buf: &[u8], f: &mut RawTelFrame) {
             f.has_debug = true;
             let mut dp = 0;
             while dp < dsl.len() {
-                let Some(dt) = read_varint(dsl, &mut dp) else {
+                let Some((dfn, dwt)) = read_tag(dsl, &mut dp) else {
                     break;
                 };
-                let dfn = (dt >> 3) as u32;
-                let dwt = (dt & 7) as u8;
                 if dfn == 7 && dwt == 2 {
                     let Some(nsl) = read_bytes(dsl, &mut dp) else {
                         break;
@@ -1941,11 +1954,9 @@ fn decode_game(buf: &[u8], f: &mut RawTelFrame) {
                     }
                     let mut np = 0;
                     while np < nsl.len() {
-                        let Some(nt) = read_varint(nsl, &mut np) else {
+                        let Some((nfn, nwt)) = read_tag(nsl, &mut np) else {
                             break;
                         };
-                        let nfn = (nt >> 3) as u32;
-                        let nwt = (nt & 7) as u8;
                         if nfn == 1 && nwt == 5 {
                             let Some(v) = read_f32(nsl, &mut np) else {
                                 break;
@@ -1969,11 +1980,9 @@ fn decode_game(buf: &[u8], f: &mut RawTelFrame) {
                     f.server_hitches.get_or_insert(0);
                     let mut svp = 0;
                     while svp < svsl.len() {
-                        let Some(svt) = read_varint(svsl, &mut svp) else {
+                        let Some((svfn, svwt)) = read_tag(svsl, &mut svp) else {
                             break;
                         };
-                        let svfn = (svt >> 3) as u32;
-                        let svwt = (svt & 7) as u8;
                         if svfn == 1 && svwt == 5 {
                             let Some(v) = read_f32(svsl, &mut svp) else {
                                 break;
@@ -2030,14 +2039,16 @@ pub fn compute_phase(f: &RawTelFrame, prev_phase: &str) -> &'static str {
     let (in_atmo, low_planet) = if prev_phase == "atmo" {
         (
             f.atmo > 0.0005,
-            f.alt_m.is_some_and(|a| a < 28_000.0)
-                && f.radar_alt_m.is_none_or(|r| r < 17_000.0),
+            f.alt_m.is_some_and(|a| {
+                a.is_finite() && a < 28_000.0 && (a != 0.0 || f.radar_alt_m.is_some())
+            }) && f.radar_alt_m.is_none_or(|r| r.is_finite() && r < 17_000.0),
         )
     } else {
         (
             f.atmo > 0.002,
-            f.alt_m.is_some_and(|a| a < 25_000.0)
-                && f.radar_alt_m.is_none_or(|r| r < 15_000.0),
+            f.alt_m.is_some_and(|a| {
+                a.is_finite() && a < 25_000.0 && (a != 0.0 || f.radar_alt_m.is_some())
+            }) && f.radar_alt_m.is_none_or(|r| r.is_finite() && r < 15_000.0),
         )
     };
     let near_station = f.armistice && speed_ms < 95.0 && f.alt_m.is_none_or(|a| a < 8_000.0);
@@ -2532,8 +2543,13 @@ fn detect_sc_process_sync() -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("tasklist")
+        let tasklist = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("tasklist"));
+        let out = std::process::Command::new(tasklist)
             .args(["/FI", "IMAGENAME eq StarCitizen.exe", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
@@ -2557,6 +2573,17 @@ pub async fn diagnose_telemetry(
     pass: &str,
     lang: crate::Lang,
 ) -> Vec<TelemetryDiagLine> {
+    diagnose_telemetry_with_context(addr, pass, lang, None, "").await
+}
+
+/// Context-aware Telemetry Doctor using live client status and configured `Game.log` path.
+pub async fn diagnose_telemetry_with_context(
+    addr: &str,
+    pass: &str,
+    lang: crate::Lang,
+    live_status: Option<TelemetryStatus>,
+    gamelog_path: &str,
+) -> Vec<TelemetryDiagLine> {
     // Keep fast process detection (1.5s) independent from slow prefix/drive discovery (4s)
     // so a slow disk scan never masks a running StarCitizen.exe process.
     let proc_fut = async {
@@ -2569,11 +2596,12 @@ pub async fn diagnose_telemetry(
         .and_then(Result::ok)
         .unwrap_or(false)
     };
-    let channel_fut = async {
+    let gl_path = gamelog_path.to_string();
+    let channel_fut = async move {
         tokio::time::timeout(
             Duration::from_secs(4),
-            tokio::task::spawn_blocking(|| {
-                crate::gamelog::find_game_log("").and_then(|p| {
+            tokio::task::spawn_blocking(move || {
+                crate::gamelog::find_game_log(&gl_path).and_then(|p| {
                     p.parent()
                         .and_then(|d| d.file_name())
                         .map(|n| n.to_string_lossy().into_owned())
@@ -2681,15 +2709,52 @@ pub async fn diagnose_telemetry(
                 text,
             }
         }
-        Some(_) if port_ok => {
+        Some(_) if live_status == Some(TelemetryStatus::AuthErr) => {
             let text = match lang {
-                crate::Lang::De => "3. Passphrase gesetzt & Format gültig".to_string(),
-                crate::Lang::En => "3. Passphrase set & format valid".to_string(),
-                crate::Lang::Fr => "3. Phrase secrète définie & format valide".to_string(),
+                crate::Lang::De => {
+                    "3. Passphrase von Star Citizen abgelehnt (SC Einstellungen prüfen)".to_string()
+                }
+                crate::Lang::En => {
+                    "3. Passphrase rejected by Star Citizen (check SC settings)".to_string()
+                }
+                crate::Lang::Fr => {
+                    "3. Phrase secrète refusée par Star Citizen (vérifier les paramètres SC)"
+                        .to_string()
+                }
+            };
+            TelemetryDiagLine {
+                ok: false,
+                warn: false,
+                text,
+            }
+        }
+        Some(_) if port_ok && live_status == Some(TelemetryStatus::Live) => {
+            let text = match lang {
+                crate::Lang::De => "3. Passphrase bestätigt & Verbindung aktiv".to_string(),
+                crate::Lang::En => "3. Passphrase verified & connected".to_string(),
+                crate::Lang::Fr => "3. Phrase secrète vérifiée et connectée".to_string(),
             };
             TelemetryDiagLine {
                 ok: true,
                 warn: false,
+                text,
+            }
+        }
+        Some(_) if port_ok => {
+            let text = match lang {
+                crate::Lang::De => {
+                    "3. Passphrase Format gültig (Verbindung noch nicht bestätigt)".to_string()
+                }
+                crate::Lang::En => {
+                    "3. Passphrase format valid (connection not verified yet)".to_string()
+                }
+                crate::Lang::Fr => {
+                    "3. Format de phrase secrète valide (connexion non confirmée)".to_string()
+                }
+            };
+            TelemetryDiagLine {
+                ok: false,
+                warn: true,
                 text,
             }
         }
@@ -2884,6 +2949,9 @@ impl TelemetryClient {
     where
         FT: FnMut(Option<&TelemetryState>),
     {
+        if next.is_none() && self.state_tx.borrow().is_none() {
+            return;
+        }
         on_state(next.as_ref());
         let _ = self.state_tx.send(next);
     }
@@ -3059,10 +3127,27 @@ impl TelemetryClient {
         let conn_abort = conn_task.abort_handle();
         let _conn_guard = AbortOnDrop(conn_task);
 
+        let last_rx_ms = Arc::new(AtomicU64::new(mono_now_ms()));
+        let ping_last_rx = Arc::clone(&last_rx_ms);
         let _ping_guard = ping_pong.map(|mut pp| {
             AbortOnDrop(tokio::spawn(async move {
+                const IDLE_PING_MS: u64 = 15_000;
+                // Stay above gRPC's 5-minute default min ping interval without data.
+                const IDLE_PING_COOLDOWN_MS: u64 = 305_000;
+                let mut last_pinged_rx: Option<u64> = None;
+                let mut last_ping_ms: u64 = 0;
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
+                    let rx = ping_last_rx.load(Ordering::Relaxed);
+                    let now = mono_now_ms();
+                    if now.saturating_sub(rx) < IDLE_PING_MS {
+                        continue;
+                    }
+                    if last_pinged_rx == Some(rx)
+                        && now.saturating_sub(last_ping_ms) < IDLE_PING_COOLDOWN_MS
+                    {
+                        continue;
+                    }
                     let ok = tokio::time::timeout(
                         Duration::from_secs(8),
                         pp.ping(h2::Ping::opaque()),
@@ -3073,6 +3158,8 @@ impl TelemetryClient {
                         conn_abort.abort();
                         break;
                     }
+                    last_pinged_rx = Some(rx);
+                    last_ping_ms = mono_now_ms();
                 }
             }))
         });
@@ -3177,6 +3264,7 @@ impl TelemetryClient {
                 Some(Ok(chunk)) => {
                     let len = chunk.len();
                     if len > 0 {
+                        last_rx_ms.store(mono_now_ms(), Ordering::Relaxed);
                         let _ = body.flow_control().release_capacity(len);
                         buf.extend_from_slice(&chunk);
                     }
@@ -3205,7 +3293,6 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
-    use std::sync::Arc;
     use tokio::net::TcpListener;
 
     // ---- Protobuf test encoder helpers ----
@@ -3922,18 +4009,46 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let accept_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
         });
 
-        let ok_lines = diagnose_telemetry(
-            &format!("127.0.0.1:{port}"),
+        let addr = format!("127.0.0.1:{port}");
+        // Without live_status confirmation, open port + valid passphrase is amber (not green).
+        let unverified = diagnose_telemetry(&addr, "valid-ascii-pass", crate::Lang::En).await;
+        assert_eq!(unverified.len(), 3);
+        assert!(unverified[1].ok);
+        assert!(!unverified[2].ok);
+        assert!(unverified[2].warn);
+
+        // Live status + open port -> green.
+        let verified = diagnose_telemetry_with_context(
+            &addr,
             "valid-ascii-pass",
             crate::Lang::En,
+            Some(TelemetryStatus::Live),
+            "",
         )
         .await;
-        assert_eq!(ok_lines.len(), 3);
-        assert!(ok_lines[1].ok);
-        assert!(ok_lines[2].ok);
+        assert!(verified[1].ok);
+        assert!(verified[2].ok);
+        assert!(!verified[2].warn);
+
+        // AuthErr -> red even when port is open.
+        let rejected = diagnose_telemetry_with_context(
+            &addr,
+            "valid-ascii-pass",
+            crate::Lang::De,
+            Some(TelemetryStatus::AuthErr),
+            "",
+        )
+        .await;
+        assert!(!rejected[2].ok);
+        assert!(!rejected[2].warn);
+        assert!(rejected[2].text.contains("abgelehnt"));
 
         accept_task.abort();
 
@@ -4110,5 +4225,183 @@ mod tests {
         client.stop();
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_task).await;
         hold_task.abort();
+    }
+
+    #[test]
+    fn deep_space_omitted_or_zero_altitude_is_orbit_not_atmo() {
+        // Protobuf deep-space frame: FlightInstruments present, field 6 (altitude) & field 7 (radar) omitted.
+        let mut flt_inst = Vec::new();
+        enc_f32_field(&mut flt_inst, 1, 220.0); // speed_ms
+        enc_f32_field(&mut flt_inst, 2, 0.90);  // h2_fuel
+        enc_f32_field(&mut flt_inst, 3, 0.85);  // qt_fuel
+        let mut flt = Vec::new();
+        enc_bytes_field(&mut flt, 1, &[]); // is_landed=false
+        enc_bytes_field(&mut flt, 3, &flt_inst);
+
+        let mut veh_in = Vec::new();
+        enc_bytes_field(&mut veh_in, 1, b"C2 Hercules");
+        enc_bytes_field(&mut veh_in, 8, &flt);
+        let mut veh = Vec::new();
+        enc_bytes_field(&mut veh, 2, &veh_in);
+
+        let mut actor_st = Vec::new();
+        enc_varint_field(&mut actor_st, 1, 3); // seated
+        let mut actor = Vec::new();
+        enc_bytes_field(&mut actor, 2, &actor_st);
+
+        let mut game = Vec::new();
+        enc_varint_field(&mut game, 1, 3); // InGame
+
+        let mut frame = Vec::new();
+        enc_bytes_field(&mut frame, 3, &veh);
+        enc_bytes_field(&mut frame, 6, &actor);
+        enc_bytes_field(&mut frame, 9, &game);
+
+        let raw = decode_response_frame(&frame);
+        assert_eq!(raw.alt_m, None);
+        assert_eq!(raw.radar_alt_m, None);
+
+        let mut dec = TelemetryDecoder::new();
+        let st = dec.apply_frame(&frame, 1000);
+        assert_eq!(st.phase, "orbit");
+        assert_eq!(st.alt_m, None);
+
+        // Explicit 0.0 altitude in deep space (no radar_alt_m) and non-finite altitudes also stay "orbit".
+        let mut raw_zero = raw.clone();
+        raw_zero.alt_m = Some(0.0);
+        raw_zero.radar_alt_m = None;
+        assert_eq!(compute_phase(&raw_zero, ""), "orbit");
+        assert_eq!(compute_phase(&raw_zero, "atmo"), "orbit");
+
+        let mut raw_nan = raw.clone();
+        raw_nan.alt_m = Some(f32::NAN);
+        assert_eq!(compute_phase(&raw_nan, "atmo"), "orbit");
+        raw_nan.alt_m = Some(f32::NEG_INFINITY);
+        assert_eq!(compute_phase(&raw_nan, "atmo"), "orbit");
+
+        // Sea-level altitude 0.0 WITH radar_alt_m present IS low planetary flight ("atmo").
+        raw_zero.radar_alt_m = Some(10.0);
+        assert_eq!(compute_phase(&raw_zero, ""), "atmo");
+    }
+
+    #[test]
+    fn read_tag_rejects_over_32bit_and_field_zero() {
+        // Field number 0 (tags 0..=7) must be rejected.
+        for wt in 0..=7u8 {
+            let mut pos = 0;
+            assert_eq!(read_tag(&[wt], &mut pos), None);
+        }
+
+        // Tags > u32::MAX must be rejected rather than truncating into a valid field number.
+        let mut over32 = Vec::new();
+        enc_varint(&mut over32, (1u64 << 32) | (1u64 << 3) | 2);
+        let mut pos = 0;
+        assert_eq!(read_tag(&over32, &mut pos), None);
+
+        // Ensure decode_response_frame does not alias a >32-bit tag into header field 1 (seq).
+        let mut malicious = Vec::new();
+        enc_varint(&mut malicious, (1u64 << 35) | (1u64 << 3) | 2);
+        let mut hdr = Vec::new();
+        enc_varint_field(&mut hdr, 1, 999);
+        enc_varint(&mut malicious, hdr.len() as u64);
+        malicious.extend_from_slice(&hdr);
+        let raw = decode_response_frame(&malicious);
+        assert_eq!(raw.seq, 0);
+
+        // Max valid 32-bit tag ((2^29 - 1) << 3 | 2) succeeds.
+        let mut max_valid = Vec::new();
+        enc_varint(&mut max_valid, (0x1FFF_FFFF_u64 << 3) | 2);
+        let mut pos = 0;
+        assert_eq!(read_tag(&max_valid, &mut pos), Some((0x1FFF_FFFF, 2)));
+    }
+
+    #[test]
+    fn stop_visit_tracker_sys_guard_airborne_standup_and_away_from_next() {
+        let mut vt = StopVisitTracker::new();
+
+        // Cross-system Gateway collision: standing at Pyro Gateway in Nyx must NOT visit Stanton stop.
+        let on_foot_nyx_gw = TelemetryState {
+            in_game: true,
+            in_ship: false,
+            system: "Nyx".into(),
+            loc: "Pyro Gateway".into(),
+            phase: "ground".into(),
+            ..Default::default()
+        };
+        for i in 0..=6 {
+            assert!(!vt.update_with_sys(
+                "r-gw",
+                "Pyro Gateway",
+                0,
+                &on_foot_nyx_gw,
+                i * 4000,
+                "Stanton"
+            ));
+        }
+        assert!(!vt.has_visited_or_traded("r-gw", 0));
+
+        // Standing up inside a flying ship (in_ship=false, landed=Some(false)) must NOT accumulate on-foot time.
+        let standing_airborne = TelemetryState {
+            in_game: true,
+            in_ship: false,
+            landed: Some(false),
+            system: "Stanton".into(),
+            loc: "Pyro Gateway".into(),
+            phase: "ground".into(),
+            ..Default::default()
+        };
+        for i in 0..=6 {
+            assert!(!vt.update_with_sys(
+                "r-gw",
+                "Pyro Gateway",
+                0,
+                &standing_airborne,
+                30_000 + i * 4000,
+                "Stanton"
+            ));
+        }
+        assert!(!vt.has_visited_or_traded("r-gw", 0));
+
+        // away_from_next tracking prevents immediate AutoStep when already parked at Stop 1 or after Prev.
+        vt.note_away_from_next("r-gw", 0, true);
+        assert!(!vt.was_away_from_next("r-gw", 0));
+        vt.note_away_from_next("r-gw", 0, false);
+        assert!(vt.was_away_from_next("r-gw", 0));
+        // Rewinding clears away_from_next for step >= target.
+        vt.rewind_to("r-gw", 0);
+        assert!(!vt.was_away_from_next("r-gw", 0));
+        // Route change also clears away_from_next.
+        vt.note_away_from_next("r-gw", 0, false);
+        assert!(vt.was_away_from_next("r-gw", 0));
+        vt.note_away_from_next("r-other", 0, true);
+        assert!(!vt.was_away_from_next("r-gw", 0));
+    }
+
+    #[test]
+    fn publish_state_deduplicates_repeated_none() {
+        let client = TelemetryClient::new();
+        let mut rx = client.subscribe_state();
+        let mut calls = 0usize;
+
+        // Already None -> redundant publish_state(None) is a no-op.
+        client.publish_state(None, &mut |_| calls += 1);
+        assert_eq!(calls, 0);
+        assert!(!rx.has_changed().unwrap());
+
+        // Publishing Some notifies callback + watch subscribers.
+        client.publish_state(Some(TelemetryState::default()), &mut |_| calls += 1);
+        assert_eq!(calls, 1);
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+
+        // Transitioning Some -> None notifies once; subsequent None is suppressed.
+        client.publish_state(None, &mut |_| calls += 1);
+        assert_eq!(calls, 2);
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+
+        client.publish_state(None, &mut |_| calls += 1);
+        assert_eq!(calls, 2);
+        assert!(!rx.has_changed().unwrap());
     }
 }

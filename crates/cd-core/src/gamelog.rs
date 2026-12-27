@@ -158,6 +158,12 @@ fn collect_root_candidates(root: &Path, best: &mut BestLog) {
         best.consider(root.join(ch).join("Game.log"));
         best.consider(root.join("StarCitizen").join(ch).join("Game.log"));
     }
+    let rsi_sc = root.join("Roberts Space Industries").join("StarCitizen");
+    if rsi_sc.is_dir() {
+        for ch in CHANNELS {
+            best.consider(rsi_sc.join(ch).join("Game.log"));
+        }
+    }
     #[cfg(not(windows))]
     {
         for sub in [
@@ -170,7 +176,6 @@ fn collect_root_candidates(root: &Path, best: &mut BestLog) {
                 .join("Program Files")
                 .join("Roberts Space Industries")
                 .join("StarCitizen"),
-            Path::new("Roberts Space Industries").join("StarCitizen"),
         ] {
             let sr = root.join(sub);
             if sr.is_dir() {
@@ -321,8 +326,48 @@ fn map_wine_library_folder(prefix: &Path, raw: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+#[cfg(not(windows))]
+fn collect_lug_roots(xdg_cfg: &Path, roots: &mut Vec<PathBuf>) {
+    let lug_dir = xdg_cfg.join("starcitizen-lug");
+    for conf_name in ["winedir.conf", "gamedir.conf"] {
+        if let Some(txt) = read_capped_string(&lug_dir.join(conf_name), 256 * 1024) {
+            if let Some(line) = txt.lines().map(str::trim).find(|l| !l.is_empty()) {
+                let val = strip_matching_quotes(line).trim();
+                if !val.is_empty() {
+                    roots.push(expand_tilde(val));
+                }
+            }
+        }
+    }
+    let lug_cfg = lug_dir.join("config.sh");
+    if let Some(txt) = read_capped_string(&lug_cfg, 256 * 1024) {
+        for caps in RE_LUG_CFG.captures_iter(&txt) {
+            let val = caps[1].trim();
+            if !val.is_empty() {
+                roots.push(expand_tilde(val));
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn find_platform_game_log() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_cfg: Option<PathBuf> = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
     let mut roots: Vec<PathBuf> = Vec::new();
 
     if let Some(ref h) = home {
@@ -392,45 +437,46 @@ fn find_platform_game_log() -> Option<PathBuf> {
         }
     }
 
-    if let Some(ref h) = home {
-        // LUG Helper
-        let lug_cfg = h.join(".config").join("starcitizen-lug").join("config.sh");
-        if let Some(txt) = read_capped_string(&lug_cfg, 256 * 1024) {
-            for caps in RE_LUG_CFG.captures_iter(&txt) {
-                let val = caps[1].trim();
-                if !val.is_empty() {
-                    roots.push(expand_tilde(val));
-                }
-            }
-        }
+    // LUG Helper (modern winedir.conf/gamedir.conf + legacy config.sh)
+    if let Some(ref cfg) = xdg_cfg {
+        collect_lug_roots(cfg, &mut roots);
+    }
 
-        // Lutris (native + Flatpak)
-        for lg_dir in [
-            h.join(".config").join("lutris").join("games"),
+    // Lutris (native XDG + Flatpak)
+    let mut lutris_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref cfg) = xdg_cfg {
+        lutris_dirs.push(cfg.join("lutris").join("games"));
+    }
+    if let Some(ref h) = home {
+        lutris_dirs.push(
             h.join(".var")
                 .join("app")
                 .join("net.lutris.Lutris")
                 .join("config")
                 .join("lutris")
                 .join("games"),
-        ] {
-            if let Ok(entries) = fs::read_dir(&lg_dir) {
-                for entry in entries.flatten() {
-                    let fn_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                    if !(fn_lower.contains("star") && fn_lower.contains("citizen")) {
-                        continue;
-                    }
-                    if let Some(txt) = read_capped_string(&entry.path(), 256 * 1024) {
-                        for caps in RE_LUTRIS_CFG.captures_iter(&txt) {
-                            let val = caps[1].trim().trim_matches(|c| c == '"' || c == '\'');
-                            if !val.is_empty() {
-                                roots.push(expand_tilde(val));
-                            }
+        );
+    }
+    for lg_dir in lutris_dirs {
+        if let Ok(entries) = fs::read_dir(&lg_dir) {
+            for entry in entries.flatten() {
+                let fn_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !(fn_lower.contains("star") && fn_lower.contains("citizen")) {
+                    continue;
+                }
+                if let Some(txt) = read_capped_string(&entry.path(), 256 * 1024) {
+                    for caps in RE_LUTRIS_CFG.captures_iter(&txt) {
+                        let val = caps[1].trim().trim_matches(|c| c == '"' || c == '\'');
+                        if !val.is_empty() {
+                            roots.push(expand_tilde(val));
                         }
                     }
                 }
             }
         }
+    }
+
+    if let Some(ref h) = home {
 
         // Bottles (native + Flatpak)
         for bot_dir in [
@@ -536,7 +582,10 @@ fn find_platform_game_log() -> Option<PathBuf> {
                 let txt = String::from_utf8_lossy(&bytes);
                 for caps in RE_RSI_LIB.captures_iter(&txt) {
                     if let Some(mapped) = map_wine_library_folder(&prefix, &caps[1]) {
-                        uniq_roots.push(mapped);
+                        let key = fs::canonicalize(&mapped).unwrap_or_else(|_| mapped.clone());
+                        if seen_roots.insert(key) {
+                            uniq_roots.push(mapped);
+                        }
                     }
                 }
             }
@@ -618,8 +667,6 @@ impl GameLogWatcher {
         self.inv.clear();
         self.inv_order.clear();
         self.wait_buy.clear();
-        self.ready.clear();
-        self.last_event = 0;
     }
 
     pub fn current_loc(&self) -> Option<&str> {
@@ -637,8 +684,8 @@ impl GameLogWatcher {
 
     pub fn poll_at(&mut self, now_ms: u64) {
         self.last_now_ms = self.last_now_ms.max(now_ms);
-        self.poll_file(now_ms);
         self.expire_at(now_ms);
+        self.poll_file(now_ms);
     }
 
     pub fn take(&mut self) -> Vec<TradeEvent> {
@@ -891,7 +938,7 @@ impl GameLogWatcher {
             };
             let price = (pc * 100.0 * 100.0).round() / 100.0;
             let qty = (qc / 100.0 * 1000.0).round() / 1000.0;
-            if !price.is_finite() || !qty.is_finite() {
+            if !price.is_finite() || !qty.is_finite() || price <= 0.0 || qty <= 0.0 {
                 return;
             }
             let shop_id = caps[1].to_string();
@@ -951,7 +998,7 @@ impl GameLogWatcher {
             };
             let price = ((amt / q) * 100.0).round() / 100.0;
             let qty = (q * 1000.0).round() / 1000.0;
-            if !price.is_finite() || !qty.is_finite() {
+            if !price.is_finite() || !qty.is_finite() || price <= 0.0 || qty <= 0.0 {
                 return;
             }
             let trade = self.build_trade(
@@ -1925,5 +1972,128 @@ mod tests {
                 PathBuf::from("$HOME_OTHER/Games/sc")
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn collect_lug_roots_reads_winedir_gamedir_and_legacy_config_sh() {
+        let dir = temp_dir("lug_xdg");
+        let lug_dir = dir.join("starcitizen-lug");
+        fs::create_dir_all(&lug_dir).unwrap();
+        fs::write(lug_dir.join("winedir.conf"), "\n  \"/mnt/wine-sc\" \nignored\n").unwrap();
+        fs::write(lug_dir.join("gamedir.conf"), "'/mnt/game-sc'\n").unwrap();
+        fs::write(
+            lug_dir.join("config.sh"),
+            "wine_prefix=\"/mnt/legacy-prefix\"\n",
+        )
+        .unwrap();
+
+        let mut roots = Vec::new();
+        collect_lug_roots(&dir, &mut roots);
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/mnt/wine-sc"),
+                PathBuf::from("/mnt/game-sc"),
+                PathBuf::from("/mnt/legacy-prefix"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_path_preserves_ready_trades_and_poll_at_expires_before_poll_file() {
+        let dir = temp_dir("preserve_and_expire");
+        let log_a = dir.join("A.log");
+        let log_b = dir.join("B.log");
+        fs::write(&log_a, "").unwrap();
+        fs::write(&log_b, "").unwrap();
+
+        let mut watcher = GameLogWatcher::new(log_a.clone());
+        watcher.poll_at(1_000);
+
+        append_line(
+            &log_a,
+            "<2026-04-12T10:00:00.000Z> <RequestLocationInventory> Location[LocA]",
+        );
+        append_line(
+            &log_a,
+            &format!(
+                "<2026-04-12T10:00:01.000Z> SendCommoditySellRequest shopId[1] shopName[S] amount[1000] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        // Unconfirmed buy queued at t=2_000
+        append_line(
+            &log_a,
+            &format!(
+                "<2026-04-12T10:00:02.000Z> SendCommodityBuyRequest shopId[1] shopName[S] shopPricePerCentiSCU[10.0] resourceGUID[{GUID_B}] quantity[100 cSCU]"
+            ),
+        );
+        watcher.poll_at(2_000);
+        assert_eq!(watcher.pending_count(), 1);
+        assert_eq!(watcher.wait_buy.len(), 1);
+
+        // At t=33_000 (>30s later), AddPlayerCommodityItem arrives; expire_at runs BEFORE poll_file
+        // so the expired buy must NOT be confirmed!
+        append_line(
+            &log_a,
+            &format!(
+                "<2026-04-12T10:00:33.000Z> AddPlayerCommodityItem shopId[1] resourceGUID[{GUID_B}]"
+            ),
+        );
+        watcher.poll_at(33_000);
+        assert!(watcher.wait_buy.is_empty());
+        assert_eq!(watcher.pending_count(), 1);
+
+        // Switching path preserves ready trades and debounce timestamp
+        watcher.set_path(log_b.clone());
+        assert_eq!(watcher.pending_count(), 1);
+        let taken = watcher.take_at(34_000);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].guid, GUID_A.to_ascii_lowercase());
+
+        // Sub-precision buy/sell values rounding to 0.0 must be rejected
+        watcher.poll_at(35_000);
+        append_line(
+            &log_b,
+            "<2026-04-12T10:01:00.000Z> <RequestLocationInventory> Location[LocB]",
+        );
+        append_line(
+            &log_b,
+            &format!(
+                "<2026-04-12T10:01:01.000Z> SendCommodityBuyRequest shopId[1] shopName[S] shopPricePerCentiSCU[0.00001] resourceGUID[{GUID_A}] quantity[100 cSCU]"
+            ),
+        );
+        append_line(
+            &log_b,
+            &format!(
+                "<2026-04-12T10:01:02.000Z> SendCommoditySellRequest shopId[1] shopName[S] amount[1] resourceGUID[{GUID_A}] quantity[0.0001 SCU]"
+            ),
+        );
+        append_line(
+            &log_b,
+            &format!(
+                "<2026-04-12T10:01:03.000Z> SendCommoditySellRequest shopId[1] shopName[S] amount[0.001] resourceGUID[{GUID_A}] quantity[100 SCU]"
+            ),
+        );
+        watcher.poll_at(36_000);
+        assert!(watcher.wait_buy.is_empty());
+        assert_eq!(watcher.pending_count(), 0);
+
+        // Custom parent folder with Roberts Space Industries/StarCitizen works on all platforms
+        let rsi_log = dir
+            .join("CustomParent")
+            .join("Roberts Space Industries")
+            .join("StarCitizen")
+            .join("LIVE")
+            .join("Game.log");
+        fs::create_dir_all(rsi_log.parent().unwrap()).unwrap();
+        fs::write(&rsi_log, "ok").unwrap();
+        assert_eq!(
+            find_game_log(dir.join("CustomParent").to_str().unwrap()),
+            Some(rsi_log)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

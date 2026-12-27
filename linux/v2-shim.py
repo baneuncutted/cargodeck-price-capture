@@ -10,7 +10,15 @@ def _sh_quote(path: str) -> str:
 
 
 def _desktop_exec_quote(path: str) -> str:
-    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    # Freedesktop Desktop Entry spec: string-value escaping (\\ -> \) runs before Exec quote unescaping.
+    escaped = (
+        path.replace("\\", "\\\\\\\\")
+        .replace('"', '\\\\"')
+        .replace("$", "\\\\$")
+        .replace("`", "\\\\`")
+        .replace("%", "%%")
+    )
+    return '"' + escaped + '"'
 
 
 def _migrate_autostart_entry(starter_path: str) -> None:
@@ -81,42 +89,49 @@ def main() -> None:
         except OSError:
             pass
 
-    bin_dir = os.path.join(os.path.expanduser("~"), ".local", "bin")
-    starter_path = os.path.join(bin_dir, "cargodeck-scanner")
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share"
+    )
+    installed_dir = os.path.join(data_home, "cargodeck-scanner")
 
-    # Rewrite ~/.local/bin/cargodeck-scanner so future launches bypass Python completely.
-    try:
-        os.makedirs(bin_dir, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(prefix=".cargodeck-starter-", dir=bin_dir)
+    # Only rewrite ~/.local/bin/cargodeck-scanner and autostart when launched from the installed location.
+    if os.path.realpath(here) == os.path.realpath(installed_dir):
+        bin_dir = os.path.join(os.path.expanduser("~"), ".local", "bin")
+        starter_path = os.path.join(bin_dir, "cargodeck-scanner")
+
+        # Rewrite ~/.local/bin/cargodeck-scanner so future launches bypass Python completely.
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write("#!/bin/sh\n")
-                if os.path.isfile(ort_so):
-                    ort_q = _sh_quote(ort_so)
-                    fh.write(
-                        f'if [ -z "${{ORT_DYLIB_PATH:-}}" ] && [ -f {ort_q} ]; then\n'
-                        f"  export ORT_DYLIB_PATH={ort_q}\n"
-                        "fi\n"
-                    )
-                if os.path.isdir(ocr_dir):
-                    ocr_q = _sh_quote(ocr_dir)
-                    fh.write(
-                        f'if [ -z "${{CD_OCR_DIR:-}}" ] && [ -d {ocr_q} ]; then\n'
-                        f"  export CD_OCR_DIR={ocr_q}\n"
-                        "fi\n"
-                    )
-                fh.write(f'exec {_sh_quote(bin_path)} "$@"\n')
-            os.chmod(tmp_path, 0o755)
-            os.replace(tmp_path, starter_path)
-        except OSError:
+            os.makedirs(bin_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".cargodeck-starter-", dir=bin_dir)
             try:
-                os.unlink(tmp_path)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\n")
+                    if os.path.isfile(ort_so):
+                        ort_q = _sh_quote(ort_so)
+                        fh.write(
+                            f'if [ -z "${{ORT_DYLIB_PATH:-}}" ] && [ -f {ort_q} ]; then\n'
+                            f"  export ORT_DYLIB_PATH={ort_q}\n"
+                            "fi\n"
+                        )
+                    if os.path.isdir(ocr_dir):
+                        ocr_q = _sh_quote(ocr_dir)
+                        fh.write(
+                            f'if [ -z "${{CD_OCR_DIR:-}}" ] && [ -d {ocr_q} ]; then\n'
+                            f"  export CD_OCR_DIR={ocr_q}\n"
+                            "fi\n"
+                        )
+                    fh.write(f'exec {_sh_quote(bin_path)} "$@"\n')
+                os.chmod(tmp_path, 0o755)
+                os.replace(tmp_path, starter_path)
             except OSError:
-                pass
-    except OSError:
-        pass
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
-    _migrate_autostart_entry(starter_path)
+        _migrate_autostart_entry(starter_path)
 
     if os.path.isfile(ort_so) and not os.environ.get("ORT_DYLIB_PATH"):
         os.environ["ORT_DYLIB_PATH"] = ort_so

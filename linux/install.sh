@@ -13,6 +13,16 @@ say(){ printf '\033[1;36m%s\033[0m\n' "$*"; }
 warn(){ printf '\033[1;33m%s\033[0m\n' "$*"; }
 err(){ printf '\033[1;31m%s\033[0m\n' "$*" >&2; }
 sh_quote(){ printf "'%s'" "${1//\'/\'\\\'\'}"; }
+# Freedesktop Desktop Entry Exec escaping (string-value unescaping runs before double-quote unescaping).
+desktop_exec_escape(){
+  local s="$1"
+  s="${s//\\/\\\\\\\\}"
+  s="${s//\"/\\\\\"}"
+  s="${s//\$/\\\\\$}"
+  s="${s//\`/\\\\\`}"
+  s="${s//%/%%}"
+  printf '%s' "$s"
+}
 
 # ---- Echten Zielbenutzer ermitteln (auch wenn jemand sudo ./install.sh nutzt)
 TARGET_USER="$(id -un)"
@@ -169,8 +179,7 @@ EOF
 chmod 0755 "$BIN/$APP"
 
 # ---- Desktop-Eintrag: App-ID als Dateiname (Portal-Zuordnung), korrekte StartupWMClass
-STARTER_EXEC="${BIN//\\/\\\\}"
-STARTER_EXEC="${STARTER_EXEC//\"/\\\"}/$APP"
+STARTER_EXEC="$(desktop_exec_escape "$BIN/$APP")"
 ICON_ENTRY="$APP"
 [ -f "$ICON_PATH" ] && ICON_ENTRY="$ICON_PATH"
 
@@ -188,7 +197,7 @@ Exec="$STARTER_EXEC"
 Icon=$ICON_ENTRY
 Terminal=false
 Categories=Game;Utility;
-StartupWMClass=cargodeck-scanner
+StartupWMClass=cargodeck-scanner-bin
 EOF
 chmod 0644 "$APPS_DIR/$APPID.desktop"
 

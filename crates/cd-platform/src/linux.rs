@@ -34,6 +34,7 @@ use std::io::{BufRead, BufReader, IoSlice, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -71,15 +72,13 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../linux/cargodeck-scanner.pn
 
 type BoundsRect = (i32, i32, u32, u32);
 type PortalConfigSlot = Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>;
-type X11PointerConnSlot = Mutex<Option<(RustConnection, u32, u32, u32)>>;
+type X11PointerConnSlot = Mutex<Option<(RustConnection, u32, u32, u32, Instant)>>;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_CAPTURE_BACKEND: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static PORTAL_CONFIG_TX: OnceLock<PortalConfigSlot> = OnceLock::new();
 static X11_POINTER_CONN: OnceLock<X11PointerConnSlot> = OnceLock::new();
 static WAYLAND_LOGICAL_BOUNDS: OnceLock<Mutex<Option<BoundsRect>>> = OnceLock::new();
-static CACHED_MONITOR_LOGICAL_BOUNDS: OnceLock<Mutex<Option<(Instant, BoundsRect)>>> =
-    OnceLock::new();
 static AUDIO_WORKER_TX: OnceLock<mpsc::SyncSender<Vec<u8>>> = OnceLock::new();
 
 // ============================================================================
@@ -116,7 +115,7 @@ fn join_with_timeout(handle: JoinHandle<()>, max_wait: Duration) {
 
 pub struct LinuxInstanceGuard {
     _lock_file: File,
-    sock_path: PathBuf,
+    sock_path: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -127,7 +126,9 @@ impl Drop for LinuxInstanceGuard {
         if let Some(handle) = self.thread.take() {
             join_with_timeout(handle, Duration::from_millis(300));
         }
-        let _ = fs::remove_file(&self.sock_path);
+        if let Some(ref sock_path) = self.sock_path {
+            let _ = fs::remove_file(sock_path);
+        }
     }
 }
 
@@ -283,7 +284,7 @@ fn acquire_single_instance_at(
         .open(&lock_path)
         .map_err(|_| InstanceExists)?;
 
-    let attempts = if restart_wait { 25 } else { 1 };
+    let attempts = if restart_wait { 50 } else { 1 };
     let mut locked = false;
     for attempt in 0..attempts {
         // SAFETY: lock_file owns a valid open fd; LOCK_EX | LOCK_NB never blocks.
@@ -303,7 +304,14 @@ fn acquire_single_instance_at(
                     .parent()
                     .is_some_and(|p| verify_private_user_dir(p, current_euid()).is_ok());
             if parent_safe {
-                let _ = send_ipc_command_at(&sock_path, "show");
+                for retry in 0..5 {
+                    if send_ipc_command_at(&sock_path, "show").is_ok() {
+                        break;
+                    }
+                    if retry + 1 < 5 {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
             }
         }
         return Err(InstanceExists);
@@ -331,6 +339,7 @@ fn acquire_single_instance_at(
     };
 
     let stop = Arc::new(AtomicBool::new(false));
+    let mut bound_sock_path: Option<PathBuf> = None;
     let thread = if !dir_ready {
         None
     } else {
@@ -340,6 +349,7 @@ fn acquire_single_instance_at(
             Ok(listener) => {
                 let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
                 let _ = listener.set_nonblocking(true);
+                bound_sock_path = Some(sock_path);
                 let stop_flag = Arc::clone(&stop);
                 Some(thread::spawn(move || {
                     while !stop_flag.load(Ordering::Relaxed) {
@@ -374,7 +384,7 @@ fn acquire_single_instance_at(
 
     Ok(LinuxInstanceGuard {
         _lock_file: lock_file,
-        sock_path,
+        sock_path: bound_sock_path,
         stop,
         thread,
     })
@@ -587,16 +597,18 @@ fn zone_to_anchor_margins(
     win_w: u32,
     win_h: u32,
 ) -> (Anchor, (i32, i32, i32, i32)) {
-    let sh = mon_h.max(720) as i32;
-    let sw = mon_w.max(640) as i32;
+    let sh = mon_h.max(240) as i32;
+    let sw = mon_w.max(320) as i32;
     let ww = win_w.max(1) as i32;
     let wh = win_h.max(1) as i32;
+    let max_top = (sh - wh).max(0);
     let clamp_mid = |raw_top: i32| -> i32 {
-        if raw_top + wh + 52 > sh {
+        let adjusted = if raw_top + wh + 52 > sh {
             (sh - wh - 52).max(52)
         } else {
             raw_top
-        }
+        };
+        adjusted.clamp(0, max_top)
     };
     match zone {
         "custom" => {
@@ -1185,6 +1197,7 @@ impl WaylandOverlayState {
             None
         };
         let mut custom_match: Option<TargetOutput> = None;
+        let mut explicit_match: Option<TargetOutput> = None;
         let mut origin_fallback: Option<TargetOutput> = None;
         let mut fallback: Option<TargetOutput> = None;
 
@@ -1201,9 +1214,11 @@ impl WaylandOverlayState {
                     id: Some(info.id),
                     scale_factor: scale,
                 };
-                if let Some(wanted) = explicit {
-                    if info.name.as_deref() == Some(wanted) {
-                        return make_target(out);
+                if explicit_match.is_none() {
+                    if let Some(wanted) = explicit {
+                        if info.name.as_deref() == Some(wanted) {
+                            explicit_match = Some(make_target(out.clone()));
+                        }
                     }
                 }
                 if custom_match.is_none() {
@@ -1227,6 +1242,7 @@ impl WaylandOverlayState {
             }
         }
         custom_match
+            .or(explicit_match)
             .or(origin_fallback)
             .or(fallback)
             .unwrap_or(TargetOutput {
@@ -2331,7 +2347,9 @@ fn try_spawn_wayland_overlay(
             thread: Mutex::new(Some(thread)),
         }),
         _ => {
-            let _ = thread.join();
+            let _ = cmd_tx.send(OverlayCmd::Shutdown);
+            drop(cmd_tx);
+            join_with_timeout(thread, Duration::from_millis(300));
             None
         }
     }
@@ -2397,8 +2415,7 @@ fn x11_intern_atom(conn: &RustConnection, name: &str) -> Option<u32> {
         .map(|r| r.atom)
 }
 
-fn x11_net_workarea(conn: &RustConnection, root: u32) -> Option<BoundsRect> {
-    let atom = x11_intern_atom(conn, "_NET_WORKAREA")?;
+fn x11_net_workarea(conn: &RustConnection, root: u32, atom: u32) -> Option<BoundsRect> {
     let reply = conn
         .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4)
         .ok()?
@@ -2673,6 +2690,7 @@ fn try_spawn_x11_overlay(
                 );
             }
         }
+        let atom_net_workarea = x11_intern_atom(&conn, "_NET_WORKAREA");
         let _ = conn.flush();
         let _ = ready_tx.send(true);
 
@@ -2859,141 +2877,149 @@ fn try_spawn_x11_overlay(
                 break;
             }
 
-            // Drain all pending X11 events, coalescing consecutive MotionNotify bursts.
-            let mut x_events = Vec::new();
+            // Drain and dispatch all pending X11 events until a full pass yields none,
+            // because reply()-based queries inside handlers (e.g. RandR/workarea on ButtonPress)
+            // can pull subsequent events out of the socket into x11rb's internal queue before poll().
             loop {
-                match conn.poll_for_event() {
-                    Ok(Some(ev)) => x_events.push(ev),
-                    Ok(None) => break,
-                    Err(_) => {
-                        exit_loop = true;
-                        break;
+                let mut x_events = Vec::new();
+                loop {
+                    match conn.poll_for_event() {
+                        Ok(Some(ev)) => x_events.push(ev),
+                        Ok(None) => break,
+                        Err(_) => {
+                            exit_loop = true;
+                            break;
+                        }
+                    }
+                }
+                if exit_loop || x_events.is_empty() {
+                    break;
+                }
+
+                for (idx, ev) in x_events.iter().enumerate() {
+                    match ev {
+                        X11Event::Expose(ex) if ex.count == 0 => {
+                            if mapped {
+                                if let Some(ref frame) = current_frame {
+                                    upload_frame(&conn, frame, effective_alpha);
+                                }
+                            }
+                        }
+                        X11Event::VisibilityNotify(vn) => {
+                            if mapped
+                                && vn.state != xproto::Visibility::UNOBSCURED
+                                && last_raise
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+                            {
+                                let _ = conn.configure_window(
+                                    win,
+                                    &ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+                                );
+                                let _ = conn.flush();
+                                last_raise = Some(Instant::now());
+                            }
+                        }
+                        X11Event::ButtonPress(bp) if bp.detail == 1 && !current_cfg.click_through => {
+                            let hit = current_frame.as_ref().and_then(|frame| {
+                                hit_test_zones(&frame.hit_zones, bp.event_x as f32, bp.event_y as f32)
+                            });
+                            if let Some(h) = hit {
+                                pressed_hit = Some(h);
+                            } else {
+                                pressed_hit = None;
+                                refresh_x11_monitors(
+                                    &conn,
+                                    screen.root,
+                                    fallback_screen_rect,
+                                    &mut cached_mons,
+                                    &mut mons_fetched_at,
+                                );
+                                let desktop_bounds =
+                                    union_monitor_bounds(&cached_mons).unwrap_or(mon_rect);
+                                let work_bounds = if cached_mons.len() <= 1 {
+                                    atom_net_workarea
+                                        .and_then(|atom| x11_net_workarea(&conn, screen.root, atom))
+                                        .and_then(|wa| intersect_bounds(desktop_bounds, wa))
+                                        .unwrap_or(desktop_bounds)
+                                } else {
+                                    desktop_bounds
+                                };
+                                drag.on_press((bp.root_x as i32, bp.root_y as i32), origin, work_bounds);
+                            }
+                        }
+                        X11Event::MotionNotify(mn) if drag.pressing && !current_cfg.click_through => {
+                            if matches!(x_events.get(idx + 1), Some(X11Event::MotionNotify(_))) {
+                                continue;
+                            }
+                            let (ww, wh) = current_frame
+                                .as_ref()
+                                .map(|f| (f.width, f.height))
+                                .unwrap_or((320, 200));
+                            if let Some((nx, ny)) = drag.on_motion(
+                                (mn.root_x as i32, mn.root_y as i32),
+                                &mut origin,
+                                (ww, wh),
+                            ) {
+                                let _ = conn.configure_window(
+                                    win,
+                                    &ConfigureWindowAux::new().x(nx).y(ny),
+                                );
+                                let _ = conn.flush();
+                                if let Ok(mut b) = bounds_thread.lock() {
+                                    *b = Some((nx, ny, ww, wh));
+                                }
+                            }
+                            // Emit OverlayMoved only on ButtonRelease to avoid config fsync storms.
+                        }
+                        X11Event::ButtonRelease(br)
+                            if br.detail == 1 && (drag.pressing || pressed_hit.is_some()) =>
+                        {
+                            if let Some((p_cmd, p_id)) = pressed_hit.take() {
+                                if !current_cfg.click_through {
+                                    let hit_now = current_frame.as_ref().and_then(|frame| {
+                                        hit_test_zones(
+                                            &frame.hit_zones,
+                                            br.event_x as f32,
+                                            br.event_y as f32,
+                                        )
+                                    });
+                                    if hit_now.as_ref() == Some(&(p_cmd.clone(), p_id.clone())) {
+                                        let _ = event_tx
+                                            .send(PlatformEvent::OverlayHit { cmd: p_cmd, id: p_id });
+                                    }
+                                }
+                            } else {
+                                match drag.on_release(origin) {
+                                    DragReleaseOutcome::Moved(x, y) => {
+                                        current_cfg.zone = "custom".to_string();
+                                        current_cfg.custom_x = Some(x);
+                                        current_cfg.custom_y = Some(y);
+                                        let _ = event_tx.send(PlatformEvent::OverlayMoved { x, y });
+                                    }
+                                    DragReleaseOutcome::Click if !current_cfg.click_through => {
+                                        if let Some(ref frame) = current_frame {
+                                            if let Some((cmd, id)) = hit_test_zones(
+                                                &frame.hit_zones,
+                                                br.event_x as f32,
+                                                br.event_y as f32,
+                                            ) {
+                                                let _ = event_tx
+                                                    .send(PlatformEvent::OverlayHit { cmd, id });
+                                            }
+                                        }
+                                    }
+                                    DragReleaseOutcome::Click
+                                    | DragReleaseOutcome::DragNoOp
+                                    | DragReleaseOutcome::None => {}
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
             if exit_loop {
                 break;
-            }
-
-            for (idx, ev) in x_events.iter().enumerate() {
-                match ev {
-                    X11Event::Expose(ex) if ex.count == 0 => {
-                        if mapped {
-                            if let Some(ref frame) = current_frame {
-                                upload_frame(&conn, frame, effective_alpha);
-                            }
-                        }
-                    }
-                    X11Event::VisibilityNotify(vn) => {
-                        if mapped
-                            && vn.state != xproto::Visibility::UNOBSCURED
-                            && last_raise
-                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
-                        {
-                            let _ = conn.configure_window(
-                                win,
-                                &ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
-                            );
-                            let _ = conn.flush();
-                            last_raise = Some(Instant::now());
-                        }
-                    }
-                    X11Event::ButtonPress(bp) if bp.detail == 1 && !current_cfg.click_through => {
-                        let hit = current_frame.as_ref().and_then(|frame| {
-                            hit_test_zones(&frame.hit_zones, bp.event_x as f32, bp.event_y as f32)
-                        });
-                        if let Some(h) = hit {
-                            pressed_hit = Some(h);
-                        } else {
-                            pressed_hit = None;
-                            refresh_x11_monitors(
-                                &conn,
-                                screen.root,
-                                fallback_screen_rect,
-                                &mut cached_mons,
-                                &mut mons_fetched_at,
-                            );
-                            let desktop_bounds =
-                                union_monitor_bounds(&cached_mons).unwrap_or(mon_rect);
-                            let work_bounds = if cached_mons.len() <= 1 {
-                                x11_net_workarea(&conn, screen.root)
-                                    .and_then(|wa| intersect_bounds(desktop_bounds, wa))
-                                    .unwrap_or(desktop_bounds)
-                            } else {
-                                desktop_bounds
-                            };
-                            drag.on_press((bp.root_x as i32, bp.root_y as i32), origin, work_bounds);
-                        }
-                    }
-                    X11Event::MotionNotify(mn) if drag.pressing && !current_cfg.click_through => {
-                        if matches!(x_events.get(idx + 1), Some(X11Event::MotionNotify(_))) {
-                            continue;
-                        }
-                        let (ww, wh) = current_frame
-                            .as_ref()
-                            .map(|f| (f.width, f.height))
-                            .unwrap_or((320, 200));
-                        if let Some((nx, ny)) = drag.on_motion(
-                            (mn.root_x as i32, mn.root_y as i32),
-                            &mut origin,
-                            (ww, wh),
-                        ) {
-                            let _ = conn.configure_window(
-                                win,
-                                &ConfigureWindowAux::new().x(nx).y(ny),
-                            );
-                            let _ = conn.flush();
-                            if let Ok(mut b) = bounds_thread.lock() {
-                                *b = Some((nx, ny, ww, wh));
-                            }
-                        }
-                        // Emit OverlayMoved only on ButtonRelease to avoid config fsync storms.
-                    }
-                    X11Event::ButtonRelease(br)
-                        if br.detail == 1 && (drag.pressing || pressed_hit.is_some()) =>
-                    {
-                        if let Some((p_cmd, p_id)) = pressed_hit.take() {
-                            if !current_cfg.click_through {
-                                let hit_now = current_frame.as_ref().and_then(|frame| {
-                                    hit_test_zones(
-                                        &frame.hit_zones,
-                                        br.event_x as f32,
-                                        br.event_y as f32,
-                                    )
-                                });
-                                if hit_now.as_ref() == Some(&(p_cmd.clone(), p_id.clone())) {
-                                    let _ = event_tx
-                                        .send(PlatformEvent::OverlayHit { cmd: p_cmd, id: p_id });
-                                }
-                            }
-                        } else {
-                            match drag.on_release(origin) {
-                                DragReleaseOutcome::Moved(x, y) => {
-                                    current_cfg.zone = "custom".to_string();
-                                    current_cfg.custom_x = Some(x);
-                                    current_cfg.custom_y = Some(y);
-                                    let _ = event_tx.send(PlatformEvent::OverlayMoved { x, y });
-                                }
-                                DragReleaseOutcome::Click if !current_cfg.click_through => {
-                                    if let Some(ref frame) = current_frame {
-                                        if let Some((cmd, id)) = hit_test_zones(
-                                            &frame.hit_zones,
-                                            br.event_x as f32,
-                                            br.event_y as f32,
-                                        ) {
-                                            let _ = event_tx
-                                                .send(PlatformEvent::OverlayHit { cmd, id });
-                                        }
-                                    }
-                                }
-                                DragReleaseOutcome::Click
-                                | DragReleaseOutcome::DragNoOp
-                                | DragReleaseOutcome::None => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
             }
 
             let _ = conn.flush();
@@ -3048,7 +3074,11 @@ fn try_spawn_x11_overlay(
             thread: Mutex::new(Some(thread)),
         }),
         _ => {
-            let _ = thread.join();
+            let _ = cmd_tx.send(OverlayCmd::Shutdown);
+            wake_tx.wake();
+            drop(cmd_tx);
+            drop(wake_tx);
+            join_with_timeout(thread, Duration::from_millis(300));
             None
         }
     }
@@ -4122,15 +4152,33 @@ async fn next_stream_message(
     std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
-async fn portal_request(
+async fn close_portal_request(conn: &zbus::Connection, req_path: &str) {
+    let _ = conn
+        .call_method(
+            Some(PORTAL_DEST),
+            req_path,
+            Some("org.freedesktop.portal.Request"),
+            "Close",
+            &(),
+        )
+        .await;
+}
+
+enum PortalRequestOutcome {
+    Response(u32, HashMap<String, OwnedValue>),
+    Rebind(HotkeyBindings),
+    ChannelClosed,
+}
+
+async fn portal_request_cancellable(
     conn: &zbus::Connection,
-    iface: &str,
-    method: &str,
+    (iface, method): (&str, &str),
     body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
     token: &str,
     timeout: Duration,
     stop: &AtomicBool,
-) -> Result<(u32, HashMap<String, OwnedValue>), String> {
+    mut rebind_rx: Option<&mut tokio::sync::mpsc::UnboundedReceiver<HotkeyBindings>>,
+) -> Result<PortalRequestOutcome, String> {
     let unique = conn
         .unique_name()
         .ok_or_else(|| "missing D-Bus unique name".to_string())?;
@@ -4151,29 +4199,91 @@ async fn portal_request(
         .await
         .map_err(|e| e.to_string())?;
 
-    conn.call_method(Some(PORTAL_DEST), PORTAL_PATH, Some(iface), method, body)
+    let reply = conn
+        .call_method(Some(PORTAL_DEST), PORTAL_PATH, Some(iface), method, body)
         .await
         .map_err(|e| e.to_string())?;
+
+    let actual_req_path = reply
+        .body()
+        .deserialize::<OwnedObjectPath>()
+        .map(|p| p.to_string())
+        .unwrap_or_else(|_| req_path.clone());
+
+    if actual_req_path != req_path {
+        if let Ok(alt_rule) = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.portal.Request")
+            .and_then(|b| b.member("Response"))
+            .and_then(|b| b.path(actual_req_path.as_str()))
+        {
+            if let Ok(alt_stream) = MessageStream::for_match_rule(alt_rule.build(), conn, Some(4)).await {
+                stream = alt_stream;
+            }
+        }
+    }
 
     let deadline = Instant::now() + timeout;
     loop {
         if stop.load(Ordering::Relaxed) {
+            close_portal_request(conn, &actual_req_path).await;
             return Err("cancelled".to_string());
         }
         let now = Instant::now();
         if now >= deadline {
+            close_portal_request(conn, &actual_req_path).await;
             return Err("portal request timeout".to_string());
         }
         let wait = (deadline - now).min(Duration::from_millis(100));
-        match tokio::time::timeout(wait, next_stream_message(&mut stream)).await {
-            Ok(Some(Ok(msg))) => {
-                let (code, res): (u32, HashMap<String, OwnedValue>) =
-                    msg.body().deserialize().map_err(|e| e.to_string())?;
-                return Ok((code, res));
+        if let Some(rx) = rebind_rx.as_deref_mut() {
+            tokio::select! {
+                msg_opt = next_stream_message(&mut stream) => match msg_opt {
+                    Some(Ok(msg)) => {
+                        let (code, res): (u32, HashMap<String, OwnedValue>) =
+                            msg.body().deserialize().map_err(|e| e.to_string())?;
+                        return Ok(PortalRequestOutcome::Response(code, res));
+                    }
+                    Some(Err(e)) => return Err(e.to_string()),
+                    None => return Err("portal signal stream closed".to_string()),
+                },
+                rebind_opt = rx.recv() => {
+                    close_portal_request(conn, &actual_req_path).await;
+                    return match rebind_opt {
+                        Some(new_b) => Ok(PortalRequestOutcome::Rebind(new_b)),
+                        None => Ok(PortalRequestOutcome::ChannelClosed),
+                    };
+                },
+                _ = tokio::time::sleep(wait) => continue,
             }
-            Ok(Some(Err(e))) => return Err(e.to_string()),
-            Ok(None) => return Err("portal signal stream closed".to_string()),
-            Err(_) => continue,
+        } else {
+            match tokio::time::timeout(wait, next_stream_message(&mut stream)).await {
+                Ok(Some(Ok(msg))) => {
+                    let (code, res): (u32, HashMap<String, OwnedValue>) =
+                        msg.body().deserialize().map_err(|e| e.to_string())?;
+                    return Ok(PortalRequestOutcome::Response(code, res));
+                }
+                Ok(Some(Err(e))) => return Err(e.to_string()),
+                Ok(None) => return Err("portal signal stream closed".to_string()),
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+async fn portal_request(
+    conn: &zbus::Connection,
+    iface: &str,
+    method: &str,
+    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+    token: &str,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(u32, HashMap<String, OwnedValue>), String> {
+    match portal_request_cancellable(conn, (iface, method), body, token, timeout, stop, None).await?
+    {
+        PortalRequestOutcome::Response(code, res) => Ok((code, res)),
+        PortalRequestOutcome::Rebind(_) | PortalRequestOutcome::ChannelClosed => {
+            Err("cancelled".to_string())
         }
     }
 }
@@ -4473,30 +4583,42 @@ fn run_portal_hotkeys_thread(
             let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
             bind_opts.insert("handle_token", Value::from(bind_tok.as_str()));
 
-            let bind_res = portal_request(
+            let bind_res = portal_request_cancellable(
                 &conn,
-                "org.freedesktop.portal.GlobalShortcuts",
-                "BindShortcuts",
+                ("org.freedesktop.portal.GlobalShortcuts", "BindShortcuts"),
                 &(session_path.clone(), shortcuts_wire, "", bind_opts),
                 &bind_tok,
                 Duration::from_secs(600),
                 &stop,
+                Some(&mut rebind_rx),
             )
             .await;
-            let Ok((0, bind_res)) = bind_res else {
-                close_portal_session(&conn, &session_str).await;
-                if let Ok(mut st) = shared.lock() {
-                    st.portal_ok = false;
-                    st.portal_bound_label.clear();
+            let bind_res = match bind_res {
+                Ok(PortalRequestOutcome::Response(0, res)) => res,
+                Ok(PortalRequestOutcome::Rebind(new_b)) => {
+                    close_portal_session(&conn, &session_str).await;
+                    bindings = new_b;
+                    continue;
                 }
-                match wait_for_portal_rebind(&stop, &mut rebind_rx, &mut cfg_rx, &mut cfg_open)
-                    .await
-                {
-                    Some(b) => {
-                        bindings = b;
-                        continue;
+                Ok(PortalRequestOutcome::ChannelClosed) => {
+                    close_portal_session(&conn, &session_str).await;
+                    break;
+                }
+                _ => {
+                    close_portal_session(&conn, &session_str).await;
+                    if let Ok(mut st) = shared.lock() {
+                        st.portal_ok = false;
+                        st.portal_bound_label.clear();
                     }
-                    None => break,
+                    match wait_for_portal_rebind(&stop, &mut rebind_rx, &mut cfg_rx, &mut cfg_open)
+                        .await
+                    {
+                        Some(b) => {
+                            bindings = b;
+                            continue;
+                        }
+                        None => break,
+                    }
                 }
             };
             let bound_label = bind_res
@@ -4637,12 +4759,105 @@ fn build_x11_keymap(conn: &RustConnection) -> (u8, u8, Vec<u32>) {
     (min_kc, 0, Vec::new())
 }
 
-fn keycode_to_keysym(min_kc: u8, per_kc: u8, keysyms: &[u32], kc: u8) -> u32 {
+fn keycode_to_keysym_levels(
+    min_kc: u8,
+    per_kc: u8,
+    keysyms: &[u32],
+    kc: u8,
+    state: KeyButMask,
+) -> (u32, u32) {
     if per_kc == 0 || kc < min_kc {
-        return 0;
+        return (0, 0);
     }
-    let idx = (kc - min_kc) as usize * per_kc as usize;
-    keysyms.get(idx).copied().unwrap_or(0)
+    let per = per_kc as usize;
+    let base = (kc - min_kc) as usize * per;
+    let Some(row) = keysyms.get(base..base + per) else {
+        return (0, 0);
+    };
+    let group = ((u16::from(state) >> 13) & 0x3) as usize;
+    let g_col = group * 2;
+    let g_unshifted = row.get(g_col).copied().unwrap_or(0);
+    let g_shifted = row.get(g_col + 1).copied().unwrap_or(0);
+    if g_unshifted != 0 || g_shifted != 0 {
+        (g_unshifted, g_shifted)
+    } else {
+        (
+            row.first().copied().unwrap_or(0),
+            row.get(1).copied().unwrap_or(0),
+        )
+    }
+}
+
+fn is_x11_keypad_keysym(ks: u32) -> bool {
+    (0xff80..=0xffbd).contains(&ks)
+}
+
+fn is_ascii_digit_keysym(ks: u32) -> bool {
+    (0x0030..=0x0039).contains(&ks)
+}
+
+fn x11_candidate_key_names(
+    min_kc: u8,
+    per_kc: u8,
+    keysyms: &[u32],
+    kc: u8,
+    state: KeyButMask,
+) -> Vec<String> {
+    let (unshifted, shifted) = keycode_to_keysym_levels(min_kc, per_kc, keysyms, kc, state);
+    let bits = u16::from(state);
+    let shift = (bits & u16::from(KeyButMask::SHIFT)) != 0;
+    let numlock = (bits & u16::from(KeyButMask::MOD2)) != 0;
+    let is_keypad = is_x11_keypad_keysym(unshifted) || is_x11_keypad_keysym(shifted);
+    let prefer_shifted = shift || (numlock && is_keypad);
+
+    let mut syms: Vec<u32> = Vec::with_capacity(2);
+    if prefer_shifted {
+        if shifted != 0 {
+            syms.push(shifted);
+        }
+        if unshifted != 0 && unshifted != shifted {
+            syms.push(unshifted);
+        }
+    } else {
+        if unshifted != 0 {
+            syms.push(unshifted);
+        }
+        // On AZERTY without Shift, number row col 0 is symbols and col 1 is ASCII digits '0'..'9'.
+        if shifted != 0 && shifted != unshifted && is_ascii_digit_keysym(shifted) {
+            syms.push(shifted);
+        }
+    }
+
+    let mut names = Vec::with_capacity(syms.len());
+    for ks in syms {
+        if let Some(name) = keysym_to_key_name(ks) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn x11_release_key_names(
+    min_kc: u8,
+    per_kc: u8,
+    keysyms: &[u32],
+    kc: u8,
+    state: KeyButMask,
+) -> Vec<String> {
+    let (unshifted, shifted) = keycode_to_keysym_levels(min_kc, per_kc, keysyms, kc, state);
+    let mut names = Vec::with_capacity(2);
+    for ks in [unshifted, shifted] {
+        if ks != 0 {
+            if let Some(name) = keysym_to_key_name(ks) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Treats the X11 server's own `KeyPressEvent.state` mask as authoritative on non-modifier key
@@ -4715,7 +4930,7 @@ fn run_x11_record_hotkeys_thread(
     {
         return;
     }
-    let (min_kc, per_kc, keysyms) = build_x11_keymap(&ctrl_conn);
+    let (mut min_kc, mut per_kc, mut keysyms) = build_x11_keymap(&ctrl_conn);
     let Ok(ctx) = rec_conn.generate_id() else {
         return;
     };
@@ -4765,16 +4980,29 @@ fn run_x11_record_hotkeys_thread(
         if reply.category != 0 || reply.client_swapped {
             continue;
         }
+
+        // Refresh keyboard mapping whenever X11 delivers `MappingNotify` on `ctrl_conn`.
+        let mut need_keymap_refresh = false;
+        while let Ok(Some(ctrl_ev)) = ctrl_conn.poll_for_event() {
+            if matches!(ctrl_ev, X11Event::MappingNotify(_)) {
+                need_keymap_refresh = true;
+            }
+        }
+        if need_keymap_refresh {
+            let (new_min, new_per, new_syms) = build_x11_keymap(&ctrl_conn);
+            if new_per > 0 && !new_syms.is_empty() {
+                min_kc = new_min;
+                per_kc = new_per;
+                keysyms = new_syms;
+            }
+        }
+
         for chunk in reply.data.as_chunks::<32>().0 {
             let ev_type = chunk[0] & 0x7f;
             if ev_type != xproto::KEY_PRESS_EVENT && ev_type != xproto::KEY_RELEASE_EVENT {
                 continue;
             }
             let Ok((kp, _)) = KeyPressEvent::try_parse(chunk) else {
-                continue;
-            };
-            let ks = keycode_to_keysym(min_kc, per_kc, &keysyms, kp.detail);
-            let Some(name) = keysym_to_key_name(ks) else {
                 continue;
             };
 
@@ -4785,6 +5013,11 @@ fn run_x11_record_hotkeys_thread(
             let (peek_mods, peek_key) = parse_hotkey_combo(&bindings.peek_key);
 
             if ev_type == xproto::KEY_PRESS_EVENT {
+                let candidates =
+                    x11_candidate_key_names(min_kc, per_kc, &keysyms, kp.detail, kp.state);
+                let Some(primary_name) = candidates.first() else {
+                    continue;
+                };
                 let now = Instant::now();
                 held_mods.retain(|_, (mod_name, ts)| {
                     if now.duration_since(*ts) <= Duration::from_secs(6) {
@@ -4796,16 +5029,28 @@ fn run_x11_record_hotkeys_thread(
                             || (*mod_name == "shift" && peek_mods.shift)
                             || (*mod_name == "cmd" && peek_mods.cmd))
                 });
-                if let Some(mod_name) = canonical_modifier(&name) {
-                    held_mods.insert(name, (mod_name, now));
+                if let Some(mod_name) = canonical_modifier(primary_name) {
+                    held_mods.insert(primary_name.clone(), (mod_name, now));
                     continue;
                 }
                 let state_mods = mod_flags_from_x11_state(kp.state);
                 let eff = resolve_x11_non_modifier_press_mods(state_mods, &mut held_mods);
-                dispatch_x11_keypress(&bindings, &name, eff, &shared, &peek_timer, &tx);
+                for name in &candidates {
+                    if dispatch_x11_keypress(&bindings, name, eff, &shared, &peek_timer, &tx) {
+                        break;
+                    }
+                }
             } else {
-                if let Some(mod_name) = canonical_modifier(&name) {
-                    held_mods.remove(&name);
+                let release_names =
+                    x11_release_key_names(min_kc, per_kc, &keysyms, kp.detail, kp.state);
+                if release_names.is_empty() {
+                    continue;
+                }
+                if let Some((name, mod_name)) = release_names
+                    .iter()
+                    .find_map(|n| canonical_modifier(n).map(|m| (n, m)))
+                {
+                    held_mods.remove(name);
                     let still_held = held_mods.values().any(|(m, _)| *m == mod_name);
                     if peek_active
                         && !still_held
@@ -4818,7 +5063,10 @@ fn run_x11_record_hotkeys_thread(
                     }
                     continue;
                 }
-                if peek_active && !peek_key.is_empty() && name == peek_key {
+                if peek_active
+                    && !peek_key.is_empty()
+                    && release_names.iter().any(|n| n == &peek_key)
+                {
                     schedule_peek_off_debounced(&shared, &peek_timer);
                 }
             }
@@ -4843,7 +5091,7 @@ fn dispatch_x11_keypress(
     shared: &Arc<Mutex<HotkeyShared>>,
     peek_timer: &PeekTimer,
     tx: &Sender<PlatformEvent>,
-) {
+) -> bool {
     let (peek_mods, peek_key) = parse_hotkey_combo(&bindings.peek_key);
     let mut combos: Vec<(ModFlags, String, HotkeyAction)> = Vec::new();
     let (scan_m, scan_k) = parse_hotkey_combo(&bindings.scan_key);
@@ -4881,13 +5129,13 @@ fn dispatch_x11_keypress(
             if let Ok(mut st) = shared.lock() {
                 st.try_fire_action(*act, tx);
             }
-            return;
+            return true;
         }
     }
 
     if !peek_key.is_empty() && key_name == peek_key && peek_mods.matches(eff_mods, &peek_key) {
         trigger_peek_on(shared, peek_timer, tx);
-        return;
+        return true;
     }
 
     for (mods, key, act) in &combos {
@@ -4895,9 +5143,10 @@ fn dispatch_x11_keypress(
             if let Ok(mut st) = shared.lock() {
                 st.try_fire_action(*act, tx);
             }
-            return;
+            return true;
         }
     }
+    false
 }
 
 const SHORTCUT_SETTINGS_CMDS: &[&[&str]] = &[
@@ -4946,40 +5195,120 @@ fn which_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
+fn kill_process_group_and_reap(child: &mut std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: Child called `setpgid(0, 0)` in `pre_exec`, so `-pid` kills only its process group.
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_cmd_capture_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
+        .stderr(Stdio::null());
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates child + descendants in one group.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_process_group_and_reap(&mut child);
+            return None;
+        }
+    };
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is a valid open pipe file descriptor owned exclusively by `stdout`.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            drop(stdout);
+            kill_process_group_and_reap(&mut child);
+            return None;
+        }
+    }
+
     let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let data = reader.join().ok()?;
-                return status.success().then_some(data);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut eof = false;
+
+    while !eof {
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    drop(stdout);
+                    kill_process_group_and_reap(&mut child);
                     return None;
                 }
-                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if eof {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            drop(stdout);
+            kill_process_group_and_reap(&mut child);
+            return None;
+        }
+        let wait_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, 50) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references valid open `fd` owned by `stdout`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            drop(stdout);
+            kill_process_group_and_reap(&mut child);
+            return None;
+        }
+        if rc > 0 && (pfd.revents & libc::POLLNVAL) != 0 {
+            drop(stdout);
+            kill_process_group_and_reap(&mut child);
+            return None;
+        }
+    }
+
+    drop(stdout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success().then_some(buf),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_group_and_reap(&mut child);
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
+                kill_process_group_and_reap(&mut child);
                 return None;
             }
         }
@@ -4987,13 +5316,19 @@ fn run_cmd_capture_timeout(bin: &str, args: &[&str], timeout: Duration) -> Optio
 }
 
 fn run_cmd_status_timeout(bin: &str, args: &[&str], timeout: Duration) -> bool {
-    let Ok(mut child) = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates child + descendants in one group.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return false;
     };
     let deadline = Instant::now() + timeout;
@@ -5002,15 +5337,13 @@ fn run_cmd_status_timeout(bin: &str, args: &[&str], timeout: Duration) -> bool {
             Ok(Some(status)) => return status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_group_and_reap(&mut child);
                     return false;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group_and_reap(&mut child);
                 return false;
             }
         }
@@ -5389,36 +5722,61 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
     vec![MonitorInfo::default()]
 }
 
+const ALL_CAPTURE_BACKENDS: &[(&str, bool)] = &[
+    ("grim", true),
+    ("spectacle", true),
+    ("portal", true),
+    ("gnome-screenshot", true),
+    ("flameshot", false),
+    ("x11", false),
+    ("maim", false),
+    ("scrot", false),
+    ("import", false),
+];
+
+fn backend_available_with<F>(
+    name: &str,
+    has_wayland: bool,
+    has_display: bool,
+    has_dbus: bool,
+    has_bin: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    match name {
+        "grim" => has_wayland && has_bin("grim"),
+        "portal" => has_wayland && has_dbus,
+        "x11" => has_display,
+        "maim" | "scrot" | "import" => has_display && has_bin(name),
+        "spectacle" | "gnome-screenshot" | "flameshot" => {
+            (has_wayland || has_display) && has_bin(name)
+        }
+        _ => false,
+    }
+}
+
+fn backend_available(name: &str, has_wayland: bool, has_display: bool, has_dbus: bool) -> bool {
+    backend_available_with(name, has_wayland, has_display, has_dbus, |b| {
+        which_in_path(b).is_some()
+    })
+}
+
 pub fn list_capture_backends() -> Vec<String> {
-    let mut out = Vec::new();
     let has_wayland = std::env::var("WAYLAND_DISPLAY")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
     let has_display = std::env::var("DISPLAY")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
+    let has_dbus = has_dbus_session();
 
-    for name in [
-        "grim",
-        "spectacle",
-        "portal",
-        "gnome-screenshot",
-        "flameshot",
-        "x11",
-        "maim",
-        "scrot",
-        "import",
-    ] {
-        let avail = match name {
-            "portal" => has_wayland && has_dbus_session(),
-            "x11" => has_display,
-            cli => which_in_path(cli).is_some(),
-        };
-        if avail {
-            out.push(name.to_string());
-        }
-    }
-    out
+    ALL_CAPTURE_BACKENDS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| backend_available(name, has_wayland, has_display, has_dbus))
+        .map(str::to_string)
+        .collect()
 }
 
 fn max_luma_thumb(img: &RgbImage) -> u8 {
@@ -5726,29 +6084,6 @@ fn monitor_logical_size(m: &MonitorInfo) -> (f64, f64) {
     ((m.width as f64) / sc, (m.height as f64) / sc)
 }
 
-fn monitors_logical_bounding_box(mons: &[MonitorInfo]) -> Option<BoundsRect> {
-    if mons.is_empty() {
-        return None;
-    }
-    let x0 = mons.iter().map(|m| m.x as f64).reduce(f64::min)?;
-    let y0 = mons.iter().map(|m| m.y as f64).reduce(f64::min)?;
-    let x1 = mons
-        .iter()
-        .map(|m| m.x as f64 + monitor_logical_size(m).0)
-        .reduce(f64::max)?;
-    let y1 = mons
-        .iter()
-        .map(|m| m.y as f64 + monitor_logical_size(m).1)
-        .reduce(f64::max)?;
-    let w = (x1 - x0).round();
-    let h = (y1 - y0).round();
-    if w >= 1.0 && h >= 1.0 {
-        Some((x0.round() as i32, y0.round() as i32, w as u32, h as u32))
-    } else {
-        None
-    }
-}
-
 fn crop_image_to_monitor(
     img: &RgbImage,
     mon: &MonitorInfo,
@@ -5850,26 +6185,29 @@ pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, Strin
     let has_display = std::env::var("DISPLAY")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
+    let has_dbus = has_dbus_session();
 
-    let all_methods: &[(&str, bool)] = &[
-        ("grim", true),
-        ("spectacle", true),
-        ("portal", true),
-        ("gnome-screenshot", true),
-        ("flameshot", false),
-        ("x11", false),
-        ("maim", false),
-        ("scrot", false),
-        ("import", false),
-    ];
-
-    let mut order: Vec<&str> = if method != "auto" && !method.trim().is_empty() {
-        vec![method]
+    let req_method = method.trim();
+    let order: Vec<&str> = if !req_method.is_empty() && !req_method.eq_ignore_ascii_case("auto") {
+        let lower = req_method.to_ascii_lowercase();
+        let Some((canonical, _)) = ALL_CAPTURE_BACKENDS
+            .iter()
+            .find(|(name, _)| *name == lower.as_str())
+        else {
+            return Err(format!("unknown capture backend: {req_method}"));
+        };
+        if !backend_available(canonical, has_wayland, has_display, has_dbus) {
+            return Err(format!(
+                "capture backend '{canonical}' is not available in this session"
+            ));
+        }
+        vec![*canonical]
     } else {
-        let mut list: Vec<&str> = all_methods
+        let mut list: Vec<&str> = ALL_CAPTURE_BACKENDS
             .iter()
             .filter(|(_, wayland_only)| has_wayland || !*wayland_only)
             .map(|(name, _)| *name)
+            .filter(|name| backend_available(name, has_wayland, has_display, has_dbus))
             .collect();
         let last_ok = LAST_CAPTURE_BACKEND
             .get_or_init(|| Mutex::new(None))
@@ -5884,11 +6222,6 @@ pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, Strin
         }
         list
     };
-    order.retain(|m| match *m {
-        "portal" => has_dbus_session(),
-        "x11" => has_display,
-        cli => which_in_path(cli).is_some(),
-    });
 
     let mons = list_monitors();
     let target_mon = select_capture_monitor(screen, &mons);
@@ -5935,15 +6268,6 @@ pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, Strin
         if img.width() < 200 || img.height() < 200 {
             continue;
         }
-        if max_luma_thumb(&img) < 8 {
-            if black_fallback.is_none() {
-                black_fallback = Some(CaptureResult {
-                    image: img,
-                    backend: backend.to_string(),
-                });
-            }
-            continue;
-        }
 
         let mut backend_label = if already_targeted {
             if let Some(ref mon) = target_mon {
@@ -5954,15 +6278,24 @@ pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, Strin
         } else {
             backend.to_string()
         };
+        // Crop to target monitor BEFORE black-frame rejection so a bright secondary monitor
+        // never masks a black Star Citizen capture on the target monitor.
         if !already_targeted {
             if let Some(ref mon) = target_mon {
                 if let Some(cropped) = crop_image_to_monitor(&img, mon, &mons) {
-                    if max_luma_thumb(&cropped) >= 8 {
-                        img = cropped;
-                        backend_label = format!("{backend}, {}", mon.name);
-                    }
+                    img = cropped;
+                    backend_label = format!("{backend}, {}", mon.name);
                 }
             }
+        }
+        if max_luma_thumb(&img) < 8 {
+            if black_fallback.is_none() {
+                black_fallback = Some(CaptureResult {
+                    image: img,
+                    backend: backend_label,
+                });
+            }
+            continue;
         }
         if let Ok(mut g) = LAST_CAPTURE_BACKEND.get_or_init(|| Mutex::new(None)).lock() {
             *g = Some(backend.to_string());
@@ -6228,27 +6561,6 @@ pub fn star_citizen_monitor() -> Option<String> {
     None
 }
 
-fn wayland_logical_bounds_for_cursor() -> Option<BoundsRect> {
-    if let Ok(g) = WAYLAND_LOGICAL_BOUNDS.get_or_init(|| Mutex::new(None)).lock() {
-        if let Some(bounds) = *g {
-            return Some(bounds);
-        }
-    }
-    let cache = CACHED_MONITOR_LOGICAL_BOUNDS.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = cache.lock() {
-        if let Some((ts, bounds)) = *g {
-            if ts.elapsed() < Duration::from_secs(5) {
-                return Some(bounds);
-            }
-        }
-    }
-    let bounds = monitors_logical_bounding_box(&list_monitors())?;
-    if let Ok(mut g) = cache.lock() {
-        *g = Some((Instant::now(), bounds));
-    }
-    Some(bounds)
-}
-
 fn normalize_xwayland_cursor(
     raw_x: i32,
     raw_y: i32,
@@ -6271,7 +6583,17 @@ fn normalize_xwayland_cursor(
         let ny = wl_y0.saturating_add(((raw_y as f64) * sy).round() as i32);
         (nx, ny)
     } else {
-        (raw_x, raw_y)
+        (wl_x0.saturating_add(raw_x), wl_y0.saturating_add(raw_y))
+    }
+}
+
+fn query_x11_root_size(conn: &RustConnection, root: u32, fallback: (u32, u32)) -> (u32, u32) {
+    match conn.get_geometry(root).and_then(|c| {
+        c.reply()
+            .map_err(|_| x11rb::errors::ConnectionError::UnknownError)
+    }) {
+        Ok(geom) if geom.width > 0 && geom.height > 0 => (geom.width as u32, geom.height as u32),
+        _ => fallback,
     }
 }
 
@@ -6279,12 +6601,21 @@ fn query_x11_cursor_position() -> Option<(i32, i32)> {
     let cache = X11_POINTER_CONN.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
 
-    let raw_and_root = if let Some((ref conn, root, rw, rh)) = *guard {
+    let raw_and_root = if let Some((ref conn, root, ref mut rw, ref mut rh, ref mut geom_ts)) =
+        *guard
+    {
+        if geom_ts.elapsed() >= Duration::from_secs(3) {
+            let (nw, nh) = query_x11_root_size(conn, root, (*rw, *rh));
+            *rw = nw;
+            *rh = nh;
+            *geom_ts = Instant::now();
+        }
+        let dims = (*rw, *rh);
         if let Ok(reply) = conn.query_pointer(root).and_then(|c| {
             c.reply()
                 .map_err(|_| x11rb::errors::ConnectionError::UnknownError)
         }) {
-            Some(((reply.root_x as i32, reply.root_y as i32), (rw, rh)))
+            Some(((reply.root_x as i32, reply.root_y as i32), dims))
         } else {
             *guard = None;
             None
@@ -6299,8 +6630,8 @@ fn query_x11_cursor_position() -> Option<(i32, i32)> {
             let (conn, screen_num) = RustConnection::connect(None).ok()?;
             let screen = conn.setup().roots.get(screen_num)?;
             let root = screen.root;
-            let rw = screen.width_in_pixels as u32;
-            let rh = screen.height_in_pixels as u32;
+            let fallback = (screen.width_in_pixels as u32, screen.height_in_pixels as u32);
+            let (rw, rh) = query_x11_root_size(&conn, root, fallback);
             let reply = conn
                 .query_pointer(root)
                 .and_then(|c| {
@@ -6309,7 +6640,7 @@ fn query_x11_cursor_position() -> Option<(i32, i32)> {
                 })
                 .ok()?;
             let pos = (reply.root_x as i32, reply.root_y as i32);
-            *guard = Some((conn, root, rw, rh));
+            *guard = Some((conn, root, rw, rh, Instant::now()));
             (pos, (rw, rh))
         }
     };
@@ -6319,11 +6650,16 @@ fn query_x11_cursor_position() -> Option<(i32, i32)> {
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
     if on_wayland {
-        let wl_bounds = wayland_logical_bounds_for_cursor();
-        Some(normalize_xwayland_cursor(raw_x, raw_y, root_size, wl_bounds))
-    } else {
-        Some((raw_x, raw_y))
+        let wl_bounds = WAYLAND_LOGICAL_BOUNDS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| *g);
+        if wl_bounds.is_some() {
+            return Some(normalize_xwayland_cursor(raw_x, raw_y, root_size, wl_bounds));
+        }
     }
+    Some((raw_x, raw_y))
 }
 
 pub fn cursor_position() -> Option<(i32, i32)> {
@@ -6419,12 +6755,7 @@ fn ensure_cached_wav_file(
         }
     }
     let dir = private_temp_dir()?;
-    let target = dir.join(format!(
-        "snd-{}-{:016x}-{}.wav",
-        std::process::id(),
-        key.0,
-        key.1
-    ));
+    let target = dir.join(format!("snd-{:016x}-{}.wav", key.0, key.1));
     let (guard, mut tmp_file) = create_private_temp_file("sndtmp", "wav")?;
     tmp_file
         .write_all(wav)
@@ -6530,6 +6861,24 @@ fn resolve_autostart_exec(
         .unwrap_or(local_bin)
 }
 
+fn escape_desktop_exec_arg(raw: &str) -> Result<String, String> {
+    if raw.contains(['\n', '\r', '\0']) {
+        return Err("autostart executable path contains forbidden control characters".to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '`' => out.push_str("\\`"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
 fn set_autostart_at(path: &Path, enabled: bool) -> Result<(), String> {
     if !enabled {
         match fs::remove_file(path) {
@@ -6546,10 +6895,7 @@ fn set_autostart_at(path: &Path, enabled: bool) -> Result<(), String> {
     let default_bin = home_dir().join(".local").join("bin").join("cargodeck-scanner");
     let appimage_env = std::env::var_os("APPIMAGE").map(PathBuf::from);
     let exec_bin = resolve_autostart_exec(default_bin, appimage_env, std::env::current_exe());
-    let exec_escaped = exec_bin
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let exec_escaped = escape_desktop_exec_arg(&exec_bin.to_string_lossy())?;
     let content = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -6795,6 +7141,34 @@ fn detect_linux_keyboard_layout() -> Option<&'static str> {
     DETECTED_XKB_LAYOUT
         .get_or_init(probe_linux_keyboard_layout)
         .as_deref()
+}
+
+fn is_german_umlaut_layout_code(layout: &str) -> bool {
+    matches!(layout, "de" | "at" | "ch")
+}
+
+fn x11_keymap_has_odiaeresis() -> bool {
+    let has_display = std::env::var("DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_display {
+        return false;
+    }
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return false;
+    };
+    let (_min_kc, per_kc, keysyms) = build_x11_keymap(&conn);
+    per_kc > 0 && keysyms.contains(&0x00f6)
+}
+
+pub fn has_german_umlaut_layout() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if detect_linux_keyboard_layout().is_some_and(is_german_umlaut_layout_code) {
+            return true;
+        }
+        x11_keymap_has_odiaeresis()
+    })
 }
 
 fn resolve_oem_key_for_layout(us_token: &str, layout: &str) -> Option<&'static str> {
@@ -7445,10 +7819,7 @@ Output: 4 DP-4
             std::env::var_os("APPIMAGE").map(PathBuf::from),
             std::env::current_exe(),
         );
-        let expected = expected_bin
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        let expected = escape_desktop_exec_arg(&expected_bin.to_string_lossy()).expect("escape");
         assert!(raw.contains(&format!("Exec=\"{expected}\" --minimized")));
         let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
@@ -8101,5 +8472,117 @@ Output: 4 DP-4
             ("scan".to_string(), m_scan),
         ];
         assert_eq!(extract_bound_label_from_list(&list), "Ctrl+Ö");
+    }
+
+    #[test]
+    fn x11_xkb_group_shifted_keypad_azerty_and_peek_release_candidates() {
+        // Table with per_kc = 4 (group 0 col 0/1, group 1 col 2/3):
+        // kc 10: group 0 = (';', ':'), group 1 = ('ö', 'Ö')
+        // kc 11: group 0 = ('&', '1'), group 1 = (0, 0)  [AZERTY digit 1]
+        // kc 12: group 0 = (XK_KP_End 0xff9c, XK_KP_1 0xffb1), group 1 = (0, 0)
+        // kc 13: group 0 = ('=', '+'), group 1 = (0, 0)
+        let syms: Vec<u32> = vec![
+            0x003b, 0x003a, 0x00f6, 0x00d6, // kc 10
+            0x0026, 0x0031, 0, 0, // kc 11
+            0xff9c, 0xffb1, 0, 0, // kc 12
+            0x003d, 0x002b, 0, 0, // kc 13
+        ];
+
+        // Group 0 vs Group 1 (bit 13 = 1 << 13 = 0x2000).
+        assert_eq!(
+            x11_candidate_key_names(10, 4, &syms, 10, KeyButMask::from(0u16)),
+            vec![";"]
+        );
+        assert_eq!(
+            x11_candidate_key_names(10, 4, &syms, 10, KeyButMask::from(1u16 << 13)),
+            vec!["ö"]
+        );
+        // Group 2 empty falls back cleanly to group 0.
+        assert_eq!(
+            x11_candidate_key_names(10, 4, &syms, 10, KeyButMask::from(2u16 << 13)),
+            vec![";"]
+        );
+
+        // AZERTY without Shift returns col 0 '&' and fallback col 1 ASCII digit '1'.
+        assert_eq!(
+            x11_candidate_key_names(10, 4, &syms, 11, KeyButMask::from(0u16)),
+            vec!["&", "1"]
+        );
+
+        // Keypad key with NumLock (MOD2) resolves shifted XK_KP_1 -> "1".
+        assert_eq!(
+            x11_candidate_key_names(10, 4, &syms, 12, KeyButMask::MOD2),
+            vec!["1"]
+        );
+
+        // Shift + '=' resolves shifted '+' first, then '=' fallback.
+        assert_eq!(
+            x11_candidate_key_names(10, 4, &syms, 13, KeyButMask::SHIFT),
+            vec!["+", "="]
+        );
+
+        // Peek release matches both unshifted and shifted levels even if Shift was released early.
+        assert_eq!(
+            x11_release_key_names(10, 4, &syms, 13, KeyButMask::from(0u16)),
+            vec!["=", "+"]
+        );
+    }
+
+    #[test]
+    fn desktop_exec_escaping_backend_gating_cursor_offset_and_small_zone_clamping() {
+        // Desktop Exec= escaping rejects control chars and escapes \, ", $, `, %.
+        assert!(escape_desktop_exec_arg("/bin/app\nExec=evil").is_err());
+        assert!(escape_desktop_exec_arg("/bin/app\rfoo").is_err());
+        assert!(escape_desktop_exec_arg("/bin/app\0foo").is_err());
+        assert_eq!(
+            escape_desktop_exec_arg(r#"/opt/a\b"c$d`e%f"#).expect("escaped"),
+            r#"/opt/a\\b\"c\$d\`e%%f"#
+        );
+
+        // Unified capture backend gating.
+        assert!(backend_available_with("grim", true, false, false, |_| true));
+        assert!(!backend_available_with("grim", false, true, false, |_| true));
+        assert!(backend_available_with("maim", false, true, false, |_| true));
+        assert!(!backend_available_with("maim", true, false, false, |_| true));
+        assert!(!backend_available_with("scrot", true, false, false, |_| true));
+        assert!(!backend_available_with("import", true, false, false, |_| true));
+        assert!(backend_available_with("portal", true, false, true, |_| false));
+        assert!(!backend_available_with("portal", false, true, true, |_| false));
+        assert!(!backend_available_with("unknown", true, true, true, |_| true));
+
+        // 100% scale XWayland cursor adds negative wl_x0/wl_y0 offset.
+        assert_eq!(
+            normalize_xwayland_cursor(100, 50, (3840, 1080), Some((-1920, -100, 3840, 1080))),
+            (-1820, -50)
+        );
+
+        // Small logical HiDPI output clamps mid_right inside [0, sh - wh].
+        let (anchor, margins) = zone_to_anchor_margins("mid_right", None, 960, 540, 320, 520);
+        assert_eq!(anchor, Anchor::TOP | Anchor::RIGHT);
+        assert_eq!(margins.0, 20);
+        assert!(is_german_umlaut_layout_code("de"));
+        assert!(is_german_umlaut_layout_code("at"));
+        assert!(is_german_umlaut_layout_code("ch"));
+        assert!(!is_german_umlaut_layout_code("us"));
+    }
+
+    #[test]
+    fn run_cmd_capture_timeout_kills_process_group_without_hanging() {
+        let ok = run_cmd_capture_timeout("sh", &["-c", "printf hello"], Duration::from_secs(2));
+        assert_eq!(ok.as_deref(), Some(&b"hello"[..]));
+
+        // Grandchild keeps stdout open after parent sleeps; process-group SIGKILL must return promptly.
+        let started = Instant::now();
+        let timed_out = run_cmd_capture_timeout(
+            "sh",
+            &["-c", "sleep 30 & exec sleep 30"],
+            Duration::from_millis(150),
+        );
+        assert!(timed_out.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "process-group timeout hung for {:?}",
+            started.elapsed()
+        );
     }
 }

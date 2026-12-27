@@ -8,13 +8,15 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 
 fn main() {
-    println!("cargo:rerun-if-changed=vendor/onnxruntime.dll");
+    println!("cargo:rerun-if-changed=build.rs");
 
     let embed_win_ort = env::var_os("CARGO_FEATURE_EMBED_WIN_ORT").is_some();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if !embed_win_ort || target_os != "windows" {
         return;
     }
+
+    println!("cargo:rerun-if-changed=vendor/onnxruntime.dll");
 
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
@@ -28,13 +30,31 @@ fn main() {
         );
     });
     assert!(
-        !raw.is_empty(),
-        "vendor/onnxruntime.dll at {} is empty",
+        raw.len() >= 0x40 && raw[0..2] == *b"MZ",
+        "vendor/onnxruntime.dll at {} is not a valid PE binary (missing MZ header)",
+        dll_path.display()
+    );
+    let pe_off = u32::from_le_bytes([raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f]]) as usize;
+    assert!(
+        pe_off.checked_add(6).is_some_and(|end| end <= raw.len())
+            && raw[pe_off..pe_off + 4] == *b"PE\0\0",
+        "vendor/onnxruntime.dll at {} has invalid PE signature at offset {pe_off:#x}",
+        dll_path.display()
+    );
+    let machine = u16::from_le_bytes([raw[pe_off + 4], raw[pe_off + 5]]);
+    assert_eq!(
+        machine,
+        0x8664,
+        "vendor/onnxruntime.dll at {} must be AMD64 (0x8664), got {machine:#06x}",
         dll_path.display()
     );
 
     let sha256_hex = sha256_hex(&raw);
     assert_eq!(sha256_hex.len(), 64, "SHA-256 digest must be 64 hex chars");
+    println!(
+        "cargo:rustc-env=CD_EMBED_ORT_FILENAME=onnxruntime-1.20.1-{}.dll",
+        &sha256_hex[..12]
+    );
 
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
     encoder

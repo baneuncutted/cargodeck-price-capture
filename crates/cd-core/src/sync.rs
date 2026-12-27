@@ -7,8 +7,10 @@ use tokio::sync::watch;
 
 const RATE_LIMIT_SECS: u64 = 60;
 const FLUSH_BACKOFF_SECS: u64 = 15;
+const FLUSH_AUTH_BACKOFF_SECS: u64 = 60;
 const GLOG_BACKOFF_SECS: u64 = 15;
 const WEB_ALIVE_SKIP_PING_SECS: u64 = 12;
+const MAX_TRADE_PAYLOAD_BYTES: usize = 36_000;
 
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,6 +73,7 @@ pub struct TradeResultItem {
 pub struct TradeResponse {
     pub web: bool,
     pub saved: usize,
+    pub auto_saved: usize,
     pub results: Vec<TradeResultItem>,
     pub raw: Value,
 }
@@ -96,7 +99,7 @@ pub struct FlushOutcome {
     pub stop_reason: FlushStopReason,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SyncState {
     last_web_true: Option<Instant>,
     rate_limit_until: Option<Instant>,
@@ -104,7 +107,23 @@ struct SyncState {
     glog_backoff_until: Option<Instant>,
     pair_stale: bool,
     ovl_allowed: bool,
+    pair_gen: u64,
     latest_ver: Option<String>,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self {
+            last_web_true: None,
+            rate_limit_until: None,
+            flush_backoff_until: None,
+            glog_backoff_until: None,
+            pair_stale: false,
+            ovl_allowed: true,
+            pair_gen: 0,
+            latest_ver: None,
+        }
+    }
 }
 
 type PingResult = Result<PingResponse, SyncError>;
@@ -179,10 +198,11 @@ impl SyncClient {
         &self.http
     }
 
-    /// Updates `last_web_true` when `web == true` and returns `true` if a pending queue flush
-    /// should wake up (i.e. neither globally rate-limited nor in flush backoff).
+    /// Updates `last_web_true` when `web == true` (clearing it when `false`) and returns `true`
+    /// if a pending queue flush should wake up (i.e. neither globally rate-limited nor in flush backoff).
     pub fn note_web_alive(&self, web: bool) -> bool {
         if !web {
+            self.lock_state().last_web_true = None;
             return false;
         }
         let now = Instant::now();
@@ -218,10 +238,28 @@ impl SyncClient {
         self.lock_state().pair_stale
     }
 
+    pub fn pair_gen(&self) -> u64 {
+        self.lock_state().pair_gen
+    }
+
     pub fn clear_pair_stale(&self) {
         let mut st = self.lock_state();
+        st.pair_gen = st.pair_gen.wrapping_add(1);
         st.pair_stale = false;
+        st.ovl_allowed = true;
         st.last_web_true = None;
+        st.flush_backoff_until = None;
+    }
+
+    fn mark_pair_stale_if_gen(&self, expected_gen: u64, clear_ovl: bool) {
+        let mut st = self.lock_state();
+        if st.pair_gen == expected_gen {
+            st.pair_stale = true;
+            st.last_web_true = None;
+            if clear_ovl {
+                st.ovl_allowed = false;
+            }
+        }
     }
 
     pub fn is_ovl_allowed(&self) -> bool {
@@ -294,6 +332,7 @@ impl SyncClient {
             "pair": pair,
             "ver": crate::APP_VERSION,
         });
+        let req_gen = self.pair_gen();
 
         let resp = self
             .http
@@ -302,7 +341,7 @@ impl SyncClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
+            .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status == 429 {
@@ -312,7 +351,7 @@ impl SyncClient {
             });
         }
         if status == 404 {
-            self.lock_state().pair_stale = true;
+            self.mark_pair_stale_if_gen(req_gen, false);
             return Err(SyncError::PairStale);
         }
         if status == 401 || status == 403 {
@@ -326,21 +365,21 @@ impl SyncClient {
             let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
             let unlinked = json_bool(val.get("unlinked"));
             if unlinked {
-                let mut st = self.lock_state();
-                st.pair_stale = true;
-                st.last_web_true = None;
+                self.mark_pair_stale_if_gen(req_gen, false);
                 return Err(SyncError::PairStale);
             }
             let web = json_bool(val.get("web"));
             let latest_ver = extract_latest_ver(&val);
             {
                 let mut st = self.lock_state();
-                st.pair_stale = false;
                 if let Some(ref lv) = latest_ver {
                     st.latest_ver = Some(lv.clone());
                 }
+                if st.pair_gen == req_gen {
+                    st.pair_stale = false;
+                    st.last_web_true = if web { Some(Instant::now()) } else { None };
+                }
             }
-            self.note_web_alive(web);
             return Ok(PingResponse {
                 web,
                 latest_ver,
@@ -369,6 +408,7 @@ impl SyncClient {
     ) -> Result<ScanResponse, SyncError> {
         let base = normalize_base_url(base_url)?;
         let url = format!("{base}/api/pair/scan");
+        let req_gen = self.pair_gen();
 
         let resp = self
             .http
@@ -377,11 +417,11 @@ impl SyncClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
+            .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status == 404 {
-            self.lock_state().pair_stale = true;
+            self.mark_pair_stale_if_gen(req_gen, false);
             return Err(SyncError::PairStale);
         }
         if status == 401 || status == 403 {
@@ -402,9 +442,11 @@ impl SyncClient {
             let web = json_bool(val.get("web"));
             {
                 let mut st = self.lock_state();
-                st.pair_stale = false;
+                if st.pair_gen == req_gen {
+                    st.pair_stale = false;
+                    st.last_web_true = if web { Some(Instant::now()) } else { None };
+                }
             }
-            self.note_web_alive(web);
 
             let rows = val.get("rows").and_then(Value::as_i64).unwrap_or(0);
             let station = val
@@ -507,6 +549,7 @@ impl SyncClient {
                     };
                 }
                 Err(SyncError::PairStale) => {
+                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
                     return FlushOutcome {
                         sent: 0,
                         dropped_malformed: 0,
@@ -523,6 +566,7 @@ impl SyncClient {
                     };
                 }
                 Err(SyncError::Forbidden(_)) => {
+                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
                     return FlushOutcome {
                         sent: 0,
                         dropped_malformed: 0,
@@ -530,7 +574,25 @@ impl SyncClient {
                         stop_reason: FlushStopReason::Forbidden,
                     };
                 }
-                Err(_) => {
+                Err(SyncError::InvalidInput(_)) | Err(SyncError::InvalidJson(_)) => {
+                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
+                    return FlushOutcome {
+                        sent: 0,
+                        dropped_malformed: 0,
+                        remaining: queue.len(),
+                        stop_reason: FlushStopReason::InvalidInput,
+                    };
+                }
+                Err(SyncError::ServerError { .. }) | Err(SyncError::Network(_)) => {
+                    self.set_flush_backoff(FLUSH_BACKOFF_SECS);
+                    return FlushOutcome {
+                        sent: 0,
+                        dropped_malformed: 0,
+                        remaining: queue.len(),
+                        stop_reason: FlushStopReason::ServerOrNetworkError,
+                    };
+                }
+                Err(SyncError::HttpError { .. }) => {
                     return FlushOutcome {
                         sent: 0,
                         dropped_malformed: 0,
@@ -546,22 +608,36 @@ impl SyncClient {
         let mut stop_reason = FlushStopReason::Completed;
 
         while !queue.is_empty() {
-            queue.rewrite_front_pair(&pair_clean);
+            queue.rewrite_front_pair_in_memory(&pair_clean);
             let Some(body) = queue.peek().cloned() else {
                 break;
             };
 
-            match self.send_scan(&base, &body).await {
+            let mut send_res = self.send_scan(&base, &body).await;
+            if matches!(send_res, Err(SyncError::HttpError { status: 413, .. })) {
+                let mut stripped = body.clone();
+                let had_image = stripped
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("image"))
+                    .is_some();
+                if had_image {
+                    send_res = self.send_scan(&base, &stripped).await;
+                }
+            }
+
+            match send_res {
                 Ok(_) => {
                     self.lock_state().flush_backoff_until = None;
                     queue.pop_front();
                     sent += 1;
                 }
                 Err(SyncError::PairStale) => {
+                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
                     stop_reason = FlushStopReason::PairStale;
                     break;
                 }
                 Err(SyncError::Forbidden(_)) => {
+                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
                     stop_reason = FlushStopReason::Forbidden;
                     break;
                 }
@@ -580,6 +656,7 @@ impl SyncClient {
                     dropped_malformed += 1;
                 }
                 Err(SyncError::InvalidInput(_)) | Err(SyncError::InvalidJson(_)) => {
+                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
                     stop_reason = FlushStopReason::InvalidInput;
                     break;
                 }
@@ -604,6 +681,7 @@ impl SyncClient {
             return Ok(TradeResponse {
                 web: false,
                 saved: 0,
+                auto_saved: 0,
                 results: Vec::new(),
                 raw: Value::Object(Map::new()),
             });
@@ -612,125 +690,185 @@ impl SyncClient {
         let base = normalize_base_url(base_url)?;
         let pair_clean = validate_pair_nonempty(pair)?;
         let url = format!("{base}/api/pair/trade");
-        let payload = serde_json::json!({
+        let req_gen = self.pair_gen();
+
+        // Split trades into chunks whose serialized JSON payload stays <= 36,000 bytes
+        // so large 30-trade x 40-inventory batches never hit the server's 40,000-byte limit.
+        let wrapper_bytes = serde_json::to_vec(&serde_json::json!({
             "pair": pair_clean,
             "ver": crate::APP_VERSION,
-            "trades": trades,
-        });
+            "trades": [],
+        }))
+        .map(|v| v.len())
+        .unwrap_or(128);
 
-        let resp = match self
-            .http
-            .post(&url)
-            .timeout(TRADE_TIMEOUT)
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                self.set_glog_backoff(GLOG_BACKOFF_SECS);
-                return Err(SyncError::Network(e.to_string()));
+        let mut chunks: Vec<Vec<&crate::gamelog::TradeEvent>> = Vec::new();
+        let mut cur_chunk: Vec<&crate::gamelog::TradeEvent> = Vec::new();
+        let mut cur_size = wrapper_bytes;
+
+        for trade in trades {
+            let item_len = serde_json::to_vec(trade)
+                .map(|v| v.len())
+                .unwrap_or(MAX_TRADE_PAYLOAD_BYTES);
+            let next_size = if cur_chunk.is_empty() {
+                wrapper_bytes.saturating_add(item_len)
+            } else {
+                cur_size.saturating_add(1).saturating_add(item_len)
+            };
+            if !cur_chunk.is_empty() && next_size > MAX_TRADE_PAYLOAD_BYTES {
+                chunks.push(std::mem::take(&mut cur_chunk));
+                cur_chunk.push(trade);
+                cur_size = wrapper_bytes.saturating_add(item_len);
+            } else {
+                cur_chunk.push(trade);
+                cur_size = next_size;
             }
-        };
-
-        let status = resp.status().as_u16();
-        if status == 404 {
-            self.lock_state().pair_stale = true;
-            return Err(SyncError::PairStale);
         }
-        if status == 429 {
-            let until = Instant::now() + Duration::from_secs(RATE_LIMIT_SECS);
+        if !cur_chunk.is_empty() {
+            chunks.push(cur_chunk);
+        }
+
+        let mut merged_web = false;
+        let mut merged_saved = 0usize;
+        let mut merged_auto_saved = 0usize;
+        let mut merged_results = Vec::new();
+        let mut last_raw = Value::Object(Map::new());
+
+        for chunk in chunks {
+            let payload = serde_json::json!({
+                "pair": pair_clean,
+                "ver": crate::APP_VERSION,
+                "trades": chunk,
+            });
+
+            let resp = match self
+                .http
+                .post(&url)
+                .timeout(TRADE_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
             {
-                let mut st = self.lock_state();
-                st.rate_limit_until = Some(until);
-                st.glog_backoff_until = Some(until);
+                Ok(r) => r,
+                Err(e) => {
+                    self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                    return Err(SyncError::Network(e.without_url().to_string()));
+                }
+            };
+
+            let status = resp.status().as_u16();
+            if status == 404 {
+                self.mark_pair_stale_if_gen(req_gen, false);
+                return Err(SyncError::PairStale);
             }
-            return Err(SyncError::RateLimited {
-                retry_after_secs: RATE_LIMIT_SECS,
-            });
-        }
-        if status == 401 || status == 403 {
-            return Err(SyncError::Forbidden(status));
-        }
-
-        let body_text = match read_bounded_text(resp, MAX_API_BODY_BYTES).await {
-            Ok(t) => t,
-            Err(e) => {
-                self.set_glog_backoff(GLOG_BACKOFF_SECS);
-                return Err(e);
-            }
-        };
-        let parsed_opt = parse_json_opt(&body_text);
-
-        if status >= 500 {
-            self.set_glog_backoff(GLOG_BACKOFF_SECS);
-            return Err(SyncError::ServerError {
-                status,
-                message: extract_error_message(parsed_opt.as_ref(), status),
-            });
-        }
-        if !(200..300).contains(&status) {
-            return Err(SyncError::HttpError {
-                status,
-                message: extract_error_message(parsed_opt.as_ref(), status),
-            });
-        }
-
-        let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
-        let web = json_bool(val.get("web"));
-        {
-            let mut st = self.lock_state();
-            st.pair_stale = false;
-            st.glog_backoff_until = None;
-        }
-        self.note_web_alive(web);
-
-        let mut results = Vec::new();
-        let has_results_array = if let Some(arr) = val.get("results").and_then(Value::as_array) {
-            for entry in arr {
-                let item = entry
-                    .get("item")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let action = entry
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let price = entry.get("price").and_then(Value::as_f64).unwrap_or(0.0);
-                let station = entry
-                    .get("station")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let ok = entry.get("ok").map(|v| json_bool(Some(v))).unwrap_or(true);
-                results.push(TradeResultItem {
-                    item,
-                    action,
-                    price,
-                    station,
-                    ok,
+            if status == 429 {
+                let until = Instant::now() + Duration::from_secs(RATE_LIMIT_SECS);
+                {
+                    let mut st = self.lock_state();
+                    st.rate_limit_until = Some(until);
+                    st.glog_backoff_until = Some(until);
+                }
+                return Err(SyncError::RateLimited {
+                    retry_after_secs: RATE_LIMIT_SECS,
                 });
             }
-            true
-        } else {
-            false
-        };
+            if status == 401 || status == 403 {
+                return Err(SyncError::Forbidden(status));
+            }
 
-        let saved = if has_results_array {
-            results.iter().filter(|r| r.ok).count()
-        } else if let Some(n) = val.get("saved").and_then(Value::as_u64) {
-            n as usize
-        } else {
-            trades.len()
-        };
+            let body_text = match read_bounded_text(resp, MAX_API_BODY_BYTES).await {
+                Ok(t) => t,
+                Err(e) => {
+                    self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                    return Err(e);
+                }
+            };
+            let parsed_opt = parse_json_opt(&body_text);
+
+            if status >= 500 {
+                self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                return Err(SyncError::ServerError {
+                    status,
+                    message: extract_error_message(parsed_opt.as_ref(), status),
+                });
+            }
+            if !(200..300).contains(&status) {
+                return Err(SyncError::HttpError {
+                    status,
+                    message: extract_error_message(parsed_opt.as_ref(), status),
+                });
+            }
+
+            let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
+            let web = json_bool(val.get("web"));
+            {
+                let mut st = self.lock_state();
+                st.glog_backoff_until = None;
+                if st.pair_gen == req_gen {
+                    st.pair_stale = false;
+                    st.last_web_true = if web { Some(Instant::now()) } else { None };
+                }
+            }
+
+            let mut chunk_results = Vec::new();
+            let has_results_array = if let Some(arr) = val.get("results").and_then(Value::as_array)
+            {
+                for entry in arr {
+                    let item = entry
+                        .get("item")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let action = entry
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let price = entry.get("price").and_then(Value::as_f64).unwrap_or(0.0);
+                    let station = entry
+                        .get("station")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let ok = entry.get("ok").map(|v| json_bool(Some(v))).unwrap_or(true);
+                    chunk_results.push(TradeResultItem {
+                        item,
+                        action,
+                        price,
+                        station,
+                        ok,
+                    });
+                }
+                true
+            } else {
+                false
+            };
+
+            let chunk_saved = if has_results_array {
+                chunk_results.iter().filter(|r| r.ok).count()
+            } else if let Some(n) = val.get("saved").and_then(Value::as_u64) {
+                n as usize
+            } else {
+                chunk.len()
+            };
+            let chunk_auto_saved = val
+                .get("autoSaved")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+
+            merged_web |= web;
+            merged_saved += chunk_saved;
+            merged_auto_saved += chunk_auto_saved;
+            merged_results.extend(chunk_results);
+            last_raw = val;
+        }
 
         Ok(TradeResponse {
-            web,
-            saved,
-            results,
-            raw: val,
+            web: merged_web,
+            saved: merged_saved,
+            auto_saved: merged_auto_saved,
+            results: merged_results,
+            raw: last_raw,
         })
     }
 
@@ -738,6 +876,7 @@ impl SyncClient {
         let base = normalize_base_url(base_url)?;
         let pair_seg = validate_pair_path_segment(pair)?;
         let url = format!("{base}/api/pair/{pair_seg}/overlay");
+        let req_gen = self.pair_gen();
 
         let resp = self
             .http
@@ -746,23 +885,30 @@ impl SyncClient {
             .timeout(OVERLAY_TIMEOUT)
             .send()
             .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
+            .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status == 404 {
-            let mut st = self.lock_state();
-            st.pair_stale = true;
-            st.ovl_allowed = false;
+            self.mark_pair_stale_if_gen(req_gen, true);
             return Err(SyncError::PairStale);
         }
         if status == 403 {
-            let mut st = self.lock_state();
-            st.pair_stale = false;
-            st.ovl_allowed = false;
+            {
+                let mut st = self.lock_state();
+                if st.pair_gen == req_gen {
+                    st.pair_stale = false;
+                    st.ovl_allowed = false;
+                }
+            }
             return Err(SyncError::Forbidden(403));
         }
         if status == 401 {
-            self.lock_state().ovl_allowed = false;
+            {
+                let mut st = self.lock_state();
+                if st.pair_gen == req_gen {
+                    st.ovl_allowed = false;
+                }
+            }
             return Err(SyncError::Forbidden(401));
         }
         if status == 429 {
@@ -781,10 +927,12 @@ impl SyncClient {
             let web = json_bool(val.get("web"));
             {
                 let mut st = self.lock_state();
-                st.pair_stale = false;
-                st.ovl_allowed = true;
+                if st.pair_gen == req_gen {
+                    st.pair_stale = false;
+                    st.ovl_allowed = true;
+                    st.last_web_true = if web { Some(Instant::now()) } else { None };
+                }
             }
-            self.note_web_alive(web);
             return Ok(val);
         }
 
@@ -819,6 +967,7 @@ impl SyncClient {
             "cmd": cmd,
             "id": id,
         });
+        let req_gen = self.pair_gen();
 
         let resp = self
             .http
@@ -828,7 +977,7 @@ impl SyncClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
+            .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
@@ -866,7 +1015,7 @@ impl SyncClient {
                     }
                 }
             }
-            self.lock_state().pair_stale = true;
+            self.mark_pair_stale_if_gen(req_gen, false);
             return Err(SyncError::PairStale);
         }
 
@@ -878,8 +1027,13 @@ impl SyncClient {
                 SyncError::InvalidJson("overlay command response was not JSON".into())
             })?;
             let web = json_bool(val.get("web"));
-            self.lock_state().pair_stale = false;
-            self.note_web_alive(web);
+            {
+                let mut st = self.lock_state();
+                if st.pair_gen == req_gen {
+                    st.pair_stale = false;
+                    st.last_web_true = if web { Some(Instant::now()) } else { None };
+                }
+            }
             return Ok(val);
         }
 
@@ -906,6 +1060,7 @@ impl SyncClient {
         let base = normalize_base_url(base_url)?;
         let pair_seg = validate_pair_path_segment(pair)?;
         let url = format!("{base}/api/pair/{pair_seg}/telemetry");
+        let req_gen = self.pair_gen();
 
         let mut body = payload.clone();
         if let Some(obj) = body.as_object_mut() {
@@ -920,11 +1075,11 @@ impl SyncClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
+            .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status == 404 {
-            self.lock_state().pair_stale = true;
+            self.mark_pair_stale_if_gen(req_gen, false);
             return Err(SyncError::PairStale);
         }
         if status == 401 || status == 403 {
@@ -941,12 +1096,17 @@ impl SyncClient {
         let parsed_opt = parse_json_opt(&body_text);
 
         if (200..300).contains(&status) {
-            self.lock_state().pair_stale = false;
             let web = parsed_opt
                 .as_ref()
                 .map(|v| json_bool(v.get("web")))
                 .unwrap_or(false);
-            self.note_web_alive(web);
+            {
+                let mut st = self.lock_state();
+                if st.pair_gen == req_gen {
+                    st.pair_stale = false;
+                    st.last_web_true = if web { Some(Instant::now()) } else { None };
+                }
+            }
             return Ok(web);
         }
 
@@ -974,7 +1134,7 @@ impl SyncClient {
             .timeout(AUTO_LOAD_TIMEOUT)
             .send()
             .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
+            .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status == 429 {
@@ -1075,7 +1235,7 @@ async fn read_bounded_text(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| SyncError::Network(e.to_string()))?
+        .map_err(|e| SyncError::Network(e.without_url().to_string()))?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(SyncError::Network(format!(
@@ -1232,11 +1392,17 @@ mod tests {
     #[test]
     fn note_web_alive_and_backoff_state_checks() {
         let client = SyncClient::new();
+        assert!(client.is_ovl_allowed());
+        assert_eq!(client.pair_gen(), 0);
         assert!(!client.web_alive_within(12));
         assert!(!client.note_web_alive(false));
         assert!(client.note_web_alive(true));
         assert!(client.web_alive_within(12));
+        // web=false must clear last_web_true
+        assert!(!client.note_web_alive(false));
+        assert!(!client.web_alive_within(12));
 
+        assert!(client.note_web_alive(true));
         client.set_rate_limit(60);
         assert!(client.is_rate_limited());
         // Queue flush should NOT wake up while rate-limited.
@@ -1253,11 +1419,16 @@ mod tests {
         client.set_glog_backoff(15);
         assert!(client.is_glog_backed_off());
 
+        client.set_ovl_allowed(false);
+        client.set_flush_backoff(60);
         client.lock_state().pair_stale = true;
         assert!(client.is_pair_stale());
         assert!(client.web_alive_within(12));
         client.clear_pair_stale();
+        assert_eq!(client.pair_gen(), 1);
         assert!(!client.is_pair_stale());
+        assert!(client.is_ovl_allowed());
+        assert!(!client.is_flush_backed_off());
         assert!(!client.web_alive_within(12));
     }
 
@@ -1731,5 +1902,186 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err_next, SyncError::PairStale));
         assert!(client2.is_pair_stale());
+    }
+
+    #[tokio::test]
+    async fn network_errors_never_leak_pair_code_from_url() {
+        // Bind then drop an ephemeral port so connect fails immediately.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let dead_base = format!("http://{addr}");
+        let secret_pair = "SECRETP4IR99";
+
+        let client = SyncClient::new_direct();
+        let err_ovl = client.get_overlay(&dead_base, secret_pair).await.unwrap_err();
+        assert!(!err_ovl.to_string().contains(secret_pair), "overlay error leaked pair: {err_ovl}");
+
+        let err_cmd = client
+            .post_overlay_cmd(&dead_base, secret_pair, "next", None)
+            .await
+            .unwrap_err();
+        assert!(!err_cmd.to_string().contains(secret_pair), "cmd error leaked pair: {err_cmd}");
+
+        let err_tel = client
+            .post_telemetry(&dead_base, secret_pair, &serde_json::json!({"ship": "C2"}))
+            .await
+            .unwrap_err();
+        assert!(!err_tel.to_string().contains(secret_pair), "tel error leaked pair: {err_tel}");
+    }
+
+    #[tokio::test]
+    async fn late_response_from_old_pair_gen_cannot_corrupt_new_pair_state() {
+        let (base404, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 404,
+            body: r#"{"error":"old pair gone"}"#.to_string(),
+            delay_ms: 80,
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        let c_bg = client.clone();
+        let u_bg = base404.clone();
+        let handle = tokio::spawn(async move { c_bg.get_overlay(&u_bg, "OLDPAIR23456").await });
+
+        // Re-pair while old request is in flight.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client.clear_pair_stale();
+        assert!(client.note_web_alive(true));
+        let new_gen = client.pair_gen();
+        assert_eq!(new_gen, 1);
+
+        let err = handle.await.expect("join").unwrap_err();
+        assert!(matches!(err, SyncError::PairStale));
+        // New pair's state must stay intact!
+        assert!(!client.is_pair_stale());
+        assert!(client.is_ovl_allowed());
+        assert!(client.web_alive_within(12));
+    }
+
+    #[tokio::test]
+    async fn send_trades_chunks_large_batches_under_36kb_and_merges_auto_saved() {
+        let max_body = Arc::new(AtomicUsize::new(0));
+        let max_body_cl = Arc::clone(&max_body);
+        let (base, hits) = spawn_mock_server(move |_, path, raw| {
+            assert_eq!(path, "/api/pair/trade");
+            let body = raw.split_once("\r\n\r\n\n").map(|(_, b)| b).unwrap_or("");
+            let len = body.len();
+            max_body_cl.fetch_max(len, Ordering::SeqCst);
+            let parsed: Value = serde_json::from_str(body).expect("valid trade json");
+            let n = parsed["trades"].as_array().map(Vec::len).unwrap_or(0);
+            let results: Vec<Value> = (0..n)
+                .map(|i| serde_json::json!({"item": format!("Item{i}"), "action": "BUY", "price": 100.0, "station": "Area18", "ok": true}))
+                .collect();
+            MockReply {
+                status: 200,
+                body: serde_json::json!({"web": true, "autoSaved": 2, "results": results}).to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        let big_inv: Vec<String> = (0..40).map(|i| format!("CommodityNameLongEntry_{i:02}_Stanton")).collect();
+        let trades: Vec<crate::gamelog::TradeEvent> = (0..30)
+            .map(|i| crate::gamelog::TradeEvent {
+                kind: "buy".to_string(),
+                loc: "Stanton_ArcCorp_Area18".to_string(),
+                shop: "TDD_Area18".to_string(),
+                guid: "11111111-2222-3333-4444-555555555555".to_string(),
+                inv: big_inv.clone(),
+                price: 5000.0 + i as f64,
+                qty: 10.0,
+                time: 1_700_000_000_000 + i,
+            })
+            .collect();
+
+        let client = SyncClient::new_direct();
+        let resp = client
+            .send_trades(&base, "ABCD23456789", &trades)
+            .await
+            .expect("chunked send_trades ok");
+        let num_reqs = hits.load(Ordering::SeqCst);
+        assert!(num_reqs >= 2, "expected chunked requests, got {num_reqs}");
+        assert!(
+            max_body.load(Ordering::SeqCst) <= MAX_TRADE_PAYLOAD_BYTES,
+            "chunk exceeded 36KB cap: {}",
+            max_body.load(Ordering::SeqCst)
+        );
+        assert!(resp.web);
+        assert_eq!(resp.saved, 30);
+        assert_eq!(resp.results.len(), 30);
+        assert_eq!(resp.auto_saved, num_reqs * 2);
+    }
+
+    #[tokio::test]
+    async fn flush_413_retries_once_without_image_and_sets_auth_backoffs() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att_cl = Arc::clone(&attempts);
+        let (base413, _) = spawn_mock_server(move |_, path, raw| {
+            assert_eq!(path, "/api/pair/scan");
+            let idx = att_cl.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                assert!(raw.contains("\"image\""));
+                MockReply {
+                    status: 413,
+                    body: r#"{"error":"payload too large"}"#.to_string(),
+                    delay_ms: 0,
+                }
+            } else {
+                assert!(!raw.contains("\"image\""), "retry must strip image");
+                MockReply {
+                    status: 200,
+                    body: r#"{"web":true,"rows":4}"#.to_string(),
+                    delay_ms: 0,
+                }
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cd_sync_413_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut q = PendingQueue::load_from(dir.join("pending.json"));
+        q.enqueue(serde_json::json!({ "pair": "ABCD23456789", "image": "base64blob", "rows": [] }));
+
+        let client = SyncClient::new_direct();
+        client.note_web_alive(true);
+        let out = client.flush_pending(&base413, "ABCD23456789", &mut q).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(out.sent, 1);
+        assert_eq!(out.dropped_malformed, 0);
+        assert_eq!(out.remaining, 0);
+        assert_eq!(out.stop_reason, FlushStopReason::Completed);
+
+        // Ping 503 sets 15s flush backoff; ping 404 sets 60s flush backoff
+        let (base503, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 503,
+            body: r#"{"error":"unavailable"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        q.enqueue(serde_json::json!({ "pair": "ABCD23456789", "seq": 1 }));
+        let c503 = SyncClient::new_direct();
+        let o503 = c503.flush_pending(&base503, "ABCD23456789", &mut q).await;
+        assert_eq!(o503.stop_reason, FlushStopReason::ServerOrNetworkError);
+        assert!(c503.is_flush_backed_off());
+
+        let (base403, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 403,
+            body: r#"{"error":"forbidden"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let c403 = SyncClient::new_direct();
+        let o403 = c403.flush_pending(&base403, "ABCD23456789", &mut q).await;
+        assert_eq!(o403.stop_reason, FlushStopReason::Forbidden);
+        assert!(c403.is_flush_backed_off());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

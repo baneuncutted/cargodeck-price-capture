@@ -13,7 +13,7 @@ use ort::value::TensorRef;
 use regex::Regex;
 use thiserror::Error;
 
-use crate::tab::{ascii_tag, detect_tab_highlight};
+use crate::tab::detect_tab_highlight;
 use crate::tidy::tidy_line;
 use crate::{OcrLine, OcrOutput, OcrPass};
 
@@ -40,7 +40,10 @@ const EMBED_ORT_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/onnxruntim
 #[cfg(all(windows, feature = "embed-win-ort"))]
 const EMBED_ORT_SHA256: &str = include_str!(concat!(env!("OUT_DIR"), "/onnxruntime.dll.sha256"));
 #[cfg(any(windows, test))]
-const EMBED_ORT_FILENAME: &str = "onnxruntime-1.20.1.dll";
+const EMBED_ORT_FILENAME: &str = match option_env!("CD_EMBED_ORT_FILENAME") {
+    Some(v) => v,
+    None => "onnxruntime-1.20.1.dll",
+};
 #[cfg_attr(not(all(windows, feature = "embed-win-ort")), allow(dead_code))]
 const MAX_EMBED_ORT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -254,22 +257,38 @@ impl PaddleEngine {
 
     /// Returns true if models are currently loaded, embedded, or discoverable on disk (and no fatal load error occurred).
     pub fn is_available(&self) -> bool {
+        self.availability_error().is_none()
+    }
+
+    /// Returns `None` when OCR is ready, or a concise reason why models or ONNX Runtime are unavailable.
+    pub fn availability_error(&self) -> Option<String> {
         let guard = match self.state.lock() {
             Ok(g) => g,
-            Err(_) => return false,
+            Err(_) => return Some("OCR engine lock poisoned".to_string()),
         };
-        if guard.load_error.is_some() {
-            return false;
+        if let Some(err) = &guard.load_error {
+            return Some(err.clone());
         }
         if guard.loaded.is_some() {
-            return true;
+            return None;
         }
+        drop(guard);
+
         let has_models =
             cfg!(feature = "embed-models") || find_ocr_dir(self.ocr_dir.as_deref()).is_some();
-        let has_ort = cfg!(all(windows, feature = "embed-win-ort"))
+        if !has_models {
+            return Some("OCR model files missing".to_string());
+        }
+
+        let ort_already_init = ORT_ENV.lock().ok().is_some_and(|g| g.is_some());
+        let has_ort = ort_already_init
+            || cfg!(all(windows, feature = "embed-win-ort"))
             || self.ort_dylib.as_ref().is_some_and(|p| p.is_file())
-            || find_external_ort_dylib().is_some();
-        has_models && has_ort
+            || find_ort_dylib().is_some();
+        if !has_ort {
+            return Some("ONNX Runtime library not found".to_string());
+        }
+        None
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -383,28 +402,34 @@ impl PaddleEngine {
     }
 
     fn load_models(&self) -> Result<LoadedModels, OcrError> {
-        let ocr_dir = find_ocr_dir(self.ocr_dir.as_deref());
+        let ocr_dir = {
+            #[cfg(feature = "embed-models")]
+            {
+                let env_dir = std::env::var_os("CD_OCR_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                self.ocr_dir
+                    .as_deref()
+                    .filter(|d| has_ocr_models(d))
+                    .map(Path::to_path_buf)
+                    .or_else(|| env_dir.filter(|d| has_ocr_models(d)))
+            }
+            #[cfg(not(feature = "embed-models"))]
+            {
+                find_ocr_dir(self.ocr_dir.as_deref())
+            }
+        };
         if ocr_dir.is_none() && !cfg!(feature = "embed-models") {
             return Err(OcrError::ModelNotFound(
                 "det.onnx / rec.onnx / dict.txt".to_string(),
             ));
         }
 
-        let dylib_path = match &self.ort_dylib {
-            Some(p) if p.is_file() => p.clone(),
-            _ => find_ort_dylib().ok_or_else(|| {
-                OcrError::OrtLibraryNotFound(
-                    "set ORT_DYLIB_PATH or place onnxruntime next to executable".to_string(),
-                )
-            })?,
-        };
-
-        let env = init_ort_env(&dylib_path)?;
+        let env = get_or_init_ort_env(self.ort_dylib.as_deref())?;
 
         if let Some(dir) = ocr_dir {
             tracing::debug!(
                 ocr_dir = %dir.display(),
-                ort_dylib = %dylib_path.display(),
                 "loading PaddleOCR ONNX sessions from disk"
             );
             match load_models_from_dir(&env, &dir) {
@@ -428,10 +453,7 @@ impl PaddleEngine {
 
         #[cfg(feature = "embed-models")]
         {
-            tracing::debug!(
-                ort_dylib = %dylib_path.display(),
-                "loading embedded PaddleOCR ONNX sessions from memory"
-            );
+            tracing::debug!("loading embedded PaddleOCR ONNX sessions from memory");
             load_models_from_embedded(&env)
         }
         #[cfg(not(feature = "embed-models"))]
@@ -444,10 +466,13 @@ impl PaddleEngine {
 }
 
 fn load_models_from_dir(env: &Environment, ocr_dir: &Path) -> Result<LoadedModels, OcrError> {
-    let det = build_session_from_file(env, &ocr_dir.join("det.onnx"))?;
-    let rec = build_session_from_file(env, &ocr_dir.join("rec.onnx"))?;
     let dict_raw = std::fs::read_to_string(ocr_dir.join("dict.txt"))?;
     let (chars, allow_idx) = parse_dict(&dict_raw);
+    if chars.len() < 20 {
+        return Err(OcrError::OrtInit("dict.txt too small".to_string()));
+    }
+    let det = build_session_from_file(env, &ocr_dir.join("det.onnx"))?;
+    let rec = build_session_from_file(env, &ocr_dir.join("rec.onnx"))?;
 
     Ok(LoadedModels {
         det,
@@ -475,6 +500,17 @@ fn load_models_from_embedded(env: &Environment) -> Result<LoadedModels, OcrError
     })
 }
 
+fn try_init_ort_from_path(dylib_path: &Path) -> Result<Environment, OcrError> {
+    let builder = ort::init_from(dylib_path)
+        .map_err(|e| OcrError::OrtInit(format!("{}: {e}", dylib_path.display())))?;
+    builder
+        .with_telemetry(false)
+        .build()
+        .map_err(|e| OcrError::OrtInit(format!("{}: {e}", dylib_path.display())))
+}
+
+// Kept for unit tests and direct single-path initialization.
+#[allow(dead_code)]
 fn init_ort_env(dylib_path: &Path) -> Result<Environment, OcrError> {
     let mut guard = ORT_ENV
         .lock()
@@ -482,14 +518,64 @@ fn init_ort_env(dylib_path: &Path) -> Result<Environment, OcrError> {
     if let Some(env) = guard.as_ref() {
         return Ok(env.clone());
     }
-    let builder = ort::init_from(dylib_path)
-        .map_err(|e| OcrError::OrtInit(format!("{}: {e}", dylib_path.display())))?;
-    let env = builder
-        .with_telemetry(false)
-        .build()
-        .map_err(|e| OcrError::OrtInit(e.to_string()))?;
+    let env = try_init_ort_from_path(dylib_path)?;
     *guard = Some(env.clone());
     Ok(env)
+}
+
+fn get_or_init_ort_env(explicit: Option<&Path>) -> Result<Environment, OcrError> {
+    let mut guard = ORT_ENV
+        .lock()
+        .map_err(|_| OcrError::OrtInit("ORT environment lock poisoned".to_string()))?;
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit {
+        if p.is_file() {
+            candidates.push(p.to_path_buf());
+        }
+    }
+    for cand in find_ort_dylib_candidates() {
+        if !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(OcrError::OrtLibraryNotFound(
+            "set ORT_DYLIB_PATH or place onnxruntime next to executable".to_string(),
+        ));
+    }
+
+    let mut last_err: Option<OcrError> = None;
+    for dylib_path in candidates {
+        match try_init_ort_from_path(&dylib_path) {
+            Ok(env) => {
+                tracing::debug!(
+                    ort_dylib = %dylib_path.display(),
+                    "initialized ONNX Runtime environment"
+                );
+                *guard = Some(env.clone());
+                return Ok(env);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ort_dylib = %dylib_path.display(),
+                    error = %err,
+                    "ONNX Runtime candidate failed to initialize; trying next candidate"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        OcrError::OrtLibraryNotFound(
+            "set ORT_DYLIB_PATH or place onnxruntime next to executable".to_string(),
+        )
+    }))
 }
 
 fn configure_session_builder(env: &Environment) -> Result<SessionBuilder, OcrError> {
@@ -498,9 +584,11 @@ fn configure_session_builder(env: &Environment) -> Result<SessionBuilder, OcrErr
         .unwrap_or(2);
     let intra = cpus.saturating_sub(1).clamp(1, 4);
 
+    // GraphOptimizationLevel::All (ORT_ENABLE_ALL = 99) works across ORT 1.17..1.31+, whereas
+    // Level3 maps to ORT_ENABLE_LAYOUT (3) added in ORT 1.22 and fails on bundled ORT 1.20.1.
     Session::builder(env)
         .map_err(|e| OcrError::OrtInit(e.to_string()))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .with_optimization_level(GraphOptimizationLevel::All)
         .map_err(|e| OcrError::OrtInit(e.to_string()))?
         .with_parallel_execution(false)
         .map_err(|e| OcrError::OrtInit(e.to_string()))?
@@ -647,8 +735,7 @@ fn find_ocr_dir_inner(
 
 /// Locates the directory containing `det.onnx`, `rec.onnx`, and `dict.txt`.
 pub fn find_ocr_dir(explicit: Option<&Path>) -> Option<PathBuf> {
-    let env_dir = std::env::var("CD_OCR_DIR")
-        .ok()
+    let env_dir = std::env::var_os("CD_OCR_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
@@ -808,8 +895,7 @@ fn rename_ort_with_retry(
     target_path: &Path,
     expected_sha256: &str,
 ) -> Result<bool, OcrError> {
-    const MAX_RENAME_RETRIES: usize = 5;
-    const RENAME_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+    const BACKOFF_MS: &[u64] = &[100, 150, 250, 400, 600, 800, 800];
     let mut retries = 0usize;
 
     loop {
@@ -822,17 +908,18 @@ fn rename_ort_with_retry(
                 {
                     return Ok(false);
                 }
-                if retries < MAX_RENAME_RETRIES {
+                if let Some(&delay_ms) = BACKOFF_MS.get(retries) {
                     retries += 1;
                     // Windows Defender can briefly lock newly written DLLs and a corrupt target may be read-only.
                     clear_readonly(target_path);
                     tracing::debug!(
                         attempt = retries,
+                        delay_ms,
                         error = %err,
                         path = %target_path.display(),
                         "retrying onnxruntime DLL rename after transient Windows lock"
                     );
-                    std::thread::sleep(RENAME_RETRY_BACKOFF);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                     continue;
                 }
                 return Err(OcrError::Io(err));
@@ -862,51 +949,94 @@ fn rename_ort_with_retry(
     }
 }
 
+#[cfg_attr(not(all(windows, feature = "embed-win-ort")), allow(dead_code))]
+fn extract_embedded_ort_with_fallback(
+    primary: Option<PathBuf>,
+    fallback: PathBuf,
+    file_name: &str,
+    gz_bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<PathBuf, OcrError> {
+    if let Some(primary_dir) = primary {
+        match extract_embedded_ort_to(&primary_dir, file_name, gz_bytes, expected_sha256) {
+            Ok(path) => return Ok(path),
+            Err(err) => {
+                if primary_dir == fallback {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    primary = %primary_dir.display(),
+                    fallback = %fallback.display(),
+                    error = %err,
+                    "failed to extract embedded onnxruntime.dll to primary directory; falling back to temp dir"
+                );
+            }
+        }
+    }
+    extract_embedded_ort_to(&fallback, file_name, gz_bytes, expected_sha256)
+}
+
 #[cfg(all(windows, feature = "embed-win-ort"))]
 fn extract_embedded_win_ort() -> Result<PathBuf, OcrError> {
-    let base = std::env::var_os("LOCALAPPDATA")
+    let primary = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dest_dir = base.join("CargoDeck").join("rt").join("v2");
-    extract_embedded_ort_to(
-        &dest_dir,
+        .map(|v| PathBuf::from(v).join("CargoDeck").join("rt").join("v2"));
+    let fallback = std::env::temp_dir().join("CargoDeck").join("rt").join("v2");
+    extract_embedded_ort_with_fallback(
+        primary,
+        fallback,
         EMBED_ORT_FILENAME,
         EMBED_ORT_GZ,
         EMBED_ORT_SHA256,
     )
 }
 
-#[cfg(windows)]
-fn find_ort_next_to_exe() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    [
-        exe_dir.join("onnxruntime.dll"),
-        exe_dir.join("ocr").join("onnxruntime.dll"),
-    ]
-    .into_iter()
-    .find(|cand| cand.is_file())
+#[cfg(all(windows, not(feature = "embed-win-ort")))]
+fn push_unique_file(out: &mut Vec<PathBuf>, p: PathBuf) {
+    if p.is_file() && !out.contains(&p) {
+        out.push(p);
+    }
 }
 
-#[cfg(windows)]
-fn find_cached_win_ort() -> Option<PathBuf> {
-    let local_app_data = std::env::var("LOCALAPPDATA").ok()?;
-    if local_app_data.is_empty() {
-        return None;
-    }
+#[cfg(all(windows, not(feature = "embed-win-ort")))]
+fn find_ort_next_to_exe() -> Vec<PathBuf> {
+    let Some(exe) = std::env::current_exe().ok() else {
+        return Vec::new();
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    push_unique_file(&mut out, exe_dir.join("onnxruntime.dll"));
+    push_unique_file(&mut out, exe_dir.join("ocr").join("onnxruntime.dll"));
+    out
+}
+
+#[cfg(all(windows, not(feature = "embed-win-ort")))]
+fn find_cached_win_ort() -> Vec<PathBuf> {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
     let rt = PathBuf::from(local_app_data).join("CargoDeck").join("rt");
-    [
-        rt.join("v2").join(EMBED_ORT_FILENAME),
-        rt.join("onnxruntime.dll"),
-    ]
-    .into_iter()
-    .find(|cand| cand.is_file())
+    let mut out = Vec::new();
+    push_unique_file(&mut out, rt.join("v2").join(EMBED_ORT_FILENAME));
+    push_unique_file(&mut out, rt.join("onnxruntime.dll"));
+    out
 }
 
 #[cfg(not(windows))]
-fn find_so_in_dir(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
+fn parse_version_tuple(s: &str) -> Vec<u64> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn find_so_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut matches: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -918,35 +1048,84 @@ fn find_so_in_dir(dir: &Path) -> Option<PathBuf> {
             }
         }
     }
-    if matches.is_empty() {
-        return None;
-    }
-    // Prefer exact `libonnxruntime.so`, otherwise highest version string.
+    // Prefer exact `libonnxruntime.so`, otherwise highest numeric version tuple.
     matches.sort_by(|a, b| {
-        let a_exact = a.file_name().and_then(|n| n.to_str()) == Some("libonnxruntime.so");
-        let b_exact = b.file_name().and_then(|n| n.to_str()) == Some("libonnxruntime.so");
-        b_exact.cmp(&a_exact).then_with(|| b.cmp(a))
+        let a_name = a
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let b_name = b
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let a_exact = a_name == "libonnxruntime.so";
+        let b_exact = b_name == "libonnxruntime.so";
+        b_exact
+            .cmp(&a_exact)
+            .then_with(|| {
+                let av =
+                    parse_version_tuple(a_name.strip_prefix("libonnxruntime.so.").unwrap_or(""));
+                let bv =
+                    parse_version_tuple(b_name.strip_prefix("libonnxruntime.so.").unwrap_or(""));
+                bv.cmp(&av)
+            })
+            .then_with(|| b.cmp(a))
     });
-    matches.into_iter().next()
+    matches
 }
 
-fn find_external_ort_dylib() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
-        if !env_path.is_empty() {
+fn find_ort_dylib_candidates() -> Vec<PathBuf> {
+    #[cfg(all(windows, feature = "embed-win-ort"))]
+    {
+        let mut cands = Vec::new();
+        #[cfg(any(debug_assertions, test))]
+        if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
             let p = PathBuf::from(env_path);
             if p.is_file() {
-                return Some(p);
+                cands.push(p);
+                return cands;
             }
         }
+        match extract_embedded_win_ort() {
+            Ok(path) => cands.push(path),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to extract embedded onnxruntime.dll");
+            }
+        }
+        cands
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "embed-win-ort")))]
     {
-        find_ort_next_to_exe().or_else(find_cached_win_ort)
+        let mut cands = Vec::new();
+        if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
+            push_unique_file(&mut cands, PathBuf::from(env_path));
+        }
+        for p in find_ort_next_to_exe() {
+            push_unique_file(&mut cands, p);
+        }
+        for p in find_cached_win_ort() {
+            push_unique_file(&mut cands, p);
+        }
+        cands
     }
 
     #[cfg(not(windows))]
     {
+        let mut cands = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !cands.contains(&p) {
+                cands.push(p);
+            }
+        };
+
+        if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(env_path);
+            if p.is_file() {
+                push_unique(p);
+            }
+        }
+
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 for dir in [
@@ -954,16 +1133,16 @@ fn find_external_ort_dylib() -> Option<PathBuf> {
                     exe_dir.join("ocr"),
                     exe_dir.join("..").join("ocr"),
                 ] {
-                    if let Some(found) = find_so_in_dir(&dir) {
-                        return Some(found);
+                    for found in find_so_in_dir(&dir) {
+                        push_unique(found);
                     }
                 }
             }
         }
 
         if let Some(xdg_ocr) = linux_xdg_ocr_dir() {
-            if let Some(found) = find_so_in_dir(&xdg_ocr) {
-                return Some(found);
+            for found in find_so_in_dir(&xdg_ocr) {
+                push_unique(found);
             }
         }
 
@@ -974,8 +1153,8 @@ fn find_external_ort_dylib() -> Option<PathBuf> {
             Path::new("/usr/lib/aarch64-linux-gnu"),
             Path::new("/usr/local/lib"),
         ] {
-            if let Some(found) = find_so_in_dir(dir) {
-                return Some(found);
+            for found in find_so_in_dir(dir) {
+                push_unique(found);
             }
         }
 
@@ -996,55 +1175,37 @@ fn find_external_ort_dylib() -> Option<PathBuf> {
                         }
                     })
                     .collect();
-                // Check newest Python minor version first.
-                py_dirs.sort_by(|a, b| b.cmp(a));
+                // Check newest Python version first by numeric tuple (e.g. python3.15 > python3.9).
+                py_dirs.sort_by(|a, b| {
+                    let av = a
+                        .file_name()
+                        .map(|n| parse_version_tuple(&n.to_string_lossy()))
+                        .unwrap_or_default();
+                    let bv = b
+                        .file_name()
+                        .map(|n| parse_version_tuple(&n.to_string_lossy()))
+                        .unwrap_or_default();
+                    bv.cmp(&av).then_with(|| b.cmp(a))
+                });
                 for py_dir in py_dirs {
                     for pkg_dir in ["site-packages", "dist-packages"] {
                         let capi = py_dir.join(pkg_dir).join("onnxruntime/capi");
-                        if let Some(found) = find_so_in_dir(&capi) {
-                            return Some(found);
+                        for found in find_so_in_dir(&capi) {
+                            push_unique(found);
                         }
                     }
                 }
             }
         }
-        None
+
+        cands
     }
 }
 
 /// Discovers the dynamic ONNX Runtime shared library across Windows and Linux standard locations.
-/// On Windows builds with `embed-win-ort`, extracts and SHA-256 verifies the bundled DLL when no
-/// external `onnxruntime.dll` is present next to the executable.
+/// On Windows release builds with `embed-win-ort`, extracts and SHA-256 verifies only the bundled DLL.
 pub fn find_ort_dylib() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
-            if !env_path.is_empty() {
-                let p = PathBuf::from(env_path);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        if let Some(found) = find_ort_next_to_exe() {
-            return Some(found);
-        }
-        #[cfg(feature = "embed-win-ort")]
-        {
-            match extract_embedded_win_ort() {
-                Ok(path) => return Some(path),
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to extract embedded onnxruntime.dll");
-                }
-            }
-        }
-        find_cached_win_ort()
-    }
-
-    #[cfg(not(windows))]
-    {
-        find_external_ort_dylib()
-    }
+    find_ort_dylib_candidates().into_iter().next()
 }
 
 /// Exact separable INTER_AREA row-streaming downscaler capped at `MAX_DIM = 2400`.
@@ -1053,7 +1214,7 @@ pub(crate) fn downscale_if_needed(src: &RgbImage) -> Option<RgbImage> {
     let sw = src.width();
     let sh = src.height();
     let m = sw.max(sh);
-    if m <= MAX_DIM {
+    if sw == 0 || sh == 0 || m <= MAX_DIM {
         return None;
     }
 
@@ -1450,7 +1611,9 @@ fn recognize(
     boxes: &[DetBox],
 ) -> Result<Vec<(String, f64)>, OcrError> {
     let mut outp = vec![(String::new(), 0.0_f64); boxes.len()];
-    if boxes.is_empty() {
+    let iw = img.width() as usize;
+    let ih = img.height() as usize;
+    if boxes.is_empty() || iw < 2 || ih < 2 {
         return Ok(outp);
     }
 
@@ -1476,8 +1639,6 @@ fn recognize(
         .collect();
 
     let rgb = img.as_raw();
-    let iw = img.width() as usize;
-    let ih = img.height() as usize;
     let row_stride = iw * 3;
     let max_x = iw as f64 - 1.001;
     let max_y = ih as f64 - 1.001;
@@ -1890,13 +2051,13 @@ fn read_core(
         let img_h = img.height() as f64;
 
         // Expand terminal ROI upward to retain BUY/SELL tabs above the commodity list.
+        let (hits_x1, hits_y1, hits_x2) = (x1, y1, x2);
         for l in &l1 {
-            let tag = ascii_tag(&l.t);
-            if (tag == "BUY" || tag == "SELL" || tag == "BUYSELL")
-                && (l.x + l.w) as f64 >= x1 - img_w * 0.15
-                && (l.x as f64) <= x2 + img_w * 0.15
-                && (l.y as f64) < y1
-                && y1 - (l.y as f64) < img_h * 0.25
+            if crate::tab::classify_tab_tag(&l.t).is_some()
+                && (l.x + l.w) as f64 >= hits_x1 - img_w * 0.15
+                && (l.x as f64) <= hits_x2 + img_w * 0.15
+                && (l.y as f64) < hits_y1
+                && hits_y1 - (l.y as f64) < img_h * 0.25
             {
                 y1 = y1.min(l.y as f64);
                 x1 = x1.min(l.x as f64);
@@ -2140,14 +2301,15 @@ fn read_core(
                 let mut kept: Vec<InternalLine> = geo_base
                     .into_iter()
                     .filter(|o| {
+                        let ocx = o.x as f64 + o.w as f64 * 0.5;
+                        let ocy = o.y as f64 + o.h as f64 * 0.5;
                         !l4.iter().any(|g| {
-                            ((o.y as f64 + o.h as f64 * 0.5) - (g.y as f64 + g.h as f64 * 0.5))
-                                .abs()
-                                < o.h.max(g.h) as f64 * 0.65
-                                && ((o.x as f64 + o.w as f64 * 0.5)
-                                    - (g.x as f64 + g.w as f64 * 0.5))
-                                    .abs()
-                                    < o.w.max(g.w) as f64 * 0.75
+                            let dx = ocx - (g.x as f64 + g.w as f64 * 0.5);
+                            let dy = ocy - (g.y as f64 + g.h as f64 * 0.5);
+                            let (sa, ca) = g.a.sin_cos();
+                            let du = (dx * ca + dy * sa).abs();
+                            let dv = (-dx * sa + dy * ca).abs();
+                            dv < o.h.max(g.h) as f64 * 0.65 && du < o.w.max(g.w) as f64 * 0.75
                         })
                     })
                     .collect();
@@ -2433,10 +2595,24 @@ mod tests {
         img
     }
 
+    fn require_or_skip_ort(test_name: &str) -> Option<PathBuf> {
+        match find_ort_dylib() {
+            Some(p) => Some(p),
+            None => {
+                if std::env::var_os("CARGODECK_REQUIRE_LIVE_ORT").is_some() {
+                    panic!(
+                        "{test_name}: CARGODECK_REQUIRE_LIVE_ORT is set but ONNX Runtime library was not found"
+                    );
+                }
+                eprintln!("skipping {test_name}: libonnxruntime not found");
+                None
+            }
+        }
+    }
+
     #[test]
     fn real_paddle_engine_reads_synthetic_terminal_and_unloads() {
-        let Some(_dylib) = find_ort_dylib() else {
-            eprintln!("skipping live ORT test: libonnxruntime not found");
+        let Some(_dylib) = require_or_skip_ort("real_paddle_engine_reads_synthetic_terminal_and_unloads") else {
             return;
         };
         assert!(find_ocr_dir(None).is_some(), "repo ocr models must be found");
@@ -2716,8 +2892,7 @@ mod tests {
         assert_eq!(chars[111], " ");
         assert!(allow.is_none());
 
-        let Some(dylib) = find_ort_dylib() else {
-            eprintln!("skipping embedded-models live ORT test: libonnxruntime not found");
+        let Some(dylib) = require_or_skip_ort("embedded_models_load_from_memory_and_run_ocr") else {
             return;
         };
         let env = init_ort_env(&dylib).expect("init ORT env");
@@ -2738,8 +2913,7 @@ mod tests {
     #[cfg(feature = "embed-models")]
     #[test]
     fn corrupt_disk_models_fall_back_to_embedded() {
-        let Some(_dylib) = find_ort_dylib() else {
-            eprintln!("skipping embedded fallback live ORT test: libonnxruntime not found");
+        let Some(_dylib) = require_or_skip_ort("corrupt_disk_models_fall_back_to_embedded") else {
             return;
         };
         let corrupt_dir = make_temp_test_dir("corrupt-disk-fallback");
@@ -2752,5 +2926,95 @@ mod tests {
         assert!(engine.is_loaded());
 
         let _ = std::fs::remove_dir_all(&corrupt_dir);
+    }
+
+    #[test]
+    fn downscale_guards_zero_dimension_images() {
+        let zero_w = RgbImage::new(0, 3000);
+        let zero_h = RgbImage::new(3000, 0);
+        assert!(downscale_if_needed(&zero_w).is_none());
+        assert!(downscale_if_needed(&zero_h).is_none());
+    }
+
+    #[test]
+    fn extract_embedded_ort_falls_back_when_primary_unwritable() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let root = make_temp_test_dir("embed-ort-fallback");
+        let blocker_file = root.join("not-a-dir");
+        std::fs::write(&blocker_file, b"file").expect("write blocker file");
+        let primary = blocker_file.join("rt").join("v2");
+        let fallback = root.join("fallback-rt").join("v2");
+
+        let payload = b"MZ-fallback-ort-payload".repeat(64);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&payload).expect("compress payload");
+        let gz = enc.finish().expect("finish gzip");
+
+        let extracted = extract_embedded_ort_with_fallback(
+            Some(primary),
+            fallback.clone(),
+            EMBED_ORT_FILENAME,
+            &gz,
+            &expected_sha,
+        )
+        .expect("fallback extraction");
+        assert_eq!(extracted, fallback.join(EMBED_ORT_FILENAME));
+        assert_eq!(std::fs::read(&extracted).expect("read fallback"), payload);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_so_and_python_version_sorting_uses_numeric_tuples() {
+        assert!(parse_version_tuple("1.26.0") > parse_version_tuple("1.9.0"));
+        assert!(parse_version_tuple("python3.15") > parse_version_tuple("python3.9"));
+
+        let dir = make_temp_test_dir("so-version-sort");
+        std::fs::write(dir.join("libonnxruntime.so.1.9.0"), b"old").expect("write 1.9.0");
+        std::fs::write(dir.join("libonnxruntime.so.1.26.0"), b"new").expect("write 1.26.0");
+        std::fs::write(dir.join("libonnxruntime.so.1.20.1"), b"mid").expect("write 1.20.1");
+
+        let ordered = find_so_in_dir(&dir);
+        let names: Vec<String> = ordered
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "libonnxruntime.so.1.26.0",
+                "libonnxruntime.so.1.20.1",
+                "libonnxruntime.so.1.9.0",
+            ]
+        );
+
+        std::fs::write(dir.join("libonnxruntime.so"), b"exact").expect("write exact");
+        let ordered_exact = find_so_in_dir(&dir);
+        assert_eq!(
+            ordered_exact[0].file_name().and_then(|n| n.to_str()),
+            Some("libonnxruntime.so")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn availability_error_surfaces_load_error() {
+        let engine = PaddleEngine::new();
+        {
+            let mut guard = engine.state.lock().expect("lock state");
+            guard.load_error = Some("synthetic init failure".to_string());
+        }
+        assert!(!engine.is_available());
+        assert_eq!(
+            engine.availability_error().as_deref(),
+            Some("synthetic init failure")
+        );
     }
 }

@@ -29,8 +29,8 @@ use windows::Win32::Foundation::{
     HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
@@ -40,10 +40,14 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenMutexW, OpenProcess, QueryFullProcessImageNameW, ReleaseMutex,
@@ -69,22 +73,24 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, ASFW_ANY, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HICON, HMENU, HTCAPTION,
-    HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDI_APPLICATION, MA_NOACTIVATE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, MSGFLT_ALLOW,
+    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, ASFW_ANY, GWLP_USERDATA, GWL_EXSTYLE,
+    HCURSOR, HICON, HMENU, HTCAPTION, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IDC_SIZEALL, IDI_APPLICATION, MA_NOACTIVATE, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, MSGFLT_ALLOW, PW_RENDERFULLCONTENT,
     SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_NCLBUTTONDOWN, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
+    SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_NULL, WM_RBUTTONUP,
+    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
 };
 
 // `windows::Win32::System::Threading::CreateMutexW` requires `Win32_Security` in Cargo.toml;
@@ -187,11 +193,11 @@ pub fn wake_app_window_show() {
         return;
     }
     let hwnd = HWND(raw as *mut c_void);
-    // SAFETY: Operates on our own registered main window handle.
+    // SAFETY: Uses non-blocking `ShowWindowAsync` on our own registered main window handle.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindowAsync(hwnd, SW_SHOW);
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
     }
@@ -204,8 +210,24 @@ pub fn wake_app_window_close() {
         return;
     }
     let hwnd = HWND(raw as *mut c_void);
-    // SAFETY: Posts `WM_CLOSE` to our own registered main window handle.
+    // SAFETY: Moves hidden/minimized window off-screen and shows it asynchronously so Win32
+    // delivers `WM_PAINT` to wake `eframe 0.30` and run `on_exit()` upon `WM_CLOSE`.
     unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_SHOWWINDOW
+                    | SWP_ASYNCWINDOWPOS,
+            );
+        }
         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
@@ -562,42 +584,63 @@ impl Drop for WinInstanceGuard {
     }
 }
 
+fn notify_existing_instance_show() {
+    // SAFETY: Broadcasts/posts the registered show wakeup message to the existing instance.
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("CargoDeckScanner_ShowMe"));
+        if msg != 0 {
+            // Grant the existing instance permission to take foreground focus on wakeup.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let target = FindWindowW(w!("CargoDeckIpcV2"), PCWSTR::null())
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .unwrap_or(HWND_BROADCAST);
+            let _ = PostMessageW(target, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub fn acquire_single_instance(
     restart_wait: bool,
     tx: Sender<PlatformEvent>,
 ) -> Result<WinInstanceGuard, InstanceExists> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     // SAFETY: Passing `bInitialOwner = TRUE` atomically grants ownership to the creator so no
     // concurrent launcher can race between `CreateMutexW` and `WaitForSingleObject`.
     let handle = unsafe {
-        let handle = CreateMutexW(std::ptr::null(), TRUE, w!("CargoDeckScanner_single"));
-        if handle.is_invalid() {
-            return Err(InstanceExists);
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if restart_wait {
-                let wait = WaitForSingleObject(handle, 10_000);
-                if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-                    handle
+        loop {
+            let handle = CreateMutexW(std::ptr::null(), TRUE, w!("CargoDeckScanner_single"));
+            if handle.is_invalid() {
+                if GetLastError() == ERROR_ACCESS_DENIED {
+                    if restart_wait && std::time::Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(75));
+                        continue;
+                    }
+                    if !restart_wait {
+                        notify_existing_instance_show();
+                    }
+                }
+                return Err(InstanceExists);
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if restart_wait {
+                    let remaining_ms = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis()
+                        .min(u128::from(u32::MAX - 1)) as u32;
+                    let wait = WaitForSingleObject(handle, remaining_ms);
+                    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                        break handle;
+                    }
+                    let _ = CloseHandle(handle);
+                    return Err(InstanceExists);
                 } else {
+                    notify_existing_instance_show();
                     let _ = CloseHandle(handle);
                     return Err(InstanceExists);
                 }
-            } else {
-                let msg = RegisterWindowMessageW(w!("CargoDeckScanner_ShowMe"));
-                if msg != 0 {
-                    // Grant the existing instance permission to take foreground focus on wakeup.
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let target = FindWindowW(w!("CargoDeckIpcV2"), PCWSTR::null())
-                        .ok()
-                        .filter(|h| !h.is_invalid())
-                        .unwrap_or(HWND_BROADCAST);
-                    let _ = PostMessageW(target, msg, WPARAM(0), LPARAM(0));
-                }
-                let _ = CloseHandle(handle);
-                return Err(InstanceExists);
             }
-        } else {
-            handle
+            break handle;
         }
     };
 
@@ -1273,7 +1316,13 @@ unsafe fn handle_overlay_sync(hwnd: HWND) {
             (None, mem_dc, dib_w, dib_h, was_visible)
         } else {
             let monitors = list_monitors();
-            let sc_mon = star_citizen_monitor();
+            let sc_mon = if !cfg.zone.trim().eq_ignore_ascii_case("custom")
+                && cfg.monitor.trim().eq_ignore_ascii_case("auto")
+            {
+                star_citizen_monitor()
+            } else {
+                None
+            };
             let mon = crate::resolve_overlay_monitor(
                 &monitors,
                 &cfg.zone,
@@ -1647,7 +1696,7 @@ unsafe extern "system" fn overlay_wnd_proc(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Win32 GDI Screen Capture
+// 3. Win32 GDI & PrintWindow Screen Capture
 // ---------------------------------------------------------------------------
 
 struct ScWindowCandidate {
@@ -1655,11 +1704,81 @@ struct ScWindowCandidate {
     area: i64,
 }
 
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    // SAFETY: Queries DWM cloaked bitmask (`DWMWA_CLOAKED`) as a `u32`.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    ok && cloaked != 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_rect_to_bounds(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if bw <= 0 || bh <= 0 {
+        let w = right.saturating_sub(left);
+        let h = bottom.saturating_sub(top);
+        return (w >= MIN_CAPTURE_W && h >= MIN_CAPTURE_H).then_some((left, top, w, h));
+    }
+    let bx2 = bx.saturating_add(bw);
+    let by2 = by.saturating_add(bh);
+    let cl = left.clamp(bx, bx2);
+    let ct = top.clamp(by, by2);
+    let cr = right.clamp(bx, bx2);
+    let cb = bottom.clamp(by, by2);
+    let w = cr.saturating_sub(cl);
+    let h = cb.saturating_sub(ct);
+    (w >= MIN_CAPTURE_W && h >= MIN_CAPTURE_H).then_some((cl, ct, w, h))
+}
+
+fn max_luma_thumb(img: &image::RgbImage) -> u8 {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let cols = 32u32.min(w);
+    let rows = 18u32.min(h);
+    let mut max_l = 0u8;
+    for gy in 0..rows {
+        let y = (gy * h) / rows;
+        for gx in 0..cols {
+            let x = (gx * w) / cols;
+            let p = img.get_pixel(x, y);
+            let luma =
+                ((u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000)
+                    as u8;
+            if luma > max_l {
+                max_l = luma;
+            }
+        }
+    }
+    max_l
+}
+
 unsafe extern "system" fn enum_sc_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if lparam.0 == 0 || hwnd.is_invalid() {
         return TRUE;
     }
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_window_cloaked(hwnd) {
         return TRUE;
     }
     let mut r = RECT::default();
@@ -1691,6 +1810,7 @@ fn find_star_citizen_window() -> Option<HWND> {
             if !hwnd.is_invalid()
                 && IsWindowVisible(hwnd).as_bool()
                 && !IsIconic(hwnd).as_bool()
+                && !is_window_cloaked(hwnd)
                 && is_star_citizen_hwnd(hwnd)
             {
                 let mut r = RECT::default();
@@ -1721,29 +1841,34 @@ fn find_star_citizen_window() -> Option<HWND> {
 }
 
 fn capture_rect_for_window(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
-    // SAFETY: Reads DWM extended frame bounds with fallback to `GetWindowRect`.
+    // SAFETY: Checks visibility/cloaking, reads DWM extended frame bounds with fallback to
+    // `GetWindowRect`, and clamps to virtual desktop metrics.
     unsafe {
-        if hwnd.is_invalid() || IsIconic(hwnd).as_bool() {
+        if hwnd.is_invalid()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
             return None;
         }
         let mut r = RECT::default();
-        let got_dwm = DwmGetWindowAttribute(
+        let dwm_valid = DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
             (&mut r as *mut RECT).cast::<c_void>(),
             size_of::<RECT>() as u32,
         )
-        .is_ok();
-        if !got_dwm && GetWindowRect(hwnd, &mut r).is_err() {
+        .is_ok()
+            && r.right.saturating_sub(r.left) >= MIN_CAPTURE_W
+            && r.bottom.saturating_sub(r.top) >= MIN_CAPTURE_H;
+        if !dwm_valid && GetWindowRect(hwnd, &mut r).is_err() {
             return None;
         }
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        if w >= MIN_CAPTURE_W && h >= MIN_CAPTURE_H {
-            Some((r.left, r.top, w, h))
-        } else {
-            None
-        }
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        clamp_rect_to_bounds(r.left, r.top, r.right, r.bottom, vx, vy, vw, vh)
     }
 }
 
@@ -1773,7 +1898,7 @@ fn fallback_screen_rect() -> (i32, i32, i32, i32) {
     }
 }
 
-fn resolve_capture_rect(screen: &str) -> (i32, i32, i32, i32) {
+fn resolve_capture_target(screen: &str) -> ((i32, i32, i32, i32), Option<HWND>) {
     let trimmed = screen.trim();
     if trimmed.eq_ignore_ascii_case("all") {
         // SAFETY: Reads virtual desktop bounds across all displays.
@@ -1783,7 +1908,7 @@ fn resolve_capture_rect(screen: &str) -> (i32, i32, i32, i32) {
             let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             if w >= MIN_CAPTURE_W && h >= MIN_CAPTURE_H {
-                return (x, y, w, h);
+                return ((x, y, w, h), None);
             }
         }
     } else if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
@@ -1799,14 +1924,14 @@ fn resolve_capture_rect(screen: &str) -> (i32, i32, i32, i32) {
                     .and_then(|i| monitors.get(i))
             })
         {
-            return (m.x, m.y, m.width as i32, m.height as i32);
+            return ((m.x, m.y, m.width as i32, m.height as i32), None);
         }
     }
 
     // Default auto mode: foreground window (unless own process/overlay or too small/taskbar)
     // -> Star Citizen window -> monitor under cursor.
     // SAFETY: Queries foreground HWND and own PID.
-    let fg_rect = unsafe {
+    let fg_target = unsafe {
         let fg = GetForegroundWindow();
         let own_pid = GetCurrentProcessId();
         let ovl_raw = OVERLAY_HWND.load(Ordering::Acquire);
@@ -1818,25 +1943,24 @@ fn resolve_capture_rect(screen: &str) -> (i32, i32, i32, i32) {
             && fg_pid != own_pid
             && (ovl_raw == 0 || fg.0 as isize != ovl_raw)
         {
-            capture_rect_for_window(fg)
+            capture_rect_for_window(fg).map(|rect| (rect, fg))
         } else {
             None
         }
     };
 
-    if let Some(rect) = fg_rect {
-        return rect;
+    if let Some((rect, hwnd)) = fg_target {
+        return (rect, Some(hwnd));
     }
     if let Some(sc_hwnd) = find_star_citizen_window() {
         if let Some(rect) = capture_rect_for_window(sc_hwnd) {
-            return rect;
+            return (rect, Some(sc_hwnd));
         }
     }
-    fallback_screen_rect()
+    (fallback_screen_rect(), None)
 }
 
-pub fn capture_screen(_method: &str, screen: &str) -> Result<CaptureResult, String> {
-    let (left, top, w, h) = resolve_capture_rect(screen);
+fn capture_rect_gdi(left: i32, top: i32, w: i32, h: i32) -> Result<image::RgbImage, String> {
     if w <= 0 || h <= 0 || w > MAX_CAPTURE_DIM || h > MAX_CAPTURE_DIM {
         return Err(format!("invalid capture bounds: {w}x{h}"));
     }
@@ -1870,6 +1994,9 @@ pub fn capture_screen(_method: &str, screen: &str) -> Result<CaptureResult, Stri
         let _h_bmp = GdiObjGuard(HGDIOBJ(h_bmp.0));
 
         let old_obj = SelectObject(mem_dc, HGDIOBJ(h_bmp.0));
+        if old_obj.is_invalid() || old_obj.0 == (-1isize as *mut c_void) {
+            return Err("SelectObject failed".to_string());
+        }
         let blt_res = BitBlt(mem_dc, 0, 0, w, h, screen_dc, left, top, SRCCOPY);
 
         let mut bmi = BITMAPINFO {
@@ -1905,19 +2032,167 @@ pub fn capture_screen(_method: &str, screen: &str) -> Result<CaptureResult, Stri
         if let Err(err) = blt_res {
             return Err(format!("BitBlt failed: {err}"));
         }
-        if dib_lines <= 0 {
-            return Err("GetDIBits failed".to_string());
+        if dib_lines != h {
+            return Err(format!("GetDIBits returned {dib_lines} lines, expected {h}"));
         }
     }
 
     let rgb = bgra_to_rgb(&bgra, w as u32, h as u32)?;
-    let image = image::RgbImage::from_raw(w as u32, h as u32, rgb)
-        .ok_or_else(|| "failed to assemble RgbImage from GDI buffer".to_string())?;
+    image::RgbImage::from_raw(w as u32, h as u32, rgb)
+        .ok_or_else(|| "failed to assemble RgbImage from GDI buffer".to_string())
+}
 
-    Ok(CaptureResult {
-        image,
-        backend: "gdi".to_string(),
-    })
+fn capture_window_printwindow(hwnd: HWND, w: i32, h: i32) -> Result<image::RgbImage, String> {
+    if hwnd.is_invalid() {
+        return Err("PrintWindow requires a valid target window".to_string());
+    }
+    if w <= 0 || h <= 0 || w > MAX_CAPTURE_DIM || h > MAX_CAPTURE_DIM {
+        return Err(format!("invalid capture bounds: {w}x{h}"));
+    }
+
+    let pixel_count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| "capture dimensions overflow".to_string())?;
+    let buf_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "capture buffer overflow".to_string())?;
+    let mut bgra = vec![0u8; buf_len];
+
+    // SAFETY: Every GDI handle is released by its RAII guard, and `old_obj` is restored before drop.
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return Err("GetDC(screen) failed".to_string());
+        }
+        let _screen_dc = ScreenDcGuard(screen_dc);
+
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            return Err("CreateCompatibleDC failed".to_string());
+        }
+        let _mem_dc = MemDcGuard(mem_dc);
+
+        let h_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        if h_bmp.is_invalid() {
+            return Err("CreateCompatibleBitmap failed".to_string());
+        }
+        let _h_bmp = GdiObjGuard(HGDIOBJ(h_bmp.0));
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ(h_bmp.0));
+        if old_obj.is_invalid() || old_obj.0 == (-1isize as *mut c_void) {
+            return Err("SelectObject failed".to_string());
+        }
+
+        let pw_ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let dib_lines = if pw_ok {
+            SelectObject(mem_dc, old_obj);
+            GetDIBits(
+                mem_dc,
+                h_bmp,
+                0,
+                h as u32,
+                Some(bgra.as_mut_ptr().cast::<c_void>()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            SelectObject(mem_dc, old_obj);
+            0
+        };
+
+        if !pw_ok {
+            return Err("PrintWindow failed".to_string());
+        }
+        if dib_lines != h {
+            return Err(format!("GetDIBits returned {dib_lines} lines, expected {h}"));
+        }
+    }
+
+    let rgb = bgra_to_rgb(&bgra, w as u32, h as u32)?;
+    image::RgbImage::from_raw(w as u32, h as u32, rgb)
+        .ok_or_else(|| "failed to assemble RgbImage from PrintWindow buffer".to_string())
+}
+
+pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, String> {
+    let req_method = method.trim().to_ascii_lowercase();
+    match req_method.as_str() {
+        "" | "auto" | "gdi" | "printwindow" => {}
+        other => return Err(format!("unknown capture backend: {other}")),
+    }
+
+    let ((left, top, w, h), target_hwnd) = resolve_capture_target(screen);
+    if w <= 0 || h <= 0 || w > MAX_CAPTURE_DIM || h > MAX_CAPTURE_DIM {
+        return Err(format!("invalid capture bounds: {w}x{h}"));
+    }
+
+    match req_method.as_str() {
+        "gdi" => {
+            let image = capture_rect_gdi(left, top, w, h)?;
+            Ok(CaptureResult {
+                image,
+                backend: "gdi".to_string(),
+            })
+        }
+        "printwindow" => {
+            let Some(hwnd) = target_hwnd else {
+                return Err(
+                    "PrintWindow requires a window target (switch screen to 'auto' or method to 'gdi')"
+                        .to_string(),
+                );
+            };
+            let image = capture_window_printwindow(hwnd, w, h)?;
+            Ok(CaptureResult {
+                image,
+                backend: "printwindow".to_string(),
+            })
+        }
+        "" | "auto" => match capture_rect_gdi(left, top, w, h) {
+            Ok(gdi_img) => {
+                if max_luma_thumb(&gdi_img) < 8 {
+                    if let Some(hwnd) = target_hwnd {
+                        if let Ok(pw_img) = capture_window_printwindow(hwnd, w, h) {
+                            if max_luma_thumb(&pw_img) >= 8 {
+                                return Ok(CaptureResult {
+                                    image: pw_img,
+                                    backend: "printwindow".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(CaptureResult {
+                    image: gdi_img,
+                    backend: "gdi".to_string(),
+                })
+            }
+            Err(gdi_err) => {
+                if let Some(hwnd) = target_hwnd {
+                    if let Ok(pw_img) = capture_window_printwindow(hwnd, w, h) {
+                        return Ok(CaptureResult {
+                            image: pw_img,
+                            backend: "printwindow".to_string(),
+                        });
+                    }
+                }
+                Err(gdi_err)
+            }
+        },
+        _ => unreachable!(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2038,27 +2313,41 @@ impl HotkeyStateMachine {
         }
 
         // Hold-to-Peek: standalone key with no Ctrl/Alt modifiers.
-        let peek_down = cfg.ovl_peek_vk > 0
-            && is_down(cfg.ovl_peek_vk)
-            && !is_down(VK_LCONTROL)
-            && !is_down(VK_RCONTROL)
-            && !is_down(VK_LMENU)
-            && !is_down(VK_RMENU);
-        if !peek_down {
+        let peek_key_down = cfg.ovl_peek_vk > 0 && is_down(cfg.ovl_peek_vk);
+        let any_mod = is_down(VK_LCONTROL)
+            || is_down(VK_RCONTROL)
+            || is_down(VK_LMENU)
+            || is_down(VK_RMENU);
+        if !peek_key_down {
             self.peek_wait_release = false;
+        } else if any_mod && !self.was_peeking {
+            self.peek_wait_release = true;
         }
-        let peeking = peek_down && !self.peek_wait_release;
+        let peeking = peek_key_down && !any_mod && !self.peek_wait_release;
         if peeking != self.was_peeking {
             self.was_peeking = peeking;
             out.push(PlatformEvent::HotkeyPeek(peeking));
         }
 
         // Left Ctrl without Left/Right Alt (excludes AltGr).
-        let lctrl_only = is_down(VK_LCONTROL) && !is_down(VK_LMENU) && !is_down(VK_RMENU);
-        let scan_now = lctrl_only && cfg.scan_vk > 0 && is_down(cfg.scan_vk);
-        let auto_now = lctrl_only && cfg.auto_vk > 0 && is_down(cfg.auto_vk);
-        let auto_edge = Self::edge(&mut self.was_auto, auto_now);
-        let scan_edge = Self::edge(&mut self.was_scan, scan_now);
+        // Latch `was_scan`/`was_auto` while Alt/AltGr + key are held so lifting Alt/AltGr
+        // slightly before releasing the key never synthesizes a false rising edge.
+        let any_alt = is_down(VK_LMENU) || is_down(VK_RMENU);
+        let lctrl_only = is_down(VK_LCONTROL) && !any_alt;
+        let scan_key_down = cfg.scan_vk > 0 && is_down(cfg.scan_vk);
+        let auto_key_down = cfg.auto_vk > 0 && is_down(cfg.auto_vk);
+        let auto_edge = if any_alt && auto_key_down {
+            self.was_auto = true;
+            false
+        } else {
+            Self::edge(&mut self.was_auto, lctrl_only && auto_key_down)
+        };
+        let scan_edge = if any_alt && scan_key_down {
+            self.was_scan = true;
+            false
+        } else {
+            Self::edge(&mut self.was_scan, lctrl_only && scan_key_down)
+        };
         if cfg.running {
             if auto_edge {
                 out.push(PlatformEvent::HotkeyAuto);
@@ -2119,6 +2408,7 @@ impl HotkeyStateMachine {
 pub struct WinHotkeyHandle {
     config: Arc<Mutex<HotkeyPollConfig>>,
     stopped: Arc<AtomicBool>,
+    uipi_blocked: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -2135,7 +2425,11 @@ impl WinHotkeyHandle {
     }
 
     pub fn backend_status(&self) -> String {
-        "win32-polling (EAC-safe)".to_string()
+        if self.uipi_blocked.load(Ordering::Acquire) {
+            "win32-uipi".to_string()
+        } else {
+            "win32-polling (EAC-safe)".to_string()
+        }
     }
 
     pub fn stop(&self) {
@@ -2168,14 +2462,35 @@ pub fn spawn_hotkeys(cfg: &Config, tx: Sender<PlatformEvent>) -> WinHotkeyHandle
         cfg, false, false, false,
     )));
     let stopped = Arc::new(AtomicBool::new(false));
+    let uipi_blocked = Arc::new(AtomicBool::new(false));
     let cfg_clone = Arc::clone(&config);
     let stop_clone = Arc::clone(&stopped);
+    let uipi_clone = Arc::clone(&uipi_blocked);
 
     let thread = thread::Builder::new()
         .name("cd-win-hotkeys".to_string())
         .spawn(move || {
             let mut sm = HotkeyStateMachine::default();
+            let mut last_fg_raw: isize = 0;
             while !stop_clone.load(Ordering::Acquire) {
+                // SAFETY: Read-only foreground HWND check; probes UIPI once per foreground change to SC.
+                unsafe {
+                    let fg = GetForegroundWindow();
+                    let fg_raw = fg.0 as isize;
+                    if fg_raw != last_fg_raw {
+                        last_fg_raw = fg_raw;
+                        if !fg.is_invalid() && is_star_citizen_hwnd(fg) {
+                            let blocked = match PostMessageW(fg, WM_NULL, WPARAM(0), LPARAM(0)) {
+                                Ok(()) => false,
+                                Err(err) => {
+                                    err.code() == ERROR_ACCESS_DENIED.to_hresult()
+                                        || GetLastError() == ERROR_ACCESS_DENIED
+                                }
+                            };
+                            uipi_clone.store(blocked, Ordering::Release);
+                        }
+                    }
+                }
                 let snap = lock_or_recover(&cfg_clone).take_poll_snapshot();
                 let events = sm.poll(&snap, key_down);
                 for ev in events {
@@ -2183,7 +2498,7 @@ pub fn spawn_hotkeys(cfg: &Config, tx: Sender<PlatformEvent>) -> WinHotkeyHandle
                         return;
                     }
                 }
-                let sleep_ms = if snap.active_polling { 50 } else { 120 };
+                let sleep_ms = if snap.active_polling { 20 } else { 50 };
                 thread::sleep(Duration::from_millis(sleep_ms));
             }
         })
@@ -2192,6 +2507,7 @@ pub fn spawn_hotkeys(cfg: &Config, tx: Sender<PlatformEvent>) -> WinHotkeyHandle
     WinHotkeyHandle {
         config,
         stopped,
+        uipi_blocked,
         thread: Mutex::new(thread),
     }
 }
@@ -2653,44 +2969,69 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
     monitors
 }
 
+fn matches_star_citizen_window_fallback(class_name: &str, title: &str) -> bool {
+    class_name.trim().eq_ignore_ascii_case("cryengine")
+        && title.to_ascii_lowercase().contains("star citizen")
+}
+
 fn is_star_citizen_hwnd(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
-    // SAFETY: Opens target PID with minimal query rights and reads its image path.
+    // SAFETY: Opens target PID with minimal query rights and reads its image path,
+    // falling back to zero-handle class/title matching when UIPI blocks `OpenProcess`.
     unsafe {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
             return false;
         }
-        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let _guard = HandleGuard(proc_handle);
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        if QueryFullProcessImageNameW(
-            proc_handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_err()
-        {
+        if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let _guard = HandleGuard(proc_handle);
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+            {
+                let n = (len as usize).min(buf.len());
+                let path = String::from_utf16_lossy(&buf[..n]);
+                return is_star_citizen_exe_path(&path);
+            }
+        }
+
+        // Elevated StarCitizen.exe rejects OpenProcess from a standard process; verify
+        // both CryENGINE window class and Star Citizen title without opening any handle.
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+        if cls_len <= 0 {
             return false;
         }
-        let n = (len as usize).min(buf.len());
-        let path = String::from_utf16_lossy(&buf[..n]);
-        is_star_citizen_exe_path(&path)
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        if title_len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&cls_buf[..(cls_len as usize).min(cls_buf.len())]);
+        let title =
+            String::from_utf16_lossy(&title_buf[..(title_len as usize).min(title_buf.len())]);
+        matches_star_citizen_window_fallback(&cls, &title)
     }
 }
 
 pub fn is_star_citizen_foreground() -> bool {
-    // SAFETY: Queries current foreground window visibility and process image name.
+    // SAFETY: Queries current foreground window visibility, cloaking, and process image name.
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if hwnd.is_invalid()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
             return false;
         }
         is_star_citizen_hwnd(hwnd)
@@ -2701,7 +3042,12 @@ pub fn star_citizen_monitor() -> Option<String> {
     // SAFETY: Resolves the monitor device name for the Star Citizen window.
     unsafe {
         let fg = GetForegroundWindow();
-        let target = if !fg.is_invalid() && is_star_citizen_hwnd(fg) {
+        let target = if !fg.is_invalid()
+            && IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+            && !is_window_cloaked(fg)
+            && is_star_citizen_hwnd(fg)
+        {
             fg
         } else {
             find_star_citizen_window()?
@@ -2851,23 +3197,28 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         });
     }
 
-    let mut hkey = HKEY::default();
-    // SAFETY: Opens current user's Run key with write access only.
-    let open_err = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        )
-    };
-    if open_err != ERROR_SUCCESS {
-        return Err(format!("RegOpenKeyExW failed: {}", open_err.0));
-    }
-    let _guard = RegKeyGuard(hkey);
-
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     if enabled {
+        let mut hkey = HKEY::default();
+        // SAFETY: Creates or opens current user's Run key with write access only.
+        let open_err = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey,
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if open_err != ERROR_SUCCESS {
+            return Err(format!("RegCreateKeyExW failed: {}", open_err.0));
+        }
+        let _guard = RegKeyGuard(hkey);
+
         let exe = std::env::current_exe()
             .map_err(|e| format!("current_exe failed: {e}"))?;
         let cmd = format!("\"{}\" --tray", exe.display());
@@ -2884,6 +3235,19 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
             return Err(format!("RegSetValueExW failed: {}", set_err.0));
         }
     } else {
+        let mut hkey = HKEY::default();
+        // SAFETY: Opens current user's Run key with write access only; missing key means disabled.
+        let open_err = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_SET_VALUE, &mut hkey)
+        };
+        if open_err == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if open_err != ERROR_SUCCESS {
+            return Err(format!("RegOpenKeyExW failed: {}", open_err.0));
+        }
+        let _guard = RegKeyGuard(hkey);
+
         // SAFETY: Valid open HKEY; missing value is treated as already disabled.
         let del_err = unsafe { RegDeleteValueW(hkey, w!("CargoDeckScanner")) };
         if del_err != ERROR_SUCCESS && del_err != ERROR_FILE_NOT_FOUND {
@@ -3003,50 +3367,81 @@ fn build_open_file_filter() -> Vec<u16> {
     out
 }
 
-/// Opens the native Win32 `comdlg32!GetOpenFileNameW` dialog owned by the main app HWND
-/// (zero PowerShell subprocesses, proper Z-order above AlwaysOnTop).
+struct ComAptGuard {
+    should_uninit: bool,
+}
+
+impl ComAptGuard {
+    fn init_sta() -> Self {
+        // SAFETY: Initializes COM STA on this dedicated short-lived file-dialog thread.
+        let hr = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        // MSDN: Call CoUninitialize iff CoInitializeEx returned S_OK or S_FALSE (`hr.is_ok()`).
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComAptGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired with a successful `CoInitializeEx` on the same thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Opens the native Win32 `comdlg32!GetOpenFileNameW` dialog on a dedicated STA thread
+/// with `hwndOwner: HWND::default()` so no cross-thread modal deadlock can occur.
 pub fn pick_folder_or_file(title: &str, start_dir: Option<&str>) -> Option<String> {
     let safe_title = sanitize_dialog_title(title);
-    let title_wide = to_wide_null(&safe_title);
-    let filter_wide = build_open_file_filter();
-    let dir_wide = resolve_dialog_start_dir(start_dir).map(|d| to_wide_null(&d));
-    let mut file_buf = vec![0u16; 4096];
+    let initial_dir = resolve_dialog_start_dir(start_dir);
 
-    let owner_raw = APP_HWND.load(Ordering::Acquire);
-    let hwnd_owner = if owner_raw != 0 {
-        HWND(owner_raw as *mut c_void)
-    } else {
-        HWND::default()
-    };
+    let handle = thread::Builder::new()
+        .name("cd-win-file-dialog".to_string())
+        .spawn(move || {
+            let _com = ComAptGuard::init_sta();
+            let title_wide = to_wide_null(&safe_title);
+            let filter_wide = build_open_file_filter();
+            let dir_wide = initial_dir.as_deref().map(to_wide_null);
+            let mut file_buf = vec![0u16; 4096];
 
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd_owner,
-        lpstrFilter: PCWSTR(filter_wide.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
-        nMaxFile: file_buf.len() as u32,
-        lpstrInitialDir: dir_wide
-            .as_ref()
-            .map(|d| PCWSTR(d.as_ptr()))
-            .unwrap_or(PCWSTR::null()),
-        lpstrTitle: PCWSTR(title_wide.as_ptr()),
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
+            let mut ofn = OPENFILENAMEW {
+                lStructSize: size_of::<OPENFILENAMEW>() as u32,
+                hwndOwner: HWND::default(),
+                lpstrFilter: PCWSTR(filter_wide.as_ptr()),
+                nFilterIndex: 1,
+                lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+                nMaxFile: file_buf.len() as u32,
+                lpstrInitialDir: dir_wide
+                    .as_ref()
+                    .map(|d| PCWSTR(d.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                lpstrTitle: PCWSTR(title_wide.as_ptr()),
+                Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+                ..Default::default()
+            };
 
-    // SAFETY: All wide buffers outlive the synchronous `GetOpenFileNameW` call.
-    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
-    if !ok {
-        return None;
-    }
-    let selected = utf16_to_string(&file_buf);
-    let trimmed = selected.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+            // SAFETY: All wide buffers outlive the synchronous `GetOpenFileNameW` call on this STA thread.
+            let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+            if !ok {
+                return None;
+            }
+            let selected = utf16_to_string(&file_buf);
+            let trimmed = selected.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .ok()?;
+
+    handle.join().ok().flatten()
 }
 
 fn resolve_static_key_vk(key: &str) -> Option<u32> {
@@ -3088,7 +3483,12 @@ fn extract_vk_from_key_scan(scanned: i16) -> Option<u32> {
     if scanned == -1 {
         return None;
     }
-    let vk = u32::from((scanned as u16) & 0xFF);
+    let raw = scanned as u16;
+    // Reject shifted / AltGr-modified characters so unshifted hotkey polling never binds a wrong VK.
+    if (raw >> 8) != 0 {
+        return None;
+    }
+    let vk = u32::from(raw & 0xFF);
     if vk == 0 || vk == 0xFF {
         None
     } else {
@@ -3107,10 +3507,49 @@ pub fn resolve_key_vk(key: &str) -> Option<u32> {
     let (Some(ch), None) = (chars.next(), chars.next()) else {
         return None;
     };
-    let code_unit = u16::try_from(u32::from(ch)).ok()?;
+    let lower_ch = ch.to_lowercase().next().unwrap_or(ch);
+    let code_unit = u16::try_from(u32::from(lower_ch)).ok()?;
     // SAFETY: `VkKeyScanW` accepts any BMP UTF-16 code unit and returns -1 when unmapped.
     let scanned = unsafe { VkKeyScanW(code_unit) };
     extract_vk_from_key_scan(scanned)
+}
+
+/// Probes Numpad (`0x60..=0x6F`) and ISO OEM_102 (`0xE2`) VKs via read-only `GetAsyncKeyState`.
+pub fn poll_pressed_numpad_or_iso_vk() -> Option<u32> {
+    for vk in 0x60..=0x6F {
+        if key_down(vk) {
+            return Some(vk as u32);
+        }
+    }
+    if key_down(0xE2) {
+        return Some(0xE2);
+    }
+    None
+}
+
+/// Translates a Win32 Virtual-Key code to its active-layout printable character label.
+pub fn vk_char_label(vk: u32) -> Option<String> {
+    if vk == 0 || vk > 255 {
+        return None;
+    }
+    // SAFETY: Read-only thread keyboard layout lookup.
+    let mapped = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, GetKeyboardLayout(0)) };
+    extract_mapvk_char(mapped)
+}
+
+/// Displays a native modal Win32 error box when startup fails before the GUI window opens.
+pub fn show_startup_error_dialog(title: &str, msg: &str) {
+    let title_w = to_wide_null(title);
+    let msg_w = to_wide_null(msg);
+    // SAFETY: Valid NUL-terminated UTF-16 buffers outlive synchronous `MessageBoxW`.
+    unsafe {
+        let _ = MessageBoxW(
+            HWND::default(),
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 fn us_oem_token_to_scancode(us_token: &str) -> Option<u32> {
@@ -3441,16 +3880,36 @@ mod tests {
             ]
         );
 
-        // Hold-to-Peek emits true on press and false on release; ignored when modifiers held.
+        // Hold-to-Peek emits true on press and false on release; ignored when modifiers held,
+        // and lifting a modifier before releasing the peek key must NOT trigger Peek.
         let _ = sm.poll(&cfg, |_| false);
         assert!(sm.poll(&cfg, |vk| vk == VK_LCONTROL || vk == 0x77).is_empty());
+        assert!(sm.poll(&cfg, |vk| vk == 0x77).is_empty());
+        assert!(sm.poll(&cfg, |_| false).is_empty());
         assert_eq!(
             sm.poll(&cfg, |vk| vk == 0x77),
             vec![PlatformEvent::HotkeyPeek(true)]
         );
         assert!(sm.poll(&cfg, |vk| vk == 0x77).is_empty());
 
+        // Lifting Alt/AltGr before releasing scan/auto key must NOT synthesize a false rising edge.
+        let _ = sm.poll(&cfg, |_| false);
+        assert!(sm
+            .poll(&cfg, |vk| vk == VK_LCONTROL || vk == VK_RMENU || vk == 0x78)
+            .is_empty());
+        assert!(sm.poll(&cfg, |vk| vk == VK_LCONTROL || vk == 0x78).is_empty());
+        assert!(sm.poll(&cfg, |_| false).is_empty());
+        assert_eq!(
+            sm.poll(&cfg, |vk| vk == VK_LCONTROL || vk == 0x78),
+            vec![PlatformEvent::HotkeyScan]
+        );
+
         // Entering capturing_key releases active peek and suppresses all triggers.
+        let _ = sm.poll(&cfg, |_| false);
+        assert_eq!(
+            sm.poll(&cfg, |vk| vk == 0x77),
+            vec![PlatformEvent::HotkeyPeek(true)]
+        );
         let cap_cfg = test_hotkey_cfg(true, true, true);
         assert_eq!(
             sm.poll(&cap_cfg, |vk| vk == 0x77 || vk == VK_LCONTROL || vk == 0x78),
@@ -3595,11 +4054,30 @@ mod tests {
         assert_eq!(resolve_static_key_vk(""), None);
         assert_eq!(resolve_static_key_vk("ö"), None);
 
-        // VkKeyScanW returns low byte = VK, high byte = shift state, or -1 on unmapped.
+        // VkKeyScanW returns low byte = VK, high byte = shift state (must be 0), or -1 on unmapped.
         assert_eq!(extract_vk_from_key_scan(-1), None);
         assert_eq!(extract_vk_from_key_scan(0x00C0), Some(0xC0));
-        assert_eq!(extract_vk_from_key_scan(0x01C0), Some(0xC0));
+        assert_eq!(extract_vk_from_key_scan(0x01C0), None);
+        assert_eq!(extract_vk_from_key_scan(0x0651), None);
         assert_eq!(extract_vk_from_key_scan(0x0000), None);
+    }
+
+    #[test]
+    fn clamp_rect_and_elevated_window_fallback_behave_accurately() {
+        assert_eq!(
+            clamp_rect_to_bounds(-10, -10, 1930, 1090, 0, 0, 1920, 1080),
+            Some((0, 0, 1920, 1080))
+        );
+        // Window completely off-screen clamps to 0x0 -> None.
+        assert_eq!(
+            clamp_rect_to_bounds(-32000, -32000, -30000, -31000, 0, 0, 1920, 1080),
+            None
+        );
+
+        assert!(matches_star_citizen_window_fallback("CryENGINE", "Star Citizen"));
+        assert!(matches_star_citizen_window_fallback("cryengine", "Star Citizen LIVE"));
+        assert!(!matches_star_citizen_window_fallback("Chrome_WidgetWin_1", "Star Citizen"));
+        assert!(!matches_star_citizen_window_fallback("CryENGINE", "Other Game"));
     }
 
     #[test]

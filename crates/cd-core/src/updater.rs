@@ -1170,7 +1170,7 @@ fn refresh_linux_desktop_entry(
          Icon={icon_entry}\n\
          Terminal=false\n\
          Categories=Game;Utility;\n\
-         StartupWMClass={APP_DIR_NAME}\n"
+         StartupWMClass=cargodeck-scanner-bin\n"
     );
 
     atomic_write_file(&desktop_path, desktop.as_bytes(), 0o644)
@@ -1352,6 +1352,26 @@ pub fn install_linux_tarball(tgz_bytes: &[u8]) -> Result<PathBuf, String> {
     install_linux_tarball_with_env(tgz_bytes, &data_home, &bin_dir, cfg_home.as_deref(), true)
 }
 
+fn resolve_windows_powershell_exe(system_root: Option<std::ffi::OsString>) -> PathBuf {
+    let root = system_root
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let candidate = PathBuf::from(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from("powershell.exe")
+    }
+}
+
+fn windows_powershell_exe() -> PathBuf {
+    resolve_windows_powershell_exe(std::env::var_os("SystemRoot"))
+}
+
 fn windows_swap_args(was_running: bool) -> &'static str {
     if was_running {
         "--restart --updated --run"
@@ -1442,22 +1462,16 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
     };
 
     let tmp_exe = if dir_writable {
-        let p = dir.join("CargoDeckPriceCapture.new.exe");
-        let _ = fs::remove_file(&p);
-        p
+        dir.join(format!("CargoDeckPriceCapture.new-{upd_id}.exe"))
     } else {
         std::env::temp_dir().join(format!("cargodeck-upd-{upd_id}.exe"))
     };
 
     let write_exe = (|| -> io::Result<()> {
-        let mut f = if dir_writable {
-            File::create(&tmp_exe)?
-        } else {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_exe)?
-        };
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_exe)?;
         f.write_all(exe_bytes)?;
         f.sync_all()?;
         Ok(())
@@ -1487,8 +1501,10 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
         return Err(format!("Failed writing swap script: {e}"));
     }
 
+    let ps_exe = windows_powershell_exe();
+
     if dir_writable {
-        let spawn_res = Command::new("powershell.exe")
+        let spawn_res = Command::new(&ps_exe)
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
@@ -1543,10 +1559,17 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
 
     // Launch elevated PowerShell directly via ShellExecuteW("runas") matching Updater.cs:486-502,
     // so paths with spaces are double-quoted and UAC cancellation is detected synchronously.
+    use std::os::windows::ffi::OsStrExt;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{GetLastError, ERROR_CANCELLED, HWND};
     use windows::Win32::UI::Shell::{ShellExecuteW, SE_ERR_ACCESSDENIED};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let ps_exe_wide: Vec<u16> = ps_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
 
     let params_wide: Vec<u16> = if ps_path.to_str().is_some() {
         windows_elevated_params(&ps_path)
@@ -1554,7 +1577,6 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
             .chain(std::iter::once(0))
             .collect()
     } else {
-        use std::os::windows::ffi::OsStrExt;
         let mut wide: Vec<u16> =
             "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \""
                 .encode_utf16()
@@ -1565,13 +1587,13 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
         wide
     };
 
-    // SAFETY: `w!(...)` produces static NUL-terminated UTF-16 literals and `params_wide`
-    // is NUL-terminated for the duration of the synchronous ShellExecuteW call.
+    // SAFETY: `w!("runas")` is a static NUL-terminated UTF-16 literal and `ps_exe_wide`
+    // and `params_wide` are NUL-terminated for the duration of the synchronous ShellExecuteW call.
     let ret = unsafe {
         ShellExecuteW(
             HWND(std::ptr::null_mut()),
             w!("runas"),
-            w!("powershell.exe"),
+            PCWSTR(ps_exe_wide.as_ptr()),
             PCWSTR(params_wide.as_ptr()),
             PCWSTR::null(),
             SW_HIDE,
@@ -1604,6 +1626,7 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
 pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), String> {
     let _ = (
         exe_bytes,
+        windows_powershell_exe(),
         windows_swap_args(was_running),
         windows_elevated_params(Path::new("")),
         build_windows_swap_script(),
@@ -2128,7 +2151,7 @@ mod tests {
         assert!(desktop_txt.contains("[Desktop Entry]"));
         assert!(desktop_txt.contains(&format!("Exec=\"{}\"", escape_desktop_exec(&starter))));
         assert!(desktop_txt.contains(&format!("Icon={}", icon_dst.to_string_lossy())));
-        assert!(desktop_txt.contains("StartupWMClass=cargodeck-scanner"));
+        assert!(desktop_txt.contains("StartupWMClass=cargodeck-scanner-bin"));
 
         #[cfg(unix)]
         {
@@ -2157,6 +2180,25 @@ mod tests {
         assert!(ps.contains("$env:CD_UPD_SRC"));
         assert!(ps.contains("Move-Item -LiteralPath $newExe -Destination $target"));
         assert!(ps.contains("Start-Process -FilePath $target -ArgumentList $argArr"));
+
+        // Absolute PowerShell path helper returns full path when file exists and falls back otherwise.
+        let fake_sysroot = std::env::temp_dir().join(format!("cd_upd_sysroot_{}", random_hex_id()));
+        let fake_ps = fake_sysroot
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        assert_eq!(
+            resolve_windows_powershell_exe(Some(fake_sysroot.as_os_str().to_os_string())),
+            PathBuf::from("powershell.exe")
+        );
+        fs::create_dir_all(fake_ps.parent().unwrap()).expect("mkdir ps");
+        fs::write(&fake_ps, b"MZ").expect("write ps");
+        assert_eq!(
+            resolve_windows_powershell_exe(Some(fake_sysroot.as_os_str().to_os_string())),
+            fake_ps
+        );
+        let _ = fs::remove_dir_all(&fake_sysroot);
     }
 
     #[tokio::test]

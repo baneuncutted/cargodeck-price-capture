@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "cd-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cd-core",
  "cd-ocr",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "cd-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "cd-ocr"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "cd-overlay"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cd-core",
  "cosmic-text",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "cd-platform"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cd-core",
  "cd-overlay",

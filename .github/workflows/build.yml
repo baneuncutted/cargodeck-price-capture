@@ -12,6 +12,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ORT_VERSION: "1.20.1"
+
 jobs:
   verify:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
@@ -35,10 +38,38 @@ jobs:
           if (-not $sdkRc) { Write-Error "Windows SDK x64 rc.exe nicht gefunden"; exit 1 }
           $sdkRc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           Write-Host "Windows SDK PATH: $($sdkRc.DirectoryName)"
+      - name: ONNX Runtime laden
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$($env:ORT_VERSION)/onnxruntime-win-x64-$($env:ORT_VERSION).zip"
+          New-Item -ItemType Directory -Force ort-tmp, crates/cd-ocr/vendor | Out-Null
+          Invoke-WebRequest -Uri $ortUrl -OutFile ort-tmp/ort.zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          Expand-Archive -Path ort-tmp/ort.zip -DestinationPath ort-tmp/ext -Force
+          $ortDll = Get-ChildItem ort-tmp/ext -Recurse -File -Filter 'onnxruntime.dll' | Select-Object -First 1
+          if (-not $ortDll) { Write-Error "onnxruntime.dll nicht im ONNX-Runtime-Archiv gefunden"; exit 1 }
+          Copy-Item $ortDll.FullName crates/cd-ocr/vendor/onnxruntime.dll -Force
+          Copy-Item $ortDll.FullName ort-tmp/onnxruntime.dll -Force
       - name: Clippy prüfen
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests ausführen
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --workspace --all-targets --features cd-ocr/embed-win-ort -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Tests ausführen (Live-ORT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGODECK_REQUIRE_LIVE_ORT = '1'
+          $env:ORT_DYLIB_PATH = (Resolve-Path 'ort-tmp/onnxruntime.dll').Path
+          cargo test --workspace --features cd-ocr/embed-win-ort
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Temporäre ORT-Dateien aufräumen
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force ort-tmp, crates/cd-ocr/vendor -ErrorAction SilentlyContinue
 
   build:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
@@ -46,8 +77,6 @@ jobs:
       contents: write
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      ORT_VERSION: "1.20.1"
     steps:
       - uses: actions/checkout@v4
       - name: Version gegen Release-Tag prüfen
@@ -103,6 +132,123 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item target/release/cargodeck-capture.exe out/CargoDeckPriceCapture.exe -Force
+      - name: Live-ORT OCR Smoke-Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'cd-ocr-smoke-win'
+          $smokeRun = Join-Path $smokeRoot 'run'
+          $smokeLocal = Join-Path $smokeRoot 'local'
+          Remove-Item -Recurse -Force $smokeRoot -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $smokeRun, $smokeLocal | Out-Null
+
+          try {
+            $exeCopy = Join-Path $smokeRun 'CargoDeckPriceCapture.exe'
+            Copy-Item 'out/CargoDeckPriceCapture.exe' $exeCopy -Force
+
+            $inPng = Join-Path $smokeRoot 'in.png'
+            $outJson = Join-Path $smokeRoot 'out.json'
+
+            $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+            if (-not $py) { $py = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+            if (-not $py) { throw "Python nicht gefunden für synthetisches OCR-Testbild" }
+
+            $pyScript = @'
+          import struct, sys, zlib
+          W, H = 640, 320
+          FONT = {
+              'A': [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+              'C': [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+              'E': [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+              'H': [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+              'I': [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+              'L': [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+              'N': [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+              'O': [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+              'P': [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+              'R': [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+              'S': [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+              'T': [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+              'U': [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+              'V': [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+              'Y': [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+              '0': [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+              '1': [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+              '2': [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+              '5': [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+              '7': [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+              '/': [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+              ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+          }
+          buf = bytearray([16, 22, 30] * (W * H))
+          def draw(x0, y0, scale, text, rgb):
+              cx = x0
+              r, g, b = rgb
+              for ch in text:
+                  for row, mask in enumerate(FONT.get(ch, [0] * 7)):
+                      for col in range(5):
+                          if (mask >> (4 - col)) & 1:
+                              for dy in range(scale):
+                                  py = y0 + row * scale + dy
+                                  if 0 <= py < H:
+                                      base = py * W
+                                      for dx in range(scale):
+                                          px = cx + col * scale + dx
+                                          if 0 <= px < W:
+                                              idx = (base + px) * 3
+                                              buf[idx:idx + 3] = bytes((r, g, b))
+                  cx += 6 * scale
+          draw(40, 48, 4, 'SHOP INVENTORY', (235, 240, 248))
+          draw(40, 144, 4, 'LARANITE  120 SCU', (240, 245, 250))
+          draw(40, 240, 4, '2750 / SCU', (245, 220, 120))
+          def chunk(tag, data):
+              return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)
+          raw = b''.join(b'\x00' + bytes(buf[y * W * 3:(y + 1) * W * 3]) for y in range(H))
+          png = (
+              b'\x89PNG\r\n\x1a\n'
+              + chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))
+              + chunk(b'IDAT', zlib.compress(raw, 6))
+              + chunk(b'IEND', b'')
+          )
+          with open(sys.argv[1], 'wb') as fh:
+              fh.write(png)
+          '@
+            $pyScript | & $py - $inPng
+            if ($LASTEXITCODE -ne 0) { throw "Synthetisches PNG konnte nicht erstellt werden" }
+
+            Remove-Item Env:ORT_DYLIB_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:CD_OCR_DIR -ErrorAction SilentlyContinue
+            $env:LOCALAPPDATA = $smokeLocal
+
+            $proc = Start-Process -FilePath $exeCopy -WorkingDirectory $smokeRun -ArgumentList @('--ocr-test', "`"$inPng`"", "`"$outJson`"") -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              if (Test-Path $outJson) { Write-Host (Get-Content $outJson -Raw -Encoding UTF8) }
+              throw "Live-ORT Smoke-Test fehlgeschlagen: ExitCode=$($proc.ExitCode)"
+            }
+
+            $rtDir = Join-Path $smokeLocal 'CargoDeck\rt\v2'
+            $extractedDll = Get-ChildItem -Path $rtDir -File -Filter 'onnxruntime*.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $extractedDll) {
+              throw "Eingebettete onnxruntime*.dll wurde nicht nach $rtDir extrahiert"
+            }
+            Write-Host "Extrahierte ORT-DLL: $($extractedDll.FullName) ($($extractedDll.Length) Bytes)"
+
+            if (-not (Test-Path $outJson)) { throw "OCR-Ausgabedatei fehlt: $outJson" }
+            $rawJson = Get-Content $outJson -Raw -Encoding UTF8
+            Write-Host "OCR JSON: $rawJson"
+            $res = $rawJson | ConvertFrom-Json
+            if ($res.ok -ne $true) { throw "OCR ok != true" }
+            if ($res.engine -ne 'paddle') { throw "OCR engine != 'paddle' (ist '$($res.engine)')" }
+            $lines = @($res.passes | ForEach-Object { $_.lines } | Where-Object { $_ -ne $null })
+            if ($lines.Count -lt 2) { throw "Zu wenige OCR-Zeilen erkannt: $($lines.Count)" }
+            $joined = ($lines | ForEach-Object { $_.t }) -join ' '
+            if ($joined -notmatch 'SHOP|LARANITE|SCU') {
+              throw "Erwartete Terminal-Wörter nicht erkannt: '$joined'"
+            }
+            Write-Host "Live-ORT OCR Smoke-Test OK: $($lines.Count) Zeilen -> $joined"
+          } finally {
+            Remove-Item -Recurse -Force $smokeRoot -ErrorAction SilentlyContinue
+          }
       - name: ZIP packen
         shell: pwsh
         run: |

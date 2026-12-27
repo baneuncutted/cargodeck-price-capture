@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 2.0.0.0"
+        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 2.0.1.0"
         required: true
-        default: "2.0.0.0"
+        default: "2.0.1.0"
       name:
         description: "Name im Store, muss im Partner Center reserviert sein"
         required: true
@@ -45,7 +45,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 2.0.0.0, die letzte Zahl 0"; exit 1 }
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 2.0.1.0, die letzte Zahl 0"; exit 1 }
           $toml = Get-Content Cargo.toml -Raw -Encoding UTF8
           if ($toml -notmatch '(?ms)\[workspace\.package\][^\[]*?version\s*=\s*"([^"]+)"') {
             Write-Error "Konnte [workspace.package] version in Cargo.toml nicht lesen"
@@ -99,6 +99,114 @@ jobs:
             $src = Join-Path 'ocr' $f
             if (-not (Test-Path $src)) { Write-Error "Fehlt: $src"; exit 1 }
             Copy-Item $src (Join-Path 'pkg/ocr' $f) -Force
+          }
+
+      - name: Live-ORT OCR Smoke-Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smoke = Join-Path $env:RUNNER_TEMP 'cd-ocr-smoke-store'
+          $smokeLocal = Join-Path $smoke 'local'
+          Remove-Item -Recurse -Force $smoke -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $smoke, $smokeLocal | Out-Null
+
+          try {
+            $exePath = (Resolve-Path 'pkg\CargoDeckPriceCapture.exe').Path
+            $inPng = Join-Path $smoke 'in.png'
+            $outJson = Join-Path $smoke 'out.json'
+
+            $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+            if (-not $py) { $py = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
+            if (-not $py) { throw "Python nicht gefunden für synthetisches OCR-Testbild" }
+
+            $pyScript = @'
+          import struct, sys, zlib
+          W, H = 640, 320
+          FONT = {
+              'A': [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+              'C': [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+              'E': [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+              'H': [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+              'I': [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+              'L': [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+              'N': [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+              'O': [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+              'P': [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+              'R': [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+              'S': [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+              'T': [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+              'U': [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+              'V': [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+              'Y': [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+              '0': [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+              '1': [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+              '2': [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+              '5': [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+              '7': [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+              '/': [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+              ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+          }
+          buf = bytearray([16, 22, 30] * (W * H))
+          def draw(x0, y0, scale, text, rgb):
+              cx = x0
+              r, g, b = rgb
+              for ch in text:
+                  for row, mask in enumerate(FONT.get(ch, [0] * 7)):
+                      for col in range(5):
+                          if (mask >> (4 - col)) & 1:
+                              for dy in range(scale):
+                                  py = y0 + row * scale + dy
+                                  if 0 <= py < H:
+                                      base = py * W
+                                      for dx in range(scale):
+                                          px = cx + col * scale + dx
+                                          if 0 <= px < W:
+                                              idx = (base + px) * 3
+                                              buf[idx:idx + 3] = bytes((r, g, b))
+                  cx += 6 * scale
+          draw(40, 48, 4, 'SHOP INVENTORY', (235, 240, 248))
+          draw(40, 144, 4, 'LARANITE  120 SCU', (240, 245, 250))
+          draw(40, 240, 4, '2750 / SCU', (245, 220, 120))
+          def chunk(tag, data):
+              return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)
+          raw = b''.join(b'\x00' + bytes(buf[y * W * 3:(y + 1) * W * 3]) for y in range(H))
+          png = (
+              b'\x89PNG\r\n\x1a\n'
+              + chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))
+              + chunk(b'IDAT', zlib.compress(raw, 6))
+              + chunk(b'IEND', b'')
+          )
+          with open(sys.argv[1], 'wb') as fh:
+              fh.write(png)
+          '@
+            $pyScript | & $py - $inPng
+            if ($LASTEXITCODE -ne 0) { throw "Synthetisches PNG konnte nicht erstellt werden" }
+
+            Remove-Item Env:ORT_DYLIB_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:CD_OCR_DIR -ErrorAction SilentlyContinue
+            $env:LOCALAPPDATA = $smokeLocal
+
+            $proc = Start-Process -FilePath $exePath -WorkingDirectory $smoke -ArgumentList @('--ocr-test', "`"$inPng`"", "`"$outJson`"") -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              if (Test-Path $outJson) { Write-Host (Get-Content $outJson -Raw -Encoding UTF8) }
+              throw "Live-ORT Store Smoke-Test fehlgeschlagen: ExitCode=$($proc.ExitCode)"
+            }
+
+            if (-not (Test-Path $outJson)) { throw "OCR-Ausgabedatei fehlt: $outJson" }
+            $rawJson = Get-Content $outJson -Raw -Encoding UTF8
+            Write-Host "OCR JSON: $rawJson"
+            $res = $rawJson | ConvertFrom-Json
+            if ($res.ok -ne $true) { throw "OCR ok != true" }
+            if ($res.engine -ne 'paddle') { throw "OCR engine != 'paddle' (ist '$($res.engine)')" }
+            $lines = @($res.passes | ForEach-Object { $_.lines } | Where-Object { $_ -ne $null })
+            if ($lines.Count -lt 2) { throw "Zu wenige OCR-Zeilen erkannt: $($lines.Count)" }
+            $joined = ($lines | ForEach-Object { $_.t }) -join ' '
+            if ($joined -notmatch 'SHOP|LARANITE|SCU') {
+              throw "Erwartete Terminal-Wörter nicht erkannt: '$joined'"
+            }
+            Write-Host "Live-ORT Store OCR Smoke-Test OK: $($lines.Count) Zeilen -> $joined"
+          } finally {
+            Remove-Item -Recurse -Force $smoke -ErrorAction SilentlyContinue
           }
 
       - name: Paket vorbereiten
