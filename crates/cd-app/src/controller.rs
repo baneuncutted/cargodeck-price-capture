@@ -6854,6 +6854,13 @@ mod tests {
         (ctrl, path)
     }
 
+    fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !pred() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn shared_state_status_transitions_cover_stale_pending_live_and_idle() {
         let cfg = Config {
@@ -6994,10 +7001,10 @@ mod tests {
         let ctrl = AppController::start(cfg, false, false, tx, rx);
         ctrl.attach_egui_ctx(egui::Context::default());
         ctrl.send(UiCommand::SetCapturingKey(true));
-        std::thread::sleep(Duration::from_millis(40));
+        wait_for(Duration::from_secs(2), || ctrl.ctx.lock_shared().capturing_key);
         assert!(ctrl.ctx.lock_shared().capturing_key);
         ctrl.send(UiCommand::SetCapturingKey(false));
-        std::thread::sleep(Duration::from_millis(40));
+        wait_for(Duration::from_secs(2), || !ctrl.ctx.lock_shared().capturing_key);
         assert!(!ctrl.ctx.lock_shared().capturing_key);
         ctrl.shutdown();
     }
@@ -7036,7 +7043,10 @@ mod tests {
             audio_copilot: None,
             save_now: false,
         });
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || {
+            ctrl.snapshot().cfg.ovl_opacity == 74
+        });
+        std::thread::sleep(Duration::from_millis(25));
         assert_eq!(ctrl.snapshot().cfg.ovl_opacity, 74);
         assert!(ctrl.ctx.lock_ovl().is_dirty());
         assert!(
@@ -7087,7 +7097,10 @@ mod tests {
             audio_copilot: None,
             save_now: true,
         });
-        std::thread::sleep(Duration::from_millis(80));
+        wait_for(Duration::from_secs(3), || {
+            let s = ctrl.snapshot();
+            s.cfg.ovl_zone == "bot_right" && s.cfg.ovl_zen && path.exists()
+        });
 
         let snap = ctrl.snapshot();
         assert_eq!(snap.cfg.url, "https://example.test");
@@ -7130,7 +7143,7 @@ mod tests {
         };
 
         ctrl.send(UiCommand::SetLang("en".to_string()));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || ctrl.snapshot().cfg.lang == "en");
         let snap_en = ctrl.snapshot();
         assert_eq!(snap_en.last_scan_title, t_or(Lang::En, "last_none"));
         assert_eq!(snap_en.update_msg, tf(Lang::En, "upd_none", &[APP_VERSION]));
@@ -7146,7 +7159,7 @@ mod tests {
             st.last_scan_title = "12 prices at 14:20".to_string();
         }
         ctrl.send(UiCommand::SetLang("fr".to_string()));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || ctrl.snapshot().cfg.lang == "fr");
         let snap_fr = ctrl.snapshot();
         assert_eq!(snap_fr.last_scan_title, "12 prices at 14:20");
         assert_eq!(snap_fr.update_msg, t_or(Lang::Fr, "upd_store"));
@@ -7172,7 +7185,7 @@ mod tests {
 
         // SetOverlayTestKind(4) clamps <= 4 (Caterpillar) and activates test mode immediately.
         ctrl.send(UiCommand::SetOverlayTestKind(9));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || ctrl.snapshot().ovl_test_mode);
         let snap1 = ctrl.snapshot();
         assert!(snap1.ovl_test_mode);
         assert_eq!(snap1.ovl_test_kind, 4);
@@ -7180,7 +7193,7 @@ mod tests {
 
         // Disabling overlay immediately turns off any active test overlay.
         ctrl.send(UiCommand::SetOverlayOn(false));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || !ctrl.snapshot().cfg.overlay);
         let snap2 = ctrl.snapshot();
         assert!(!snap2.cfg.overlay);
         assert!(!snap2.ovl_test_mode);
@@ -7201,18 +7214,24 @@ mod tests {
         ctrl.ctx.lock_shared().is_wayland = true;
 
         ctrl.send(UiCommand::StartScanner);
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || {
+            ctrl.snapshot().switch_page_req == Some(4)
+        });
         assert_eq!(ctrl.snapshot().switch_page_req, Some(4));
 
         ctrl.send(UiCommand::ClearSwitchPageReq);
-        std::thread::sleep(Duration::from_millis(40));
+        wait_for(Duration::from_secs(2), || {
+            ctrl.snapshot().switch_page_req.is_none()
+        });
         assert_eq!(ctrl.snapshot().switch_page_req, None);
 
         // ToggleTopmost mirrors pinned and logs topmost_wayland_note exactly once.
         ctrl.send(UiCommand::ToggleTopmost);
+        wait_for(Duration::from_secs(2), || ctrl.snapshot().cfg.topmost);
         ctrl.send(UiCommand::ToggleTopmost);
+        wait_for(Duration::from_secs(2), || !ctrl.snapshot().cfg.topmost);
         ctrl.send(UiCommand::ToggleTopmost);
-        std::thread::sleep(Duration::from_millis(60));
+        wait_for(Duration::from_secs(2), || ctrl.snapshot().cfg.topmost);
         let snap = ctrl.snapshot();
         assert!(snap.cfg.topmost);
         assert_eq!(snap.cfg.pinned, snap.cfg.topmost);
@@ -7328,7 +7347,7 @@ mod tests {
         assert!(!ctrl.snapshot().running);
 
         ctrl.send(UiCommand::ScanNow { auto: false });
-        std::thread::sleep(Duration::from_millis(60));
+        wait_for(Duration::from_secs(2), || ctrl.snapshot().running);
         assert!(ctrl.snapshot().running);
 
         ctrl.shutdown();
@@ -7387,7 +7406,10 @@ mod tests {
             ctrl.send(UiCommand::ToggleTheme);
             ctrl.send(UiCommand::PatchCode("ABCDEF234567".to_string()));
             ctrl.send(UiCommand::DismissNews);
-            std::thread::sleep(Duration::from_millis(60));
+            wait_for(Duration::from_secs(2), || {
+                ctrl.snapshot().cfg.code == "ABCDEF234567" && !ctrl.snapshot().show_news
+            });
+            std::thread::sleep(Duration::from_millis(25));
             assert!(
                 !path.exists(),
                 "offline_demo must never write config to disk"
@@ -7412,7 +7434,9 @@ mod tests {
         assert!(ctrl.snapshot().cfg.compact);
 
         ctrl.send(UiCommand::StartScanner);
-        std::thread::sleep(Duration::from_millis(60));
+        wait_for(Duration::from_secs(2), || {
+            ctrl.snapshot().switch_page_req == Some(4)
+        });
         let snap = ctrl.snapshot();
         assert!(!snap.cfg.compact, "Mini Mode must expand when pairing code is missing");
         assert_eq!(snap.switch_page_req, Some(4));
@@ -7431,13 +7455,13 @@ mod tests {
         assert!(!ctrl.snapshot().news_forced);
 
         ctrl.send(UiCommand::ShowNews);
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || ctrl.snapshot().show_news);
         let snap1 = ctrl.snapshot();
         assert!(snap1.show_news);
         assert!(snap1.news_forced);
 
         ctrl.send(UiCommand::DismissNews);
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || !ctrl.snapshot().show_news);
         let snap2 = ctrl.snapshot();
         assert!(!snap2.show_news);
         assert!(!snap2.news_forced);
@@ -7674,7 +7698,7 @@ mod tests {
         }
 
         tx.send(PlatformEvent::HotkeyPeek(true)).expect("send peek down");
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || ctrl.ctx.lock_ovl().peeking);
         {
             let ovl = ctrl.ctx.lock_ovl();
             assert!(ovl.peeking);
@@ -7691,7 +7715,7 @@ mod tests {
         }
 
         tx.send(PlatformEvent::HotkeyPeek(false)).expect("send peek up");
-        std::thread::sleep(Duration::from_millis(50));
+        wait_for(Duration::from_secs(2), || !ctrl.ctx.lock_ovl().peeking);
         assert!(!ctrl.ctx.lock_ovl().peeking);
         ctrl.shutdown();
     }
@@ -7786,14 +7810,16 @@ mod tests {
 
         // Open picker while locked -> temporarily unlocks runtime without persisting cfg.ovl_locked = false.
         tx.send(PlatformEvent::HotkeyPicker).expect("open picker");
-        std::thread::sleep(Duration::from_millis(40));
+        wait_for(Duration::from_secs(2), || ctrl.ctx.lock_ovl().picker);
         assert!(ctrl.ctx.lock_ovl().picker);
         assert!(!ctrl.snapshot().ovl_locked);
         assert!(ctrl.snapshot().cfg.ovl_locked);
 
         // Press Enter -> sends `"pick"` (not `"start"`) and restores runtime lock!
         tx.send(PlatformEvent::HotkeyEnter).expect("enter picker");
-        std::thread::sleep(Duration::from_millis(80));
+        wait_for(Duration::from_secs(2), || {
+            !ctrl.ctx.lock_ovl().picker && !received.lock().unwrap().is_empty()
+        });
         assert!(!ctrl.ctx.lock_ovl().picker);
         assert!(ctrl.snapshot().ovl_locked);
 
@@ -7803,7 +7829,7 @@ mod tests {
             id: "pin-beta".to_string(),
         })
         .expect("hit pick");
-        std::thread::sleep(Duration::from_millis(80));
+        wait_for(Duration::from_secs(2), || received.lock().unwrap().len() >= 2);
 
         let _ = srv.join();
         let payloads = received.lock().unwrap().clone();

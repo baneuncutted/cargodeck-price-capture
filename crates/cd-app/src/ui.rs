@@ -6093,13 +6093,16 @@ mod tests {
         );
         match direct {
             Some(CaptureOutcome::Bound { combo, .. }) => {
-                // On German/Swiss/Austrian or unset XKB layouts, physical ';' maps to '<ctrl>+ö'.
+                // Respect whichever physical OS layout the test runner uses (DE/CH/AT -> 'ö', US -> ';').
+                let expected_tok = resolve_oem_key_for_capture(";", "de")
+                    .map(|(tok, _)| tok)
+                    .unwrap_or_else(|| ";".to_string());
+                assert_eq!(combo, format!("<ctrl>+{expected_tok}"));
                 let xkb = std::env::var("XKB_DEFAULT_LAYOUT")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                if xkb.is_empty()
-                    || xkb.starts_with("de")
-                    || xkb.starts_with("ch")
+                if xkb.starts_with("de")
+                    || (xkb.starts_with("ch") && !xkb.contains("fr"))
                     || xkb.starts_with("at")
                 {
                     assert_eq!(combo, "<ctrl>+ö");

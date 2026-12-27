@@ -30,27 +30,27 @@ Oben rechts kannst du die Sprache zwischen Deutsch, Englisch und Französisch um
 
 Mit der Nadel bleibt das Fenster in normaler Grösse im Vordergrund. Direkt daneben liegt der Knopf für den kleinen Kompakt-Modus, falls die App nur eine kleine Karte über dem Spiel sein soll.
 
-## Overlay im Spiel (Windows, Beta)
+## Overlay im Spiel und Handy Flight Deck
 
-Das Overlay zeigt deine aktive Route von SC CargoDeck klein über dem Spiel. Ein Klick auf einen Stopp zeigt Ware, SCU und Preise. Über **Routen** kannst du auch angepinnte Routen direkt starten.
+Das native Ingame Overlay läuft unter Windows und Linux (Wayland und X11) und zeigt deine aktive Route, Live Telemetrie aus Star Citizen 5.0 und den 3D Frachtraum Ladeplan direkt über dem Spiel. Mit **Strg + Alt + O** schaltest du es ein und aus, mit **Strg + Alt + L** entsperrst du es zum Verschieben.
 
-Mit **Strg + Alt + O** schaltest du das Overlay ein und aus. Mit **Strg + Alt** und den Pfeiltasten bedienst du es ohne Maus. Das Spiel verliert dabei nie den Fokus.
+Zusätzlich kannst du dein Handy, iPad oder einen Zweitmonitor per QR Code als Flight Deck koppeln, ganz ohne Overlay Pixel im Spiel.
 
 ## Was die App macht und was nicht
 
 - Macht nur einen Screenshot vom aktiven Fenster, wenn du die Taste drückst oder die Automatik läuft.
-- Liest den Text lokal auf deinem PC mit PaddleOCR (die Modelle liegen im Ordner `ocr`). Klappt das mal nicht, springt unter Windows die eingebaute OCR ein und unter Linux Tesseract.
+- Liest den Text lokal auf deinem PC mit PaddleOCR über ONNX Runtime (die Modelle liegen im Ordner `ocr`). Klappt das mal nicht, springt unter Windows die eingebaute OCR ein und unter Linux Tesseract.
 - Schickt nur den erkannten Text und ein verkleinertes Kontrollbild an deinen Browser. Dauerhaft gespeichert wird kein Screenshot.
 - Greift nicht ins Spiel ein, drückt keine Tasten und liest keinen Spielspeicher aus.
-- Liest keine Spieldateien, ausser du schaltest das Einlesen von Käufen aus der `Game.log` selbst ein. Dann gehen nur Ort, Shop, Ware, Preis, Menge und Uhrzeit raus.
+- Liest keine Spieldateien, ausser du schaltest das Einlesen von Käufen aus der `Game.log` selbst ein. Gekoppelte Käufe aktualisieren Live Preise dann automatisch direkt serverseitig, auch ohne offenen Browser Tab.
 - Speichert deine Einstellungen lokal in `%APPDATA%\CargoDeck\scanner.json` (Windows) bzw. `~/.config/cargodeck/scanner.json` (Linux).
 
-## Selbst bauen (Windows)
+## Selbst bauen (Windows und Linux)
 
-.NET 8 SDK installieren und folgenden Befehl ausführen.
+Aktuelle Rust Toolchain installieren und folgenden Befehl ausführen.
 
 ```
-dotnet publish CargoDeckScanner.csproj -c Release -o out
+cargo build --release --bin cargodeck-capture
 ```
 
 ## Hinweis
