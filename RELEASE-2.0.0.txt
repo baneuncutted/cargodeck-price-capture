@@ -1,0 +1,20 @@
+## Deutsch
+- Kompletter Rust v2.0 Neubau für Windows und Linux mit extrem tiefem Speicher und CPU Verbrauch
+- Lokale PaddleOCR Texterkennung über ONNX Runtime mit sicherer Kauf und Verkauf Tab Erkennung auch bei leeren Waren
+- Natives Ingame Overlay unter Windows und Linux (Wayland und X11) mit 3D Frachtraum Ladeplan und SC 5.0 Live Telemetrie
+- Handy, iPad und Zweitmonitor Flight Deck per QR Code ohne Overlay Pixel im Spiel
+- Gekoppelte Game.log Transaktionen zählen jetzt automatisch serverseitig für Live Preise und Datarunner Punkte auch ohne offenen Browser Tab
+
+## English
+- Complete Rust v2.0 rewrite for Windows and Linux with minimal memory and CPU footprint
+- Local PaddleOCR text recognition via ONNX Runtime with reliable buy and sell tab detection even on out of stock rows
+- Native in game overlay on Windows and Linux (Wayland and X11) with 3D cargo grid load plan and SC 5.0 live telemetry
+- Phone, iPad and second monitor Flight Deck via QR code with zero in game overlay pixels
+- Paired Game.log trades now update live prices and credit Datarunner points automatically server side without keeping a browser tab open
+
+## Français
+- Réécriture complète en Rust v2.0 pour Windows et Linux avec très faible empreinte mémoire et CPU
+- Reconnaissance locale PaddleOCR via ONNX Runtime avec détection fiable des onglets achat et vente même hors stock
+- Overlay natif en jeu sur Windows et Linux (Wayland et X11) avec plan de soute 3D et télémétrie SC 5.0 en direct
+- Flight Deck mobile, iPad et second écran par QR code sans pixel d overlay en jeu
+- Les transactions Game.log appairées mettent désormais à jour les prix et créditent les points Datarunner côté serveur sans garder le navigateur ouvert
