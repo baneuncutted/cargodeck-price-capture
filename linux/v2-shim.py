@@ -4,6 +4,8 @@ import os
 import sys
 import tempfile
 
+APP_ID = "io.github.baneuncutted.CargoDeckScanner"
+
 
 def _sh_quote(path: str) -> str:
     return "'" + path.replace("'", "'\\''") + "'"
@@ -55,6 +57,65 @@ def _migrate_autostart_entry(starter_path: str) -> None:
         fd, tmp_path = tempfile.mkstemp(
             prefix=".cargodeck-autostart-", dir=autostart_dir
         )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.writelines(updated)
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, desktop_path)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _migrate_desktop_entry(data_home: str, starter_path: str) -> None:
+    """Atomically updates StartupWMClass and two-pass Exec= escaping in the app desktop file."""
+    apps_dir = os.path.join(data_home, "applications")
+    desktop_path = os.path.join(apps_dir, f"{APP_ID}.desktop")
+    if not os.path.isfile(desktop_path):
+        return
+    try:
+        with open(desktop_path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+
+    desired_exec = f"Exec={_desktop_exec_quote(starter_path)}\n"
+    desired_wm = f"StartupWMClass={APP_ID}\n"
+    updated: list[str] = []
+    changed = False
+    has_wm = False
+    for line in lines:
+        if line.startswith("Exec="):
+            if line != desired_exec:
+                updated.append(desired_exec)
+                changed = True
+            else:
+                updated.append(line)
+        elif line.startswith("StartupWMClass="):
+            has_wm = True
+            if line != desired_wm:
+                updated.append(desired_wm)
+                changed = True
+            else:
+                updated.append(line)
+        else:
+            updated.append(line)
+
+    if not has_wm:
+        if updated and not updated[-1].endswith("\n"):
+            updated[-1] = updated[-1] + "\n"
+        updated.append(desired_wm)
+        changed = True
+
+    if not changed:
+        return
+
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".cargodeck-desktop-", dir=apps_dir)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.writelines(updated)
@@ -132,6 +193,7 @@ def main() -> None:
             pass
 
         _migrate_autostart_entry(starter_path)
+        _migrate_desktop_entry(data_home, starter_path)
 
     if os.path.isfile(ort_so) and not os.environ.get("ORT_DYLIB_PATH"):
         os.environ["ORT_DYLIB_PATH"] = ort_so

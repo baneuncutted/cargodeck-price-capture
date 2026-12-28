@@ -223,8 +223,24 @@ impl OverlaySnapshot {
             }
         }
         if !loc_cur.is_empty() {
-            let sys = self.tel.as_ref().map(|t| t.system.as_str()).unwrap_or("");
-            return auto_load.stop_auto_load_by_name(loc_cur, "", "", sys);
+            let (place, sys) = if let Some(t) = self.tel.as_ref() {
+                let place = t.loc_path.join(" ");
+                let mut cur_parts: Vec<&str> = Vec::with_capacity(t.loc_path.len() + 1);
+                cur_parts.push(loc_cur);
+                for p in &t.loc_path {
+                    cur_parts.push(p.as_str());
+                }
+                let (resolved_sys, _, _) = resolve_astro(&t.system, &cur_parts);
+                let sys = if resolved_sys.is_empty() {
+                    t.system.clone()
+                } else {
+                    resolved_sys
+                };
+                (place, sys)
+            } else {
+                (String::new(), String::new())
+            };
+            return auto_load.stop_auto_load_by_name(loc_cur, &place, "", &sys);
         }
         false
     }
@@ -234,13 +250,7 @@ impl OverlaySnapshot {
         auto_load: &AutoLoadCache,
         visit_tracker: Option<&StopVisitTracker>,
     ) -> bool {
-        let has_bays = self
-            .data
-            .get("cargoMap")
-            .and_then(|cm| cm.get("bays"))
-            .and_then(Value::as_array)
-            .is_some_and(|b| !b.is_empty());
-        if !has_bays {
+        if !has_cargo_map_plan(&self.data) {
             return false;
         }
         if let Some(ov) = self.grid_override {
@@ -596,7 +606,30 @@ pub fn sample_test_data(mode: u8) -> (TelemetryState, Value) {
     (tel, data)
 }
 
-fn stop_matches_current_loc(tel: Option<&TelemetryState>, loc_cur: &str, stop: &Value) -> bool {
+pub(crate) fn has_cargo_map_plan(data: &Value) -> bool {
+    let Some(cm) = data.get("cargoMap").and_then(Value::as_object) else {
+        return false;
+    };
+    let has_bays = cm
+        .get("bays")
+        .and_then(Value::as_array)
+        .is_some_and(|b| !b.is_empty());
+    if !has_bays {
+        return false;
+    }
+    let has_blocks = cm
+        .get("blocks")
+        .and_then(Value::as_array)
+        .is_some_and(|b| !b.is_empty());
+    let used = json_i32(cm.get("used"), 0);
+    has_blocks || used > 0
+}
+
+pub(crate) fn stop_matches_current_loc(
+    tel: Option<&TelemetryState>,
+    loc_cur: &str,
+    stop: &Value,
+) -> bool {
     if loc_cur.is_empty() || !norm_loc_match(loc_cur, json_str(stop.get("name"))) {
         return false;
     }
@@ -736,9 +769,73 @@ mod tests {
         snap.grid_override = Some(true);
         assert!(snap.want_cargo_grid(&auto_load));
 
+        // Still false if cargoMap has bays but empty blocks and used == 0 (empty hold)
+        snap.data["cargoMap"]["blocks"] = json!([]);
+        snap.data["cargoMap"]["used"] = json!(0);
+        assert!(!snap.want_cargo_grid(&auto_load));
+
         // Still false if cargoMap has no bays
+        snap.data["cargoMap"]["used"] = json!(32);
         snap.data["cargoMap"]["bays"] = json!([]);
         assert!(!snap.want_cargo_grid(&auto_load));
+    }
+
+    #[test]
+    fn is_auto_load_here_uses_loc_path_and_resolved_system_for_outpost_subzones() {
+        let mut auto_load = AutoLoadCache::default();
+        auto_load.update_from_api_data(&json!({
+            "tx": [
+                { "shop": "Lorville Admin", "sys": "Stanton", "autoLoad": true },
+                { "shop": "Pyro Gateway", "sys": "Stanton", "autoLoad": true },
+                { "shop": "Pyro Gateway", "sys": "Nyx", "autoLoad": false }
+            ]
+        }));
+        // Outpost sub-zone "Admin" inside "HDMS-Bezdek" must NOT match "Lorville Admin" as Auto-Load.
+        let snap_outpost = OverlaySnapshot {
+            tel: Some(TelemetryState {
+                in_game: true,
+                loc: "Admin".to_string(),
+                loc_path: vec![
+                    "Stanton".to_string(),
+                    "Hurston".to_string(),
+                    "Arial".to_string(),
+                    "HDMS-Bezdek".to_string(),
+                    "Admin".to_string(),
+                ],
+                ..TelemetryState::default()
+            }),
+            data: Value::Null,
+            ..OverlaySnapshot::default()
+        };
+        assert!(!snap_outpost.is_auto_load_here(&auto_load, None));
+
+        // "Pyro Gateway" with empty tel.system but "Nyx" in loc_path resolves Nyx (non-Auto-Load).
+        let snap_nyx_gw = OverlaySnapshot {
+            tel: Some(TelemetryState {
+                in_game: true,
+                system: String::new(),
+                loc: "Pyro Gateway".to_string(),
+                loc_path: vec!["Nyx System".to_string(), "Pyro Gateway".to_string()],
+                ..TelemetryState::default()
+            }),
+            data: Value::Null,
+            ..OverlaySnapshot::default()
+        };
+        assert!(!snap_nyx_gw.is_auto_load_here(&auto_load, None));
+
+        // "Pyro Gateway" with empty tel.system and "Stanton" in loc_path resolves Stanton (Auto-Load).
+        let snap_stanton_gw = OverlaySnapshot {
+            tel: Some(TelemetryState {
+                in_game: true,
+                system: String::new(),
+                loc: "Pyro Gateway".to_string(),
+                loc_path: vec!["Stanton System".to_string(), "Pyro Gateway".to_string()],
+                ..TelemetryState::default()
+            }),
+            data: Value::Null,
+            ..OverlaySnapshot::default()
+        };
+        assert!(snap_stanton_gw.is_auto_load_here(&auto_load, None));
     }
 
     #[test]

@@ -331,14 +331,29 @@ impl Config {
         }
         #[cfg(not(windows))]
         {
-            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-                if !xdg.trim().is_empty() {
-                    return PathBuf::from(xdg).join("cargodeck");
-                }
-            }
-            if let Ok(home) = std::env::var("HOME") {
-                return PathBuf::from(home).join(".config").join("cargodeck");
-            }
+            Self::unix_data_dir_from_env(
+                std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+                std::env::var("HOME").ok().as_deref(),
+            )
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn unix_data_dir_from_env(xdg: Option<&str>, home: Option<&str>) -> PathBuf {
+        if let Some(xdg) = xdg.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(xdg).join("cargodeck");
+        }
+        if let Some(home) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(home).join(".config").join("cargodeck");
+        }
+        #[cfg(unix)]
+        {
+            // Scope fallback directory to the current effective UID to prevent cross-user /tmp squatting.
+            let uid = unsafe { libc::geteuid() };
+            PathBuf::from(format!("/tmp/cargodeck-{uid}"))
+        }
+        #[cfg(not(unix))]
+        {
             PathBuf::from("/tmp/cargodeck")
         }
     }
@@ -370,7 +385,11 @@ impl Config {
 
     pub fn load_from(path: &Path) -> Self {
         #[cfg(unix)]
-        harden_unix_perms(path);
+        if !verify_unix_config_path_for_read(path) {
+            let mut cfg = Self::default();
+            cfg.normalize();
+            return cfg;
+        }
 
         let raw = match fs::read_to_string(path) {
             Ok(s) => s,
@@ -381,12 +400,13 @@ impl Config {
             }
         };
 
-        match serde_json::from_str::<Value>(&raw) {
+        let clean = raw.trim_start_matches('\u{feff}');
+        match serde_json::from_str::<Value>(clean) {
             Ok(Value::Object(map)) => Self::from_raw_map(&map),
             _ => {
-                // Preserve corrupt config before resetting so users can inspect it.
+                // Preserve corrupt config privately (0o600 on Unix) before resetting so users can inspect it.
                 let bak = path.with_extension("json.bak");
-                let _ = fs::copy(path, bak);
+                let _ = atomic_write_private(&bak, raw.as_bytes());
                 let mut cfg = Self::default();
                 cfg.normalize();
                 cfg
@@ -748,13 +768,11 @@ impl Config {
 
     /// Saves atomically in platform-native v1.14-compatible JSON casing so side-by-side / rollback never breaks.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
+            verify_and_harden_unix_dir(parent, true)?;
+            #[cfg(not(unix))]
+            fs::create_dir_all(parent)?;
         }
         let json = self.to_platform_json();
         let bytes = serde_json::to_vec_pretty(&json).map_err(std::io::Error::other)?;
@@ -858,6 +876,7 @@ impl Config {
             m.insert("sounds".into(), self.sounds.into());
             m.insert("notify".into(), self.notify.into());
             m.insert("autostart".into(), self.autostart.into());
+            m.insert("start_minimized".into(), self.start_minimized.into());
             m.insert("lang".into(), self.lang.clone().into());
             m.insert("app_theme".into(), self.app_theme.clone().into());
             m.insert("pinned".into(), self.pinned.into());
@@ -988,7 +1007,10 @@ pub fn normalize_site_url(raw: &str) -> String {
 }
 
 pub fn atomic_write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1069,17 +1091,92 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Verifies via `symlink_metadata` (never following symlinks) that `dir` is a real directory
+/// owned by the current effective UID and enforces `0o700` permissions before any read/write.
 #[cfg(unix)]
-fn harden_unix_perms(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent() {
-        if parent.exists() {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+pub(crate) fn verify_and_harden_unix_dir(dir: &Path, create_if_missing: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let euid = unsafe { libc::geteuid() };
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
+            if let Some(grandparent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(grandparent)?;
+            }
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+            fs::symlink_metadata(dir)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "config directory is not a real directory",
+        ));
+    }
+    if meta.uid() != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "config directory is not owned by current user",
+        ));
+    }
+    if (meta.mode() & 0o777) != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let recheck = fs::symlink_metadata(dir)?;
+        if !recheck.file_type().is_dir()
+            || recheck.uid() != euid
+            || (recheck.mode() & 0o777) != 0o700
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config directory failed 0o700 verification",
+            ));
         }
     }
-    if path.exists() {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+/// Verifies parent directory (`real dir`, owned by euid, `0o700`) and file itself (`real file`,
+/// owned by euid, `0o600`) via `symlink_metadata` before reading or calling `set_permissions`.
+#[cfg(unix)]
+pub(crate) fn verify_unix_config_path_for_read(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if verify_and_harden_unix_dir(parent, false).is_err() {
+            return false;
+        }
     }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() || meta.uid() != euid {
+        return false;
+    }
+    if (meta.mode() & 0o777) != 0o600 {
+        if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
+            return false;
+        }
+        let Ok(recheck) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !recheck.file_type().is_file()
+            || recheck.uid() != euid
+            || (recheck.mode() & 0o777) != 0o600
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn get_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -1400,5 +1497,105 @@ mod tests {
         };
         c2.normalize();
         assert_eq!(c2.ovl_peek_vk, 0x75);
+    }
+
+    #[test]
+    fn load_strips_utf8_bom_secures_corrupt_bak_and_serializes_linux_start_minimized() {
+        let dir = std::env::temp_dir().join(format!(
+            "cd_cfg_bom_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Leading UTF-8 BOM parses cleanly.
+        let bom_path = dir.join("scanner.json");
+        fs::write(
+            &bom_path,
+            "\u{feff}{\"url\":\"https://sccargodeck.com\",\"code\":\"K7M9P2Q4R8T3\",\"start_minimized\":true}",
+        )
+        .expect("write bom");
+        let loaded = Config::load_from(&bom_path);
+        assert_eq!(loaded.code, "K7M9P2Q4R8T3");
+        assert!(loaded.start_minimized);
+
+        // Linux JSON serialization preserves start_minimized.
+        let linux_json = loaded.to_platform_json_for(false);
+        assert_eq!(
+            linux_json.as_object().unwrap().get("start_minimized").and_then(Value::as_bool),
+            Some(true)
+        );
+        let roundtrip = Config::from_raw_map(linux_json.as_object().unwrap());
+        assert!(roundtrip.start_minimized);
+
+        // Corrupt config creates .json.bak with strict 0o600 permissions on Unix.
+        let corrupt_path = dir.join("corrupt.json");
+        fs::write(&corrupt_path, "{broken-json").expect("write corrupt");
+        let _ = Config::load_from(&corrupt_path);
+        let bak = corrupt_path.with_extension("json.bak");
+        assert!(bak.exists());
+        assert_eq!(fs::read_to_string(&bak).expect("read bak"), "{broken-json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bak).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_tmp_fallback_is_uid_scoped_and_symlink_dir_is_rejected() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(
+            Config::unix_data_dir_from_env(None, None),
+            PathBuf::from(format!("/tmp/cargodeck-{uid}"))
+        );
+        assert_eq!(
+            Config::unix_data_dir_from_env(Some(""), Some("")),
+            PathBuf::from(format!("/tmp/cargodeck-{uid}"))
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "cd_cfg_sym_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let real_dir = root.join("real");
+        let link_dir = root.join("link");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::write(real_dir.join("scanner.json"), r#"{"code":"K7M9P2Q4R8T3"}"#).expect("write");
+        symlink(&real_dir, &link_dir).expect("symlink dir");
+
+        // Loading through a symlinked directory must refuse to read or chmod target.
+        let cfg_via_link = Config::load_from(&link_dir.join("scanner.json"));
+        assert_eq!(cfg_via_link.code, "");
+        assert_eq!(
+            fs::metadata(&real_dir).expect("meta").permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Saving through a symlinked directory must fail with PermissionDenied.
+        let err = Config::default()
+            .save_to(&link_dir.join("scanner.json"))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Symlinked config file inside a real directory must also be refused on read.
+        let real_file = root.join("target.json");
+        fs::write(&real_file, r#"{"code":"K7M9P2Q4R8T3"}"#).expect("write target");
+        let file_link = real_dir.join("sym_scanner.json");
+        symlink(&real_file, &file_link).expect("symlink file");
+        let cfg_via_file_link = Config::load_from(&file_link);
+        assert_eq!(cfg_via_file_link.code, "");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

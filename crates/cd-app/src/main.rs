@@ -81,6 +81,7 @@ fn parse_lang_arg(raw: &str) -> Option<String> {
 
 fn parse_cli(args: &[String]) -> Result<CliAction, String> {
     let mut launch = LaunchOpts::default();
+    let mut overlay_mode: Option<u8> = None;
     let mut i = 0usize;
 
     while i < args.len() {
@@ -104,24 +105,29 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
                     .get(i + 1)
                     .ok_or_else(|| "missing <outPng> for --overlay-shot".to_string())?
                     .clone();
-                let mut mode: u8 = 0;
+                let mut mode: u8 = overlay_mode.unwrap_or(0);
                 let mut theme = launch.theme.unwrap_or_else(|| "dark".to_string());
                 let mut j = i + 2;
                 while j < args.len() {
                     match args[j].as_str() {
                         "--mode" => {
-                            if let Some(raw) = args.get(j + 1) {
-                                mode = raw.parse::<u8>().unwrap_or(0).min(4);
-                                j += 2;
-                                continue;
-                            }
+                            let raw = args
+                                .get(j + 1)
+                                .ok_or_else(|| "missing <mode> for --mode".to_string())?;
+                            mode = raw.parse::<u8>().unwrap_or(0).min(4);
+                            j += 2;
+                            continue;
                         }
                         "--theme" => {
-                            if let Some(raw) = args.get(j + 1) {
-                                theme = parse_theme_arg(raw);
-                                j += 2;
-                                continue;
-                            }
+                            let raw = args
+                                .get(j + 1)
+                                .ok_or_else(|| "missing <theme> for --theme".to_string())?;
+                            theme = parse_theme_arg(raw);
+                            j += 2;
+                            continue;
+                        }
+                        other if other.starts_with("--") => {
+                            return Err(format!("unknown flag: {other}"));
                         }
                         _ => {}
                     }
@@ -132,6 +138,13 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
                     mode,
                     theme,
                 });
+            }
+            "--mode" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing <mode> for --mode".to_string())?;
+                overlay_mode = Some(raw.parse::<u8>().unwrap_or(0).min(4));
+                i += 1;
             }
             "--ui-shot" => {
                 let out = args
@@ -171,6 +184,9 @@ fn parse_cli(args: &[String]) -> Result<CliAction, String> {
             other => {
                 if let Some(cmd) = ipc_flag_to_cmd(other) {
                     return Ok(CliAction::Ipc(cmd));
+                }
+                if other.starts_with("--") {
+                    return Err(format!("unknown flag: {other}"));
                 }
             }
         }
@@ -360,6 +376,58 @@ fn run_overlay_shot(output: &str, mode: u8, theme: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(any(windows, test))]
+fn is_stale_staged_exe_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("cargodeckpricecapture.new-") && low.ends_with(".exe")
+}
+
+/// Best-effort cleanup for orphaned `CargoDeckPriceCapture.new-*.exe` files left behind
+/// by an interrupted Windows self-update swap, never deleting `current_exe` or non-files.
+#[cfg(any(windows, test))]
+fn cleanup_stale_staged_exes_in_dir(dir: &Path, current_exe: &Path) -> usize {
+    let cur_name = current_exe.file_name().and_then(|s| s.to_str());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path == current_exe {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_stale_staged_exe_name(&name) {
+            continue;
+        }
+        if cur_name.is_some_and(|c| c.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(windows)]
+fn cleanup_stale_windows_staged_exes() {
+    if cd_core::updater::is_msix_packaged() {
+        return;
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            let _ = cleanup_stale_staged_exes_in_dir(dir, &cur_exe);
+        }
+    }
+}
+
 fn launch_gui(opts: LaunchOpts) -> ExitCode {
     init_logging();
 
@@ -377,6 +445,11 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
             Err(cd_platform::InstanceExists) => return ExitCode::SUCCESS,
         }
     };
+
+    #[cfg(windows)]
+    if !is_shot {
+        cleanup_stale_windows_staged_exes();
+    }
 
     let config_existed = Config::config_path().exists();
     let mut cfg = if opts.demo_paired {
@@ -466,6 +539,8 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
                 controller,
                 initial_page,
                 false,
+                cur_compact,
+                cur_topmost,
                 ui_shot,
                 instance_guard,
             )))
@@ -487,13 +562,16 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
                     use std::io::Write as _;
                     writeln!(f, "[{}] {msg}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"))
                 });
-            cd_platform::show_startup_error_dialog(APP_WINDOW_TITLE, &msg);
+            if !is_shot {
+                cd_platform::show_startup_error_dialog(APP_WINDOW_TITLE, &msg);
+            }
             ExitCode::FAILURE
         }
     }
 }
 
 fn main() -> ExitCode {
+    cd_platform::harden_windows_dll_search();
     cd_platform::init_dpi_awareness();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -571,6 +649,64 @@ mod tests {
                 theme: "dark".into(),
             })
         );
+        // Flag order independence: `--mode` and `--theme` BEFORE `--overlay-shot`.
+        assert_eq!(
+            parse_cli(&s(&[
+                "--mode",
+                "3",
+                "--theme",
+                "light",
+                "--overlay-shot",
+                "out.png"
+            ])),
+            Ok(CliAction::OverlayShot {
+                output: "out.png".into(),
+                mode: 3,
+                theme: "light".into(),
+            })
+        );
+        // Unknown `--*` flags return Err instead of silently launching GUI.
+        assert_eq!(
+            parse_cli(&s(&["--scna"])),
+            Err("unknown flag: --scna".to_string())
+        );
+        assert_eq!(
+            parse_cli(&s(&["--overlay-shot", "out.png", "--bogus"])),
+            Err("unknown flag: --bogus".to_string())
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_staged_exes_removes_orphans_and_preserves_current_and_other_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "cd-stale-exe-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let cur_exe = dir.join("CargoDeckPriceCapture.new-current.exe");
+        let orphan1 = dir.join("CargoDeckPriceCapture.new-deadbeef.exe");
+        let orphan2 = dir.join("cargodeckpricecapture.new-1234.EXE");
+        let main_exe = dir.join("CargoDeckPriceCapture.exe");
+        let other_file = dir.join("notes.txt");
+        let fake_dir = dir.join("CargoDeckPriceCapture.new-dir.exe");
+
+        for f in [&cur_exe, &orphan1, &orphan2, &main_exe, &other_file] {
+            fs::write(f, b"stub").expect("write stub file");
+        }
+        fs::create_dir_all(&fake_dir).expect("create fake dir");
+
+        let removed = cleanup_stale_staged_exes_in_dir(&dir, &cur_exe);
+        assert_eq!(removed, 2);
+        assert!(cur_exe.exists(), "must never delete current_exe itself");
+        assert!(!orphan1.exists(), "stale orphan1 must be deleted");
+        assert!(!orphan2.exists(), "stale orphan2 must be deleted");
+        assert!(main_exe.exists(), "main exe must remain");
+        assert!(other_file.exists(), "unrelated file must remain");
+        assert!(fake_dir.is_dir(), "directories must not be deleted");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

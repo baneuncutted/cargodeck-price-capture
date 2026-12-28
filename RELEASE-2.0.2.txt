@@ -1,0 +1,17 @@
+## Deutsch
+- Zuverlässiges Selbstupdate unter Linux und sicherer Windows Austausch ohne Admin Neustart plus bereinigte alte Runtime Dateien
+- Gehärtete Windows Sicherheit gegen DLL Sideloading, stabileres Laden der ONNX Runtime bei Antivirus Sperren und klare Diagnosehinweise
+- Fehlerfreie Tastenkürzel unter Windows und Linux inklusive Numpad, Strg+V und Mehrfach Layouts sowie sauberes Kompaktfenster
+- Korrigierter 3D Ladeplan für Hull A und B, genauere Telemetrie und Auto Step Logik sowie stabilerer Scan und Game.log Sync
+
+## English
+- Reliable Linux self update and hardened Windows update swap without elevated relaunch plus cleanup of obsolete runtime files
+- Windows DLL sideloading protection, retry and fallback when antivirus locks ONNX Runtime, and clear VC++ runtime diagnostics
+- Fixed Windows and Linux hotkey recording including Numpad, Ctrl+V and multi layout setups plus clean compact window resizing
+- Improved 3D cargo grid for Hull A and B, cleaner telemetry and auto step logic, and rock solid scan and Game.log sync
+
+## Français
+- Mise à jour automatique fiabilisée sous Linux et remplacement sécurisé sous Windows sans relance admin avec nettoyage des anciens fichiers
+- Protection contre le détournement de DLL Windows, tentatives de secours ONNX Runtime face aux antivirus et diagnostic clair
+- Raccourcis clavier corrigés sous Windows et Linux dont pavé numérique, Ctrl+V et multi dispositions ainsi que fenêtre compacte propre
+- Plan de soute 3D amélioré pour Hull A et B, télémétrie et passage automatique fiabilisés et synchronisation scans et Game.log renforcée

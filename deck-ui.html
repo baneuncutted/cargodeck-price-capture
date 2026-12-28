@@ -478,6 +478,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
 .sh-face{text-align:center;padding:8px 6px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--bg2)}
 .sh-face small{display:block;font-size:11px;color:var(--dim)}
 .sh-face b{font-size:14px;font-weight:600}
+.sh-face b.ok{color:var(--good)}.sh-face b.acc{color:var(--accent)}.sh-face b.bad{color:var(--bad)}
 
 /* Lists, Forms & Tools */
 .list{display:flex;flex-direction:column;gap:6px}
@@ -532,7 +533,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
 }
 
 /* ===== 2. PHONE PORTRAIT (<= 767px portrait) ===== */
-@media (max-width:767px) and (orientation:portrait), (max-width:600px){
+@media (max-width:767px) and (orientation:portrait), (max-width:600px) and (min-height:541px){
   :root{--ctl-h:44px;--ico-s:40px}
   .top{position:relative;padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top))}
   .ltxt{font-size:15px}
@@ -1105,7 +1106,16 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     }
   };
 
-  let lang = "de";
+  const lsGet = (k, fb = "") => { try { const v = localStorage.getItem(k); return v == null ? fb : v; } catch { return fb; } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  const lsDel = k => { try { localStorage.removeItem(k); } catch {} };
+  let savedLang = lsGet("cd_deck_lang", "").trim().toLowerCase();
+  let lang = (savedLang && I18N[savedLang])
+    ? savedLang
+    : (() => {
+        const nav = (navigator.language || "").slice(0, 2).toLowerCase();
+        return I18N[nav] ? nav : "de";
+      })();
   const T = k => (I18N[lang] || I18N.de)[k] || I18N.de[k] || k;
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" })[c]);
@@ -1185,34 +1195,38 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     }
     return out;
   }
-  const lsGet = (k, fb = "") => { try { const v = localStorage.getItem(k); return v == null ? fb : v; } catch { return fb; } };
-  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-
   // Token handling (fragment #t=... keeps token out of HTTP request lines)
+  const TOK_RE = /^[\x21-\x7e]{1,128}$/;
+  const validTok = s => TOK_RE.test(s) ? s : "";
   function extractToken(raw) {
     const s = String(raw || "").trim();
     if (!s) return "";
     const m = /#(?:[^&]*&)?t=([^&\s#]+)/i.exec(s);
+    let cand = s;
     if (m) {
-      try { return decodeURIComponent(m[1]).trim(); } catch { return m[1].trim(); }
+      try { cand = decodeURIComponent(m[1]).trim(); } catch { cand = m[1].trim(); }
     }
-    return s;
+    return validTok(cand);
   }
   const hs = new URLSearchParams((location.hash || "").replace(/^#/, ""));
-  const urlTok = (hs.get("t") || "").trim();
-  let token = urlTok || lsGet("cd_deck_tok", "");
+  const rawUrlTok = (hs.get("t") || "").trim();
+  const urlTok = validTok(rawUrlTok);
+  const storedTokRaw = lsGet("cd_deck_tok", "");
+  const storedTok = validTok(storedTokRaw);
+  if (storedTokRaw && !storedTok) lsDel("cd_deck_tok");
+  let token = urlTok || storedTok;
   let manualTokSubmit = false;
-  if (urlTok) {
-    lsSet("cd_deck_tok", token);
+  if (rawUrlTok) {
     try { history.replaceState(null, "", location.pathname); } catch {}
   }
   window.addEventListener("hashchange", () => {
     const nhs = new URLSearchParams((location.hash || "").replace(/^#/, ""));
-    const nextTok = (nhs.get("t") || "").trim();
-    if (!nextTok) return;
-    token = nextTok;
-    lsSet("cd_deck_tok", token);
+    const rawNext = (nhs.get("t") || "").trim();
+    if (!rawNext) return;
     try { history.replaceState(null, "", location.pathname); } catch {}
+    const nextTok = validTok(rawNext);
+    if (!nextTok) { toast(T("badTok")); return; }
+    token = nextTok;
     $("authGate").classList.remove("show");
     pollNow();
   });
@@ -1335,7 +1349,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       } else if (!fsEl()) {
         if (root.requestFullscreen) await root.requestFullscreen({ navigationUI: "hide" });
         else if (root.webkitRequestFullscreen) root.webkitRequestFullscreen();
-        toggleWake(true);
+        toggleWake(true, false);
       }
     } catch {}
     syncFsUi();
@@ -1350,7 +1364,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
   // WakeLock API (only available in secure contexts; never duplicate sentinels)
   const wakeSupported = () => window.isSecureContext && ("wakeLock" in navigator);
   if (!wakeSupported()) $("btnWake").style.display = "none";
-  async function toggleWake(forceOn) {
+  async function toggleWake(forceOn = false, keepWantOnFail = false) {
     if (!wakeSupported()) { $("btnWake").style.display = "none"; return; }
     if (!forceOn && (wakeLock || wakePending || wakeWant)) {
       wakeWant = false;
@@ -1366,16 +1380,20 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       if (!wakeWant || wakeLock) { try { await wl.release(); } catch {} return; }
       wakeLock = wl;
       $("btnWake").classList.add("on");
-      wl.addEventListener("release", () => { if (wakeLock === wl) wakeLock = null; if (!wakeWant) $("btnWake").classList.remove("on"); });
+      wl.addEventListener("release", () => {
+        if (wakeLock === wl) wakeLock = null;
+        if (!wakeLock) $("btnWake").classList.remove("on");
+      });
     } catch {
-      if (!forceOn && !wakeLock) { wakeWant = false; $("btnWake").classList.remove("on"); }
+      if (!keepWantOnFail) wakeWant = false;
+      if (!wakeLock) $("btnWake").classList.remove("on");
     } finally {
       wakePending = false;
     }
   }
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
-      if (wakeWant && !wakeLock) toggleWake(true);
+      if (wakeWant && !wakeLock) toggleWake(true, true);
       renderTimers();
     }
   });
@@ -2412,14 +2430,31 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
         });
       });
     } else {
+      const lvlMaxH = new Map();
+      for (const b of bays) {
+        const lvl = Number(b.lvl) || 0;
+        const h = Math.max(1, Number(b.h) || 2);
+        lvlMaxH.set(lvl, Math.max(lvlMaxH.get(lvl) || 0, h));
+      }
+      const lvlOy = new Map();
+      let yAcc = 0;
+      for (const lvl of Array.from(lvlMaxH.keys()).sort((a, b) => a - b)) {
+        lvlOy.set(lvl, yAcc);
+        yAcc += lvlMaxH.get(lvl) + 1.0;
+      }
+      const catHasZ = kind === "cat" && new Set(
+        bays
+          .filter(b => b.z != null && Number.isFinite(Number(b.z)))
+          .map(b => Math.round(Number(b.z) * 10))
+      ).size >= 2;
       let curZ = 0;
       const samePos = bays.length > 1 && new Set(bays.map(b => `${Math.round((Number(b.x)||0)*10)},${Math.round((Number(b.z)||0)*10)},${Number(b.lvl)||0}`)).size <= 1;
       let curX = 0;
       bays.forEach((b, bi) => {
         const w = Math.max(1, Number(b.w) || 4), l = Math.max(1, Number(b.l) || 6), h = Math.max(1, Number(b.h) || 2);
-        const oy = (Number(b.lvl) || 0) * 3.0;
+        const oy = lvlOy.get(Number(b.lvl) || 0) || 0;
         let ox, oz;
-        if (kind === "cat") {
+        if (kind === "cat" && !catHasZ) {
           ox = -w * 0.5; oz = curZ; curZ += l + 0.85;
         } else if (samePos) {
           ox = curX; oz = 0; curX += w + 1.2;
@@ -2800,7 +2835,10 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
 
   function renderState(s) {
     state = s;
-    if (s.lang && I18N[s.lang] && s.lang !== lang) { lang = s.lang; applyLang(); }
+    if (s.lang && I18N[s.lang]) {
+      if (s.lang !== savedLang) { savedLang = s.lang; lsSet("cd_deck_lang", s.lang); }
+      if (s.lang !== lang) { lang = s.lang; applyLang(); }
+    }
     if (!themeManual && (s.theme === "light" || s.theme === "dark")) applyTheme(s.theme, false);
     const tel = s.tel || {}, ovl = s.ovl || {}, act = ovl.active || {}, nav = s.nav || null;
     const unit = tel.speedUnit === "ms" ? "ms" : "kmh";
@@ -3137,13 +3175,14 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
 
   async function sendCmd(cmd, extra) {
     wakeOled();
+    if (!validTok(token)) { token = ""; lsDel("cd_deck_tok"); $("authGate").classList.add("show"); toast(T("badTok")); return; }
     try {
       const r = await fetch("/api/deck/cmd", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Deck-Token": token },
         body: JSON.stringify(Object.assign({ cmd }, extra || {}))
       });
-      if (r.status === 401) { $("authGate").classList.add("show"); toast(T("badTok")); return; }
+      if (r.status === 401) { token = ""; lsDel("cd_deck_tok"); $("authGate").classList.add("show"); toast(T("badTok")); return; }
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { toast((d && (d.error || d.msg)) || T("err")); return; }
       toast((d && d.msg) || T("sent"));
@@ -3156,7 +3195,7 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     const seq = ++pollSeq;
     clearTimeout(pollTimer);
     if (pollCtrl) { try { pollCtrl.abort(); } catch {} pollCtrl = null; }
-    if (!token) { $("authGate").classList.add("show"); renderGridPanel(); return; }
+    if (!validTok(token)) { token = ""; lsDel("cd_deck_tok"); $("authGate").classList.add("show"); renderGridPanel(); return; }
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
     pollCtrl = ctrl;
     const abortTm = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch {} }, 6000) : null;
@@ -3168,13 +3207,17 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
       if (r.status === 401) {
         const wasManual = manualTokSubmit;
         manualTokSubmit = false;
+        const hadTok = !!token;
+        token = "";
+        lsDel("cd_deck_tok");
         $("authGate").classList.add("show");
-        if (wasManual || token) toast(T("badTok"));
+        if (wasManual || hadTok) toast(T("badTok"));
         return;
       }
       if (!r.ok) throw new Error("http");
       const d = await r.json();
       if (seq !== pollSeq) return;
+      if (token) lsSet("cd_deck_tok", token);
       failCnt = 0;
       manualTokSubmit = false;
       $("authGate").classList.remove("show");
@@ -3208,11 +3251,12 @@ html[data-theme="light"] .bay .bx polygon.ft,html[data-theme="light"] .bay .bx p
     if (!oledOn) { for (const el of oledTargets()) { el.classList.remove("oled-dim"); el.style.transform = ""; } }
   });
   $("btnTokGo").addEventListener("click", () => {
-    const nextTok = extractToken($("tokIn").value);
-    if (!nextTok) return;
+    const rawIn = $("tokIn").value.trim();
+    if (!rawIn) return;
+    const nextTok = extractToken(rawIn);
+    if (!nextTok) { toast(T("badTok")); return; }
     token = nextTok;
     $("tokIn").value = token;
-    lsSet("cd_deck_tok", token);
     manualTokSubmit = true;
     $("authGate").classList.remove("show");
     pollNow();

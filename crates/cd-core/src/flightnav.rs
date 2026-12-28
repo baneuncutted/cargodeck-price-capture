@@ -48,7 +48,7 @@ static SHOP_SFX_RE: Lazy<Regex> = Lazy::new(|| {
 static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").expect("static regex"));
 static SYS_GW_STRIP_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)\b(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?\s+(?:gateway|jump\s*point)\b",
+        r"(?i)\b(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?\s*(?:gateway|jump\s*point)\b",
     )
     .expect("static regex")
 });
@@ -818,6 +818,7 @@ pub fn resolve_astro(explicit_sys: &str, parts: &[&str]) -> (String, String, Str
         .filter(|p| !p.trim().is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+        .replace('_', " ")
         .to_lowercase();
     let mut planet = String::new();
     let mut moon = String::new();
@@ -1249,8 +1250,10 @@ pub fn build_nav_plan(
                 step2_is_final = true;
             } else {
                 step1 = qt_dest.to_string();
-                step1_auto =
-                    !dst_name.is_empty() && norm_loc_match(qt_dest, &dst_name) && dst_auto;
+                step1_auto = !cross_sys
+                    && !dst_name.is_empty()
+                    && norm_loc_match(qt_dest, &dst_name)
+                    && dst_auto;
                 if cross_sys {
                     if norm_loc_match(qt_dest, &gw_name) || at_gw {
                         step2 = if !dst_with_body.is_empty() {
@@ -1372,13 +1375,17 @@ pub fn pick_nav_stop_idx(
     )
     .0;
     let sys_ok_nxt = cur_sys.is_empty() || nxt_sys.is_empty() || cur_sys == nxt_sys;
+    let same_stop = !cur_nm.is_empty()
+        && !nxt_nm.is_empty()
+        && norm_loc_match(cur_nm, nxt_nm)
+        && (cur_stop_sys.is_empty() || nxt_sys.is_empty() || cur_stop_sys == nxt_sys);
 
     let on_site_phys = tel.landed == Some(true) || (!tel.in_ship && tel.landed != Some(false));
     if !nxt_nm.is_empty()
         && !loc_cur.is_empty()
         && sys_ok_nxt
         && norm_loc_match(loc_cur, nxt_nm)
-        && !norm_loc_match(cur_nm, nxt_nm)
+        && !same_stop
         && on_site_phys
         && visit_tracker.is_none_or(|vt| vt.has_visited_or_traded(aid, step))
     {
@@ -1401,6 +1408,8 @@ pub fn pick_nav_stop_idx(
         && !nxt_nm.is_empty()
         && sys_ok_nxt
         && norm_loc_match(qt_dest, nxt_nm)
+        && !same_stop
+        && visit_tracker.is_none_or(|vt| vt.has_visited_or_traded(aid, step))
     {
         return step + 1;
     }
@@ -2460,5 +2469,102 @@ mod tests {
         assert!(cache.is_populated());
         assert!(cache.stop_auto_load_by_name("Port Tressler", "", "", "Stanton"));
         assert!(!cache.stop_auto_load_by_name("Pyro Gateway", "", "", "Nyx System"));
+    }
+
+    #[test]
+    fn pick_nav_stop_idx_qt_and_cross_sys_same_stop_and_step1_auto_gate() {
+        let stops = vec![
+            json!({ "name": "Everus Harbor", "sys": "Stanton" }),
+            json!({ "name": "Port Tressler", "sys": "Stanton" }),
+        ];
+        let tel_qt_1 = TelemetryState {
+            system: "Stanton".into(),
+            loc: "Stanton System".into(),
+            in_ship: true,
+            qt_state: "traveling".into(),
+            qt_dest: "Port Tressler".into(),
+            ..Default::default()
+        };
+
+        // QT to Stop 1 before visiting/trading Stop 0 must NOT skip Stop 0 when tracker is present.
+        let mut vt = StopVisitTracker::new();
+        assert_eq!(
+            pick_nav_stop_idx(&stops, 0, Some(&tel_qt_1), Some(&vt), "r-qt"),
+            0
+        );
+        vt.mark_trade_step("r-qt", "Everus Harbor", 0, "Everus Harbor");
+        assert_eq!(
+            pick_nav_stop_idx(&stops, 0, Some(&tel_qt_1), Some(&vt), "r-qt"),
+            1
+        );
+
+        // Consecutive identical stops in the SAME system must NOT skip even during QT after trade.
+        let dup_same_sys = vec![
+            json!({ "name": "Port Tressler", "sys": "Stanton" }),
+            json!({ "name": "Port Tressler", "sys": "Stanton" }),
+        ];
+        vt.mark_trade_step("r-dup-qt", "Port Tressler", 0, "Port Tressler");
+        assert_eq!(
+            pick_nav_stop_idx(&dup_same_sys, 0, Some(&tel_qt_1), Some(&vt), "r-dup-qt"),
+            0
+        );
+
+        // Same gateway name in DIFFERENT systems (Stanton -> Nyx) is NOT same_stop:
+        // once in Nyx and Stop 0 was traded, landing or QT-ing to Nyx Pyro Gateway advances to Stop 1.
+        let cross_gw_stops = vec![
+            json!({ "name": "Pyro Gateway", "sys": "Stanton" }),
+            json!({ "name": "Pyro Gateway", "sys": "Nyx" }),
+        ];
+        let tel_nyx_gw_qt = TelemetryState {
+            system: "Nyx".into(),
+            loc: "Nyx System".into(),
+            in_ship: true,
+            qt_state: "traveling".into(),
+            qt_dest: "Pyro Gateway".into(),
+            ..Default::default()
+        };
+        vt.mark_trade_step_with_sys(
+            "r-xgw",
+            0,
+            "Pyro Gateway",
+            "Stanton",
+            "Stanton_PyroGateway",
+        );
+        assert_eq!(
+            pick_nav_stop_idx(&cross_gw_stops, 0, Some(&tel_nyx_gw_qt), Some(&vt), "r-xgw"),
+            1
+        );
+
+        // build_nav_plan: cross-system QT toward local "Pyro Gateway" must NOT set step1_auto from remote dst_auto.
+        let mut cache = AutoLoadCache::default();
+        cache.update_from_api_data(&json!({
+            "tx": [
+                { "shop": "Pyro Gateway", "sys": "Nyx", "autoLoad": true },
+                { "shop": "Pyro Gateway", "sys": "Stanton", "autoLoad": false }
+            ]
+        }));
+        let tel_stanton_qt = TelemetryState {
+            system: "Stanton".into(),
+            loc: "Stanton System".into(),
+            in_ship: true,
+            landed: Some(false),
+            qt_state: "traveling".into(),
+            qt_dest: "Pyro Gateway".into(),
+            qt_dist_m: Some(500_000.0),
+            ..Default::default()
+        };
+        let nav = build_nav_plan(
+            &tel_stanton_qt,
+            Some(&cross_gw_stops[1]),
+            "",
+            "",
+            "",
+            None,
+            &cache,
+            Lang::En,
+        );
+        assert!(nav.cross_sys);
+        assert!(nav.dst_auto_load);
+        assert!(!nav.step1_auto_load);
     }
 }

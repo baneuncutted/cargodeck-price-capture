@@ -342,6 +342,17 @@ impl PaddleEngine {
         }
     }
 
+    /// Non-blocking unload for clean app shutdown; returns `true` if the lock was acquired
+    /// and sessions/ROI cache were cleared, or `false` if a scan currently holds the lock.
+    pub fn try_unload(&self) -> bool {
+        let Ok(mut guard) = self.state.try_lock() else {
+            return false;
+        };
+        guard.loaded = None;
+        guard.last_roi = None;
+        true
+    }
+
     /// Clears the 25s scroll-ROI cache (e.g. when changing station or monitor).
     pub fn clear_roi_cache(&self) {
         if let Ok(mut guard) = self.state.lock() {
@@ -500,6 +511,120 @@ fn load_models_from_embedded(env: &Environment) -> Result<LoadedModels, OcrError
     })
 }
 
+#[cfg(any(windows, test))]
+const WIN_DLOPEN_BACKOFF_MS: &[u64] = &[100, 200, 400, 800];
+
+#[cfg(any(windows, test))]
+fn contains_error_code_126(lower: &str, prefix: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        if !after.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn is_win32_error_126(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("module could not be found")
+        || contains_error_code_126(&lower, "os error 126")
+        || contains_error_code_126(&lower, "win32 error 126")
+        || contains_error_code_126(&lower, "error 126")
+        || contains_error_code_126(&lower, "code 126")
+}
+
+#[cfg(any(windows, test))]
+fn format_win_ort_init_error(dylib_path: &Path, err_msg: &str) -> String {
+    let base = format!("{}: {err_msg}", dylib_path.display());
+    if is_win32_error_126(err_msg) {
+        format!(
+            "{base} (hint: a required runtime dependency is missing; install Microsoft Visual C++ 2015-2022 Redistributable (x64) and restart)"
+        )
+    } else {
+        base
+    }
+}
+
+#[cfg(any(windows, test))]
+fn retry_on_transient<T, E, F, P, S>(
+    backoff_ms: &[u64],
+    mut op: F,
+    mut is_transient: P,
+    mut on_retry: S,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    P: FnMut(&E) -> bool,
+    S: FnMut(usize, u64, &E),
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if is_transient(&err) {
+                    if let Some(&delay_ms) = backoff_ms.get(attempt) {
+                        attempt += 1;
+                        on_retry(attempt, delay_ms, &err);
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn load_dynamic_error_detail(err: &ort::LoadDynamicError) -> String {
+    use std::error::Error as _;
+
+    let mut msg = err.to_string();
+    if let ort::LoadDynamicError::Dlopen { error, .. } = err {
+        let mut cur: Option<&dyn std::error::Error> = error.source();
+        while let Some(src) = cur {
+            msg.push_str(": ");
+            msg.push_str(&src.to_string());
+            cur = src.source();
+        }
+    }
+    msg
+}
+
+#[cfg(windows)]
+fn try_init_ort_from_path(dylib_path: &Path) -> Result<Environment, OcrError> {
+    let builder = retry_on_transient(
+        WIN_DLOPEN_BACKOFF_MS,
+        || ort::init_from(dylib_path),
+        |err| matches!(err, ort::LoadDynamicError::Dlopen { .. }),
+        |attempt, delay_ms, err| {
+            tracing::debug!(
+                attempt,
+                delay_ms,
+                ort_dylib = %dylib_path.display(),
+                error = %load_dynamic_error_detail(err),
+                "retrying ONNX Runtime dlopen after transient Windows load error"
+            );
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        },
+    )
+    .map_err(|e| {
+        OcrError::OrtInit(format_win_ort_init_error(
+            dylib_path,
+            &load_dynamic_error_detail(&e),
+        ))
+    })?;
+    builder
+        .with_telemetry(false)
+        .build()
+        .map_err(|e| OcrError::OrtInit(format_win_ort_init_error(dylib_path, &e.to_string())))
+}
+
+#[cfg(not(windows))]
 fn try_init_ort_from_path(dylib_path: &Path) -> Result<Environment, OcrError> {
     let builder = ort::init_from(dylib_path)
         .map_err(|e| OcrError::OrtInit(format!("{}: {e}", dylib_path.display())))?;
@@ -531,51 +656,110 @@ fn get_or_init_ort_env(explicit: Option<&Path>) -> Result<Environment, OcrError>
         return Ok(env.clone());
     }
 
-    let mut candidates = Vec::new();
-    if let Some(p) = explicit {
-        if p.is_file() {
-            candidates.push(p.to_path_buf());
-        }
-    }
-    for cand in find_ort_dylib_candidates() {
-        if !candidates.contains(&cand) {
-            candidates.push(cand);
-        }
-    }
-
-    if candidates.is_empty() {
-        return Err(OcrError::OrtLibraryNotFound(
-            "set ORT_DYLIB_PATH or place onnxruntime next to executable".to_string(),
-        ));
-    }
-
-    let mut last_err: Option<OcrError> = None;
-    for dylib_path in candidates {
-        match try_init_ort_from_path(&dylib_path) {
-            Ok(env) => {
-                tracing::debug!(
-                    ort_dylib = %dylib_path.display(),
-                    "initialized ONNX Runtime environment"
-                );
-                *guard = Some(env.clone());
-                return Ok(env);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    ort_dylib = %dylib_path.display(),
-                    error = %err,
-                    "ONNX Runtime candidate failed to initialize; trying next candidate"
-                );
-                last_err = Some(err);
+    #[cfg(all(windows, feature = "embed-win-ort"))]
+    {
+        let mut override_cands = Vec::new();
+        if let Some(p) = explicit {
+            if p.is_file() {
+                override_cands.push(p.to_path_buf());
             }
         }
+        #[cfg(any(debug_assertions, test))]
+        if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(env_path);
+            if p.is_file() && !override_cands.contains(&p) {
+                override_cands.push(p);
+            }
+        }
+
+        for dylib_path in override_cands {
+            match try_init_ort_from_path(&dylib_path) {
+                Ok(env) => {
+                    tracing::debug!(
+                        ort_dylib = %dylib_path.display(),
+                        "initialized ONNX Runtime environment"
+                    );
+                    *guard = Some(env.clone());
+                    return Ok(env);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ort_dylib = %dylib_path.display(),
+                        error = %err,
+                        "ONNX Runtime override candidate failed to initialize; falling back to embedded DLL"
+                    );
+                }
+            }
+        }
+
+        let primary = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("CargoDeck").join("rt").join("v2"));
+        let fallback = std::env::temp_dir().join("CargoDeck").join("rt").join("v2");
+        let (env, dylib_path) = init_embedded_ort_with_fallback(
+            primary,
+            fallback,
+            EMBED_ORT_FILENAME,
+            EMBED_ORT_GZ,
+            EMBED_ORT_SHA256,
+            try_init_ort_from_path,
+        )?;
+        tracing::debug!(
+            ort_dylib = %dylib_path.display(),
+            "initialized ONNX Runtime environment"
+        );
+        *guard = Some(env.clone());
+        Ok(env)
     }
 
-    Err(last_err.unwrap_or_else(|| {
-        OcrError::OrtLibraryNotFound(
-            "set ORT_DYLIB_PATH or place onnxruntime next to executable".to_string(),
-        )
-    }))
+    #[cfg(not(all(windows, feature = "embed-win-ort")))]
+    {
+        let mut candidates = Vec::new();
+        if let Some(p) = explicit {
+            if p.is_file() {
+                candidates.push(p.to_path_buf());
+            }
+        }
+        for cand in find_ort_dylib_candidates() {
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err(OcrError::OrtLibraryNotFound(
+                "set ORT_DYLIB_PATH or place onnxruntime next to executable".to_string(),
+            ));
+        }
+
+        let mut last_err: Option<OcrError> = None;
+        for dylib_path in candidates {
+            match try_init_ort_from_path(&dylib_path) {
+                Ok(env) => {
+                    tracing::debug!(
+                        ort_dylib = %dylib_path.display(),
+                        "initialized ONNX Runtime environment"
+                    );
+                    *guard = Some(env.clone());
+                    return Ok(env);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ort_dylib = %dylib_path.display(),
+                        error = %err,
+                        "ONNX Runtime candidate failed to initialize; trying next candidate"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            OcrError::OrtLibraryNotFound(
+                "set ORT_DYLIB_PATH or place onnxruntime next to executable".to_string(),
+            )
+        }))
+    }
 }
 
 fn configure_session_builder(env: &Environment) -> Result<SessionBuilder, OcrError> {
@@ -798,6 +982,32 @@ fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
 }
 
 #[cfg_attr(not(all(windows, feature = "embed-win-ort")), allow(dead_code))]
+fn cleanup_obsolete_ort_dlls(dest_dir: &Path, keep_file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dest_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.eq_ignore_ascii_case(keep_file_name) {
+            continue;
+        }
+        let lower = name_str.to_ascii_lowercase();
+        if lower.starts_with("onnxruntime-")
+            && lower.ends_with(".dll")
+            && entry.file_type().ok().is_some_and(|t| t.is_file())
+        {
+            let path = entry.path();
+            #[cfg(windows)]
+            clear_readonly(&path);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg_attr(not(all(windows, feature = "embed-win-ort")), allow(dead_code))]
 fn extract_embedded_ort_to(
     dest_dir: &Path,
     file_name: &str,
@@ -822,6 +1032,7 @@ fn extract_embedded_ort_to(
     if target_path.is_file() {
         if let Ok(actual) = file_sha256_hex(&target_path) {
             if actual == expected {
+                cleanup_obsolete_ort_dlls(dest_dir, file_name);
                 return Ok(target_path);
             }
         }
@@ -871,6 +1082,7 @@ fn extract_embedded_ort_to(
     if rename_ort_with_retry(&tmp_path, &target_path, &expected)? {
         guard.disarm();
     }
+    cleanup_obsolete_ort_dlls(dest_dir, file_name);
     Ok(target_path)
 }
 
@@ -976,6 +1188,63 @@ fn extract_embedded_ort_with_fallback(
     extract_embedded_ort_to(&fallback, file_name, gz_bytes, expected_sha256)
 }
 
+#[cfg_attr(not(all(windows, feature = "embed-win-ort")), allow(dead_code))]
+fn init_embedded_ort_with_fallback<T, F>(
+    primary: Option<PathBuf>,
+    fallback: PathBuf,
+    file_name: &str,
+    gz_bytes: &[u8],
+    expected_sha256: &str,
+    mut init_fn: F,
+) -> Result<(T, PathBuf), OcrError>
+where
+    F: FnMut(&Path) -> Result<T, OcrError>,
+{
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(primary_dir) = primary {
+        dirs.push(primary_dir);
+    }
+    if !dirs.contains(&fallback) {
+        dirs.push(fallback);
+    }
+
+    let mut last_err: Option<OcrError> = None;
+    for (idx, dir) in dirs.iter().enumerate() {
+        let has_next = idx + 1 < dirs.len();
+        match extract_embedded_ort_to(dir, file_name, gz_bytes, expected_sha256) {
+            Ok(path) => match init_fn(&path) {
+                Ok(env) => return Ok((env, path)),
+                Err(err) => {
+                    if has_next {
+                        tracing::warn!(
+                            ort_dylib = %path.display(),
+                            fallback_dir = %dirs[idx + 1].display(),
+                            error = %err,
+                            "embedded onnxruntime.dll failed to load from primary directory; trying fallback directory"
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            },
+            Err(err) => {
+                if has_next {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        fallback_dir = %dirs[idx + 1].display(),
+                        error = %err,
+                        "failed to extract embedded onnxruntime.dll to primary directory; falling back to temp dir"
+                    );
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        OcrError::OrtInit("embedded onnxruntime extraction failed".to_string())
+    }))
+}
+
 #[cfg(all(windows, feature = "embed-win-ort"))]
 fn extract_embedded_win_ort() -> Result<PathBuf, OcrError> {
     let primary = std::env::var_os("LOCALAPPDATA")
@@ -991,11 +1260,58 @@ fn extract_embedded_win_ort() -> Result<PathBuf, OcrError> {
     )
 }
 
-#[cfg(all(windows, not(feature = "embed-win-ort")))]
+#[cfg(any(all(windows, not(feature = "embed-win-ort")), test))]
 fn push_unique_file(out: &mut Vec<PathBuf>, p: PathBuf) {
     if p.is_file() && !out.contains(&p) {
         out.push(p);
     }
+}
+
+#[cfg(all(windows, not(feature = "embed-win-ort")))]
+fn is_msix_packaged() -> bool {
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFullName(
+            package_full_name_length: *mut u32,
+            package_full_name: *mut u16,
+        ) -> u32;
+    }
+
+    let mut len: u32 = 0;
+    // SAFETY: Passing a valid length out-pointer and null buffer only queries required length.
+    let err = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+    err == ERROR_INSUFFICIENT_BUFFER || (err == ERROR_SUCCESS && len > 0)
+}
+
+#[cfg(any(all(windows, not(feature = "embed-win-ort")), test))]
+fn select_win_non_embed_ort_candidates(
+    env_cand: Option<PathBuf>,
+    exe_cands: Vec<PathBuf>,
+    cached_cands: Vec<PathBuf>,
+    is_msix: bool,
+) -> Vec<PathBuf> {
+    let mut cands = Vec::new();
+    if let Some(p) = env_cand {
+        push_unique_file(&mut cands, p);
+    }
+    let mut has_exe_ort = false;
+    for p in exe_cands {
+        if p.is_file() {
+            has_exe_ort = true;
+            if !cands.contains(&p) {
+                cands.push(p);
+            }
+        }
+    }
+    if !is_msix && !has_exe_ort {
+        for p in cached_cands {
+            push_unique_file(&mut cands, p);
+        }
+    }
+    cands
 }
 
 #[cfg(all(windows, not(feature = "embed-win-ort")))]
@@ -1097,17 +1413,21 @@ fn find_ort_dylib_candidates() -> Vec<PathBuf> {
 
     #[cfg(all(windows, not(feature = "embed-win-ort")))]
     {
-        let mut cands = Vec::new();
-        if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
-            push_unique_file(&mut cands, PathBuf::from(env_path));
-        }
-        for p in find_ort_next_to_exe() {
-            push_unique_file(&mut cands, p);
-        }
-        for p in find_cached_win_ort() {
-            push_unique_file(&mut cands, p);
-        }
-        cands
+        #[cfg(any(debug_assertions, test))]
+        let env_cand = std::env::var_os("ORT_DYLIB_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        #[cfg(not(any(debug_assertions, test)))]
+        let env_cand: Option<PathBuf> = None;
+
+        let exe_cands = find_ort_next_to_exe();
+        let is_msix = is_msix_packaged();
+        let cached_cands = if !is_msix && exe_cands.is_empty() {
+            find_cached_win_ort()
+        } else {
+            Vec::new()
+        };
+        select_win_non_embed_ort_candidates(env_cand, exe_cands, cached_cands, is_msix)
     }
 
     #[cfg(not(windows))]
@@ -3016,5 +3336,272 @@ mod tests {
             engine.availability_error().as_deref(),
             Some("synthetic init failure")
         );
+    }
+
+    #[test]
+    fn try_unload_is_non_blocking_when_locked_and_clears_state_when_free() {
+        let engine = PaddleEngine::new();
+        {
+            let mut guard = engine.state.lock().expect("lock state");
+            guard.last_roi = Some(CachedRoi {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+                img_w: 1920,
+                img_h: 1080,
+                created_at: Instant::now(),
+                had_tab: false,
+                tab_hint: None,
+                text_tab_side: None,
+            });
+            // While the state mutex is held, try_unload must return false immediately.
+            assert!(!engine.try_unload());
+            assert!(guard.last_roi.is_some());
+        }
+
+        // Once unlocked, try_unload succeeds and clears cached ROI/session state.
+        assert!(engine.try_unload());
+        assert!(engine.state.lock().expect("lock state").last_roi.is_none());
+    }
+
+    #[test]
+    fn win_dlopen_retry_and_error_126_hint_behave_as_expected() {
+        let mut attempts = 0usize;
+        let mut recorded_delays = Vec::new();
+        let ok_res: Result<&str, &str> = retry_on_transient(
+            WIN_DLOPEN_BACKOFF_MS,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err("transient dlopen")
+                } else {
+                    Ok("loaded")
+                }
+            },
+            |e| e.contains("transient"),
+            |_attempt, delay_ms, _err| recorded_delays.push(delay_ms),
+        );
+        assert_eq!(ok_res, Ok("loaded"));
+        assert_eq!(attempts, 3);
+        assert_eq!(recorded_delays, vec![100, 200]);
+
+        // Permanent errors must fail immediately without retrying.
+        let mut perm_attempts = 0usize;
+        let perm_res: Result<(), &str> = retry_on_transient(
+            WIN_DLOPEN_BACKOFF_MS,
+            || {
+                perm_attempts += 1;
+                Err("bad version")
+            },
+            |e| e.contains("transient"),
+            |_, _, _| panic!("must not retry permanent errors"),
+        );
+        assert_eq!(perm_res, Err("bad version"));
+        assert_eq!(perm_attempts, 1);
+
+        // Exhausting all transient retries consumes the full [100, 200, 400, 800] schedule.
+        let mut exhaust_delays = Vec::new();
+        let exhaust_res: Result<(), &str> = retry_on_transient(
+            WIN_DLOPEN_BACKOFF_MS,
+            || Err("transient av lock"),
+            |_| true,
+            |_, delay_ms, _| exhaust_delays.push(delay_ms),
+        );
+        assert_eq!(exhaust_res, Err("transient av lock"));
+        assert_eq!(exhaust_delays, vec![100, 200, 400, 800]);
+
+        // Win32 error 126 diagnostic hint triggers on 126 / module-not-found, not 1260 or other errors.
+        let p = Path::new("onnxruntime-1.20.1.dll");
+        for sample in [
+            "LoadLibraryExW failed: The specified module could not be found. (os error 126)",
+            "LoadLibraryExW failed: Das angegebene Modul wurde nicht gefunden. (os error 126)",
+            "Win32 error 126 while loading DLL",
+            "The specified module could not be found",
+        ] {
+            let formatted = format_win_ort_init_error(p, sample);
+            assert!(
+                formatted.contains("Microsoft Visual C++ 2015-2022 Redistributable (x64)"),
+                "expected VC++ redist hint for {sample:?}, got: {formatted:?}"
+            );
+        }
+        for other in [
+            "LoadLibraryExW failed: Access is denied. (os error 5)",
+            "LoadLibraryExW failed: Blocked by group policy. (os error 1260)",
+        ] {
+            let formatted = format_win_ort_init_error(p, other);
+            assert!(
+                !formatted.contains("Visual C++"),
+                "did not expect VC++ redist hint for {other:?}, got: {formatted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_embedded_ort_cleans_up_obsolete_sibling_dlls() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let root = make_temp_test_dir("embed-ort-cleanup");
+        let dest_dir = root.join("rt").join("v2");
+        std::fs::create_dir_all(&dest_dir).expect("create dest_dir");
+
+        let obsolete_a = dest_dir.join("onnxruntime-1.19.0-aaaa1111.dll");
+        let obsolete_b = dest_dir.join("onnxruntime-1.20.1-oldhash.dll");
+        let unrelated = dest_dir.join("keep-other.dll");
+        let inflight_tmp = dest_dir.join("onnxruntime-1.20.1-xyz.dll.tmp.99.0");
+        std::fs::write(&obsolete_a, b"old-a").expect("write obsolete_a");
+        std::fs::write(&obsolete_b, b"old-b").expect("write obsolete_b");
+        std::fs::write(&unrelated, b"other").expect("write unrelated");
+        std::fs::write(&inflight_tmp, b"tmp").expect("write inflight_tmp");
+
+        let payload = b"MZ-current-ort-payload".repeat(64);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&payload).expect("compress payload");
+        let gz = enc.finish().expect("finish gzip");
+
+        let extracted = extract_embedded_ort_to(&dest_dir, EMBED_ORT_FILENAME, &gz, &expected_sha)
+            .expect("extract current dll");
+        assert!(extracted.is_file());
+        assert!(!obsolete_a.exists(), "obsolete sibling DLL a must be removed");
+        assert!(!obsolete_b.exists(), "obsolete sibling DLL b must be removed");
+        assert!(unrelated.is_file(), "non-onnxruntime DLL must be kept");
+        assert!(inflight_tmp.is_file(), "in-flight .tmp file must be kept");
+
+        // Cache hit path also cleans up any newly discovered obsolete sibling DLL.
+        let obsolete_c = dest_dir.join("onnxruntime-1.18.0-stale.dll");
+        std::fs::write(&obsolete_c, b"old-c").expect("write obsolete_c");
+        let cached = extract_embedded_ort_to(&dest_dir, EMBED_ORT_FILENAME, b"ignored", &expected_sha)
+            .expect("cache hit");
+        assert_eq!(cached, extracted);
+        assert!(!obsolete_c.exists(), "obsolete sibling DLL c must be removed on cache hit");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_embedded_ort_falls_back_to_temp_on_load_failure_and_propagates_io_error() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let root = make_temp_test_dir("embed-ort-init-fallback");
+        let primary = root.join("localappdata").join("CargoDeck").join("rt").join("v2");
+        let fallback = root.join("temp").join("CargoDeck").join("rt").join("v2");
+
+        let payload = b"MZ-init-fallback-payload".repeat(64);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&payload).expect("compress payload");
+        let gz = enc.finish().expect("finish gzip");
+
+        // Primary extracts cleanly, but init fails there -> must extract to fallback and init there!
+        let mut tried = Vec::new();
+        let (tag, loaded_path) = init_embedded_ort_with_fallback(
+            Some(primary.clone()),
+            fallback.clone(),
+            EMBED_ORT_FILENAME,
+            &gz,
+            &expected_sha,
+            |p| {
+                tried.push(p.to_path_buf());
+                if p.starts_with(&primary) {
+                    Err(OcrError::OrtInit("primary blocked by AV".to_string()))
+                } else {
+                    Ok("loaded-from-temp")
+                }
+            },
+        )
+        .expect("fallback init should succeed");
+        assert_eq!(tag, "loaded-from-temp");
+        assert_eq!(loaded_path, fallback.join(EMBED_ORT_FILENAME));
+        assert_eq!(
+            tried,
+            vec![
+                primary.join(EMBED_ORT_FILENAME),
+                fallback.join(EMBED_ORT_FILENAME),
+            ]
+        );
+        assert!(loaded_path.is_file());
+
+        // When both primary and fallback fail extraction, the real OcrError::Io is propagated.
+        let blocker = root.join("blocker-file");
+        std::fs::write(&blocker, b"not-a-dir").expect("write blocker");
+        let bad_primary = blocker.join("p");
+        let bad_fallback = blocker.join("f");
+        let err = init_embedded_ort_with_fallback::<(), _>(
+            Some(bad_primary),
+            bad_fallback,
+            EMBED_ORT_FILENAME,
+            &gz,
+            &expected_sha,
+            |_| Ok(()),
+        )
+        .expect_err("unwritable primary and fallback must fail");
+        assert!(
+            matches!(err, OcrError::Io(_)),
+            "expected real OcrError::Io propagation, got: {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn win_non_embed_ort_selection_skips_localappdata_for_msix_and_packaged_exe_dir() {
+        let root = make_temp_test_dir("win-non-embed-select");
+        let exe_dll = root.join("exe").join("onnxruntime.dll");
+        let cached_dll = root.join("localappdata").join("onnxruntime.dll");
+        std::fs::create_dir_all(exe_dll.parent().unwrap()).expect("create exe dir");
+        std::fs::create_dir_all(cached_dll.parent().unwrap()).expect("create cache dir");
+        std::fs::write(&exe_dll, b"exe").expect("write exe dll");
+        std::fs::write(&cached_dll, b"cached").expect("write cached dll");
+
+        // MSIX with exe-dir DLL: only exe-dir DLL returned, never cached %LOCALAPPDATA%.
+        assert_eq!(
+            select_win_non_embed_ort_candidates(
+                None,
+                vec![exe_dll.clone()],
+                vec![cached_dll.clone()],
+                true,
+            ),
+            vec![exe_dll.clone()]
+        );
+
+        // MSIX without exe-dir DLL: still never falls back to unverified %LOCALAPPDATA%.
+        assert!(select_win_non_embed_ort_candidates(
+            None,
+            Vec::new(),
+            vec![cached_dll.clone()],
+            true,
+        )
+        .is_empty());
+
+        // Unpackaged build with exe-dir DLL: strictly prefers exe-dir DLL and skips %LOCALAPPDATA%.
+        assert_eq!(
+            select_win_non_embed_ort_candidates(
+                None,
+                vec![exe_dll.clone()],
+                vec![cached_dll.clone()],
+                false,
+            ),
+            vec![exe_dll.clone()]
+        );
+
+        // Unpackaged build without exe-dir DLL: allows cached %LOCALAPPDATA% fallback.
+        assert_eq!(
+            select_win_non_embed_ort_candidates(
+                None,
+                Vec::new(),
+                vec![cached_dll.clone()],
+                false,
+            ),
+            vec![cached_dll.clone()]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

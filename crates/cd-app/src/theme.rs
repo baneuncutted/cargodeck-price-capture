@@ -1422,6 +1422,39 @@ pub fn amber_slider(
     response
 }
 
+/// Computes per-segment widths inside `inner_w`.
+/// Keeps uniform equal-width segments whenever every label fits cleanly (`equal_w >= max_lbl_w + 4.0`);
+/// otherwise distributes proportionally to measured label widths so longer labels do not clip.
+fn compute_seg_widths(inner_w: f32, gap: f32, lbl_widths: &[f32], fill_width: bool) -> Vec<f32> {
+    let count = lbl_widths.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let total_gap = gap * (count.saturating_sub(1) as f32);
+    let usable = (inner_w - total_gap).max(count as f32 * 12.0);
+    let equal_w = (usable / count as f32).max(12.0);
+    let max_lbl_w = lbl_widths.iter().copied().fold(0.0_f32, f32::max);
+
+    if fill_width && equal_w < max_lbl_w + 4.0 {
+        let weights: Vec<f32> = lbl_widths.iter().map(|w| w.max(8.0) + 6.0).collect();
+        let weight_sum: f32 = weights.iter().sum::<f32>().max(1.0);
+        let mut widths = Vec::with_capacity(count);
+        let mut used = 0.0_f32;
+        for (idx, w) in weights.iter().enumerate() {
+            let sw = if idx + 1 == count {
+                (usable - used).max(12.0)
+            } else {
+                ((usable * (*w / weight_sum)).floor()).max(12.0)
+            };
+            used += sw;
+            widths.push(sw);
+        }
+        widths
+    } else {
+        vec![equal_w; count]
+    }
+}
+
 /// Concentric segmented control matching v1.14.1 `#langWrap`/`#langBtn`
 /// (`pal.bg2` + `1px pal.line`, `r=8px`, `2px` inner pad, `2px` gap; active `pal.panel2` + `1px pal.line2` `r=6px`).
 /// Returns `true` if `current` changed.
@@ -1440,7 +1473,7 @@ pub fn seg_control(
     let font_active = resolve_semibold(ui, 12.0);
     let font_idle = FontId::new(12.0, FontFamily::Proportional);
 
-    let max_lbl_w = options
+    let lbl_widths: Vec<f32> = options
         .iter()
         .map(|(_, lbl)| {
             ui.painter()
@@ -1448,7 +1481,8 @@ pub fn seg_control(
                 .size()
                 .x
         })
-        .fold(16.0_f32, f32::max);
+        .collect();
+    let max_lbl_w = lbl_widths.iter().copied().fold(16.0_f32, f32::max);
 
     // `pad = 3.0` gives exact 2px inner margin inside the 1px outer border stroke.
     let pad = 3.0;
@@ -1458,8 +1492,17 @@ pub fn seg_control(
     let min_seg_w = (max_lbl_w + 16.0).max(32.0);
     let natural_w = (min_seg_w * count + total_gap + pad * 2.0).ceil();
 
+    let min_outer_w = count * 24.0 + total_gap + pad * 2.0;
+    let avail_w = ui.available_width();
     let total_w = if fill_width {
-        ui.available_width().max(count * 24.0 + total_gap + pad * 2.0)
+        let base = if avail_w.is_finite() {
+            avail_w
+        } else {
+            natural_w
+        };
+        base.max(min_outer_w)
+    } else if avail_w.is_finite() && avail_w > 0.0 {
+        natural_w.min(avail_w)
     } else {
         natural_w
     };
@@ -1478,14 +1521,13 @@ pub fn seg_control(
     }
 
     let inner = outer_rect.shrink(pad);
-    let seg_w = ((inner.width() - total_gap) / count).max(12.0);
+    let seg_widths = compute_seg_widths(inner.width(), gap, &lbl_widths, fill_width);
+    let mut cur_x = inner.left();
     let mut changed = false;
 
-    for (idx, (val, lbl)) in options.iter().enumerate() {
-        let seg_rect = Rect::from_min_size(
-            pos2(inner.left() + (seg_w + gap) * idx as f32, inner.top()),
-            vec2(seg_w, inner.height()),
-        );
+    for (idx, ((val, lbl), &seg_w)) in options.iter().zip(seg_widths.iter()).enumerate() {
+        let seg_rect = Rect::from_min_size(pos2(cur_x, inner.top()), vec2(seg_w, inner.height()));
+        cur_x += seg_w + gap;
         let resp = ui.interact(seg_rect, base_id.with(idx), Sense::click());
         let is_selected = current.as_str() == *val;
 
@@ -3020,6 +3062,57 @@ mod tests {
         assert!(
             found_centered_dim,
             "qr_code_widget idle placeholder must use Align::Center and pal.dim"
+        );
+    }
+
+    #[test]
+    fn seg_control_distributes_proportionally_when_fill_tight_and_clamps_natural_width() {
+        // Equal widths preserved when all labels fit comfortably.
+        let wide = compute_seg_widths(300.0, 2.0, &[30.0, 20.0, 70.0], true);
+        assert_eq!(wide.len(), 3);
+        assert!((wide[0] - wide[1]).abs() < 0.01);
+        assert!((wide[1] - wide[2]).abs() < 0.01);
+
+        // Tight fill_width switches to proportional allocation so long labels do not clip.
+        let tight = compute_seg_widths(184.0, 2.0, &[36.0, 20.0, 90.0], true);
+        assert_eq!(tight.len(), 3);
+        assert!(tight[2] > tight[0] && tight[0] > tight[1]);
+        assert!(tight[2] >= 90.0, "longest label must receive >= its measured width: {tight:?}");
+        let sum: f32 = tight.iter().sum();
+        assert!((sum - 180.0).abs() <= 1.0, "proportional widths must fill usable width");
+
+        // Non-fill seg_control clamps total_w to finite available_width.
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let pal = AppPalette::dark();
+        apply_egui_style(&ctx, &pal);
+        let mut cur = "a".to_string();
+        let mut measured_w = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 120.0))),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui(vec2(140.0, 100.0), |ui| {
+                        let start = ui.cursor().left();
+                        let _ = seg_control(
+                            ui,
+                            &pal,
+                            &[("a", "Very Long Label A"), ("b", "Very Long Label B")],
+                            &mut cur,
+                            32.0,
+                            false,
+                        );
+                        measured_w = ui.min_rect().right() - start;
+                    });
+                });
+            },
+        );
+        assert!(
+            measured_w <= 141.0,
+            "fill_width=false seg_control must clamp to available width (got {measured_w})"
         );
     }
 }

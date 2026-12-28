@@ -4,7 +4,10 @@
 
 use crate::cargo3d::render_iso_stage;
 use crate::palette::{parse_hex_rgb, rgba_color, OverlayPal, STOP_COLS};
-use crate::state::{json_f64, json_i32, json_str, json_usize, HitZone, OverlaySnapshot};
+use crate::state::{
+    has_cargo_map_plan, json_f64, json_i32, json_str, json_usize, stop_matches_current_loc,
+    HitZone, OverlaySnapshot,
+};
 use cd_core::flightnav::{
     build_nav_plan, clean_item_name, commodity_color, extract_inline_crates, fallback_crate_chips,
     fmt_num_apostrophe, infer_max_box, norm_loc_match, parse_crate_chips, parse_contract_nav,
@@ -1058,12 +1061,7 @@ impl OverlayRenderer {
                 draw,
                 hits,
             );
-            let has_cm = snap
-                .data
-                .get("cargoMap")
-                .and_then(|cm| cm.get("bays"))
-                .and_then(Value::as_array)
-                .is_some_and(|b| !b.is_empty());
+            let has_cm = has_cargo_map_plan(&snap.data);
             if has_cm && !snap.picker {
                 let glbl = t_or(lang, "ov_grid_btn3");
                 let bw = self.tw(glbl, 11.0 * k, true) + s(14.0);
@@ -1577,12 +1575,7 @@ impl OverlayRenderer {
             if show_timeline {
                 let is_qt = ph == "qt";
                 let is_flying = matches!(ph, "atmo" | "orbit" | "qt");
-                let has_cm_avail = snap
-                    .data
-                    .get("cargoMap")
-                    .and_then(|cm| cm.get("bays"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|b| !b.is_empty());
+                let has_cm_avail = has_cargo_map_plan(&snap.data);
                 let cur_node_s = if !n.cur_node.trim().is_empty() {
                     n.cur_node.trim()
                 } else if !loc_cur.is_empty() {
@@ -2365,8 +2358,11 @@ impl OverlayRenderer {
                 };
                 let here = (idx == step
                     && ph == "ground"
-                    && (snap.tel.is_none() || norm_loc_match(loc_cur, stop_nm)))
-                    || (at_dest && norm_loc_match(stop_nm, nav_leaf));
+                    && (snap.tel.is_none()
+                        || stop_matches_current_loc(snap.tel.as_ref(), loc_cur, stop_val)))
+                    || (at_dest
+                        && idx == nxt_stop_idx
+                        && norm_loc_match(stop_nm, nav_leaf));
                 let is_nxt = !here && idx == nxt_stop_idx;
 
                 let raw_moves = collect_moves(stop_val);
@@ -2959,13 +2955,9 @@ impl OverlayRenderer {
                 .tel
                 .as_ref()
                 .is_some_and(|t| !t.in_ship || t.landed == Some(true));
-            let at_start_g = stops_g
-                .and_then(|st| st.first())
-                .is_some_and(|st0| {
-                    phys_at_start
-                        && !cur_loc_g.is_empty()
-                        && norm_loc_match(cur_loc_g, json_str(st0.get("name")))
-                });
+            let at_start_g = stops_g.and_then(|st| st.first()).is_some_and(|st0| {
+                phys_at_start && stop_matches_current_loc(snap.tel.as_ref(), cur_loc_g, st0)
+            });
             let has_cargo = snap.tel.is_none() || t_idx_g > 0 || at_start_g;
             if has_cargo {
                 max_stage
@@ -6105,5 +6097,66 @@ mod tests {
         assert!(renderer.want_cargo_grid(&grid_snap, &auto_load));
         let out_grid = renderer.render(&grid_snap, &auto_load, 1.0, 1000);
         assert_valid_render(&out_grid, 388);
+    }
+
+    #[test]
+    fn empty_hold_hides_3d_button_and_cross_system_namesake_stop_does_not_match() {
+        let mut renderer = OverlayRenderer::new();
+        let auto_load = AutoLoadCache::default();
+
+        // 1. Empty cargoMap (bays present, blocks empty, used == 0) must not show 3D toggle button
+        //    and must never auto-open the 3D load plan even while landed with ramp open.
+        let (tel_empty, mut data_empty) = sample_test_data(2);
+        data_empty["cargoMap"]["blocks"] = json!([]);
+        data_empty["cargoMap"]["used"] = json!(0);
+        let snap_empty = OverlaySnapshot {
+            locked: false,
+            tel: Some(tel_empty),
+            data: data_empty,
+            ..OverlaySnapshot::default()
+        };
+        assert!(!renderer.want_cargo_grid(&snap_empty, &auto_load));
+        let out_empty = renderer.render(&snap_empty, &auto_load, 1.0, 1000);
+        assert_valid_render(&out_empty, 388);
+        assert!(
+            !out_empty.hit_zones.iter().any(|h| h.cmd == "grid_toggle"),
+            "3D toggle button must be hidden when cargoMap has no blocks and used == 0"
+        );
+
+        // 2. Cross-system namesake stop: player is at Pyro Gateway (Stanton), route starts at
+        //    Pyro Gateway (Nyx) -> stop_matches_current_loc must return false, so both Stop Card
+        //    `here` and 3D Load Plan `at_start_g` reject the wrong-system stop cleanly.
+        let tel_stanton_gw = TelemetryState {
+            in_game: true,
+            in_ship: true,
+            phase: "ground".to_string(),
+            system: "Stanton".to_string(),
+            loc: "Pyro Gateway".to_string(),
+            loc_path: vec!["Stanton System".to_string(), "Pyro Gateway".to_string()],
+            landed: Some(true),
+            ..TelemetryState::default()
+        };
+        let stop_nyx_gw = json!({
+            "name": "Pyro Gateway",
+            "place": "Nyx",
+            "sys": "Nyx",
+            "buy": [{ "item": "Gold", "qty": 32, "price": 5000 }]
+        });
+        assert!(!stop_matches_current_loc(
+            Some(&tel_stanton_gw),
+            "Pyro Gateway",
+            &stop_nyx_gw
+        ));
+        let stop_stanton_gw = json!({
+            "name": "Pyro Gateway",
+            "place": "Stanton",
+            "sys": "Stanton",
+            "buy": [{ "item": "Gold", "qty": 32, "price": 5000 }]
+        });
+        assert!(stop_matches_current_loc(
+            Some(&tel_stanton_gw),
+            "Pyro Gateway",
+            &stop_stanton_gw
+        ));
     }
 }

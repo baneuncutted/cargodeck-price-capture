@@ -16,7 +16,7 @@ use egui::{
     Modifiers, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, SystemTheme, TextEdit, Ui, Vec2,
     ViewportCommand, WindowLevel,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,6 +34,64 @@ const HOTKEY_FEEDBACK_SECS: u64 = 4;
 
 /// Reserved Win32 VKs for overlay route navigation (`Ctrl+Alt+R/N/Arrows/Enter`).
 const RESERVED_OVL_VKS: &[u32] = &[0x52, 0x4E, 0x25, 0x26, 0x27, 0x28, 0x0D];
+
+/// Physical VKs polled via read-only `GetAsyncKeyState` on Windows during hotkey recording:
+/// Numpad (`0x60..=0x6F`), ISO OEM_102 (`0xE2`), and Edit/Clipboard (`Insert`, `Delete`, `C`, `X`, `V`).
+#[cfg(any(windows, test))]
+const WINDOWS_POLLED_CAPTURE_VKS: &[u32] = &[
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+    0xE2, 0x2D, 0x2E, 0x43, 0x58, 0x56,
+];
+
+/// Tracks monotonic in-flight local commits for an editable text field so delayed controller
+/// snapshots from an earlier edit never clobber a newer local draft.
+#[derive(Debug, Default, Clone)]
+struct PendingDraftField {
+    gen: u64,
+    in_flight: VecDeque<(u64, String)>,
+}
+
+impl PendingDraftField {
+    fn latest_value(&self) -> Option<&str> {
+        self.in_flight.back().map(|(_, v)| v.as_str())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    fn record_commit(&mut self, value: String) -> u64 {
+        self.gen = self.gen.wrapping_add(1);
+        self.in_flight.push_back((self.gen, value));
+        while self.in_flight.len() > 16 {
+            self.in_flight.pop_front();
+        }
+        self.gen
+    }
+
+    fn sync(&mut self, cfg_val: &str, synced: &mut String, draft: &mut String) {
+        if cfg_val == synced.as_str() {
+            if let Some((_, front)) = self.in_flight.front() {
+                if front == cfg_val {
+                    self.in_flight.pop_front();
+                }
+            }
+            return;
+        }
+        if let Some(pos) = self.in_flight.iter().position(|(_, v)| v == cfg_val) {
+            for _ in 0..=pos {
+                self.in_flight.pop_front();
+            }
+            *synced = cfg_val.to_string();
+            return;
+        }
+        if *draft == *synced {
+            *draft = cfg_val.to_string();
+        }
+        *synced = cfg_val.to_string();
+        self.in_flight.clear();
+    }
+}
 
 const ZONE_KEYS: &[(&str, &str)] = &[
     ("mid_right", "zone_mid_right"),
@@ -398,9 +456,9 @@ pub struct CargoDeckApp {
     synced_url: String,
     synced_code: String,
     synced_tel_pass: String,
-    pending_url: Option<String>,
-    pending_code: Option<String>,
-    pending_tel_pass: Option<String>,
+    pending_url: PendingDraftField,
+    pending_code: PendingDraftField,
+    pending_tel_pass: PendingDraftField,
     tel_pass_shown: bool,
     copied_deck_until: Option<Instant>,
     copied_cli_until: Option<Instant>,
@@ -408,6 +466,7 @@ pub struct CargoDeckApp {
     recording_started_frame: bool,
     recording_ended_frame: bool,
     recording_row_rect: Option<Rect>,
+    pre_held_vks: HashSet<u32>,
     hotkey_feedback: Option<(HotkeySlot, String, bool, Instant)>,
     ovl_phase: u8,
     ovl_ship: u8,
@@ -418,6 +477,7 @@ pub struct CargoDeckApp {
     last_applied_theme: String,
     last_topmost: Option<bool>,
     last_compact: Option<bool>,
+    compact_unmax_wait_frames: u8,
     ui_shot: Option<PathBuf>,
     ui_shot_frames: u32,
     ui_shot_requested: bool,
@@ -425,11 +485,14 @@ pub struct CargoDeckApp {
 }
 
 impl CargoDeckApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         controller: AppController,
         initial_page: usize,
         start_hidden: bool,
+        init_compact: bool,
+        init_topmost: bool,
         ui_shot: Option<PathBuf>,
         instance_guard: Option<cd_platform::SingleInstanceGuard>,
     ) -> Self {
@@ -473,9 +536,9 @@ impl CargoDeckApp {
             synced_url: snap.cfg.url.clone(),
             synced_code: snap.cfg.code.clone(),
             synced_tel_pass: snap.cfg.tel_pass.clone(),
-            pending_url: None,
-            pending_code: None,
-            pending_tel_pass: None,
+            pending_url: PendingDraftField::default(),
+            pending_code: PendingDraftField::default(),
+            pending_tel_pass: PendingDraftField::default(),
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
@@ -483,6 +546,7 @@ impl CargoDeckApp {
             recording_started_frame: false,
             recording_ended_frame: false,
             recording_row_rect: None,
+            pre_held_vks: HashSet::new(),
             hotkey_feedback: None,
             ovl_phase,
             ovl_ship,
@@ -491,9 +555,10 @@ impl CargoDeckApp {
             pending_initial_hide: start_hidden,
             dwm_theme_applied,
             last_applied_theme: snap.cfg.app_theme,
-            // Seed from initial ViewportBuilder state so frame 1 never emits redundant WM resizes.
-            last_topmost: Some(snap.cfg.topmost),
-            last_compact: Some(snap.cfg.compact),
+            // Seed from actual ViewportBuilder geometry so frame 1 reconciles any TOCTOU drift.
+            last_topmost: Some(init_topmost),
+            last_compact: Some(init_compact),
+            compact_unmax_wait_frames: 0,
             ui_shot,
             ui_shot_frames: 0,
             ui_shot_requested: false,
@@ -513,6 +578,13 @@ impl CargoDeckApp {
         self.recording_slot = Some(slot);
         self.recording_started_frame = true;
         self.recording_row_rect = None;
+        self.pre_held_vks.clear();
+        #[cfg(windows)]
+        for &vk in WINDOWS_POLLED_CAPTURE_VKS {
+            if cd_platform::is_vk_currently_down(vk) {
+                self.pre_held_vks.insert(vk);
+            }
+        }
         self.hotkey_feedback = None;
         self.controller.send(UiCommand::SetCapturingKey(true));
     }
@@ -521,6 +593,7 @@ impl CargoDeckApp {
         if self.recording_slot.take().is_some() {
             self.recording_started_frame = false;
             self.recording_row_rect = None;
+            self.pre_held_vks.clear();
             self.controller.send(UiCommand::SetCapturingKey(false));
         }
     }
@@ -542,14 +615,15 @@ impl CargoDeckApp {
             return;
         }
 
-        let (events, mods, clicked_pos) = ctx.input(|i| {
+        let (events, mods, clicked_pos, is_focused) = ctx.input(|i| {
             let pos = if i.pointer.any_pressed() {
                 i.pointer.interact_pos()
             } else {
                 None
             };
-            (i.events.clone(), i.modifiers, pos)
+            (i.events.clone(), i.modifiers, pos, i.focused)
         });
+        let _ = is_focused;
 
         // Cancel cleanly when user clicks outside the active hotkey row on any subsequent frame.
         if !self.recording_started_frame {
@@ -562,20 +636,11 @@ impl CargoDeckApp {
         }
         self.recording_started_frame = false;
 
-        // On Windows, egui-winit merges Numpad 0..9/+/-/÷ into main-row keys and drops ISO `<` (0xE2).
-        // Probe physical Numpad/ISO VKs first whenever a key press arrives so real Win32 VKs bind cleanly.
+        // On Windows, egui-winit merges Numpad keys, drops Numpad * (0x6A) & ISO `<` (0xE2),
+        // and eats Ctrl+C/X/V/Insert/Delete (including empty-clipboard Ctrl+V).
+        // Edge-detect physical VKs via `pre_held_vks` while focused without requiring `Event::Key`.
         #[cfg(windows)]
         let outcome = {
-            let has_key_press = events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    Event::Key {
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    }
-                )
-            });
             let is_esc = events.iter().any(|ev| {
                 matches!(
                     ev,
@@ -588,36 +653,19 @@ impl CargoDeckApp {
             });
             if is_esc {
                 Some(CaptureOutcome::Cancelled)
-            } else if has_key_press {
-                if let Some(np_vk) = cd_platform::poll_pressed_numpad_or_iso_vk() {
-                    let (tok, disp) = match np_vk {
-                        0x60..=0x69 => {
-                            let d = np_vk - 0x60;
-                            (format!("num{d}"), format!("Num {d}"))
-                        }
-                        0x6A => ("num*".to_string(), "Num *".to_string()),
-                        0x6B => ("num+".to_string(), "Num +".to_string()),
-                        0x6D => ("num-".to_string(), "Num -".to_string()),
-                        0x6E => ("num.".to_string(), "Num .".to_string()),
-                        0x6F => ("num/".to_string(), "Num /".to_string()),
-                        0xE2 => ("<less>".to_string(), "<".to_string()),
-                        _ => (format!("vk_{np_vk:#x}"), format!("VK {np_vk:#04X}")),
-                    };
-                    Some(resolve_recorded_parts(
-                        slot,
-                        RecordedKey {
-                            vk: np_vk,
-                            linux_token: tok,
-                            display_name: disp,
-                        },
-                        mods,
-                        &snap.cfg,
-                        lang,
-                        true,
-                    ))
-                } else {
-                    capture_hotkey_from_events(slot, &events, mods, &snap.cfg, lang, true)
-                }
+            } else if let Some(polled) = capture_windows_polled_vk(
+                slot,
+                is_focused,
+                mods,
+                &snap.cfg,
+                lang,
+                &mut self.pre_held_vks,
+                cd_platform::is_vk_currently_down,
+                cd_platform::poll_pressed_numpad_or_iso_vk,
+                cd_platform::poll_pressed_clipboard_or_edit_vk,
+                cd_platform::vk_char_label,
+            ) {
+                Some(polled)
             } else {
                 capture_hotkey_from_events(slot, &events, mods, &snap.cfg, lang, true)
             }
@@ -653,6 +701,9 @@ impl CargoDeckApp {
                     ));
                 }
             }
+        } else {
+            #[cfg(windows)]
+            ctx.request_repaint_after(Duration::from_millis(25));
         }
     }
 
@@ -782,53 +833,15 @@ impl CargoDeckApp {
     }
 
     fn sync_drafts_from_cfg(&mut self, cfg: &Config) {
-        if let Some(ref pend) = self.pending_url {
-            if cfg.url == *pend {
-                self.synced_url = cfg.url.clone();
-                self.pending_url = None;
-            } else if cfg.url != self.synced_url {
-                self.draft_url = cfg.url.clone();
-                self.synced_url = cfg.url.clone();
-                self.pending_url = None;
-            }
-        } else if cfg.url != self.synced_url {
-            if self.draft_url == self.synced_url {
-                self.draft_url = cfg.url.clone();
-            }
-            self.synced_url = cfg.url.clone();
-        }
-
-        if let Some(ref pend) = self.pending_code {
-            if cfg.code == *pend {
-                self.synced_code = cfg.code.clone();
-                self.pending_code = None;
-            } else if cfg.code != self.synced_code {
-                self.draft_code = cfg.code.clone();
-                self.synced_code = cfg.code.clone();
-                self.pending_code = None;
-            }
-        } else if cfg.code != self.synced_code {
-            if self.draft_code == self.synced_code {
-                self.draft_code = cfg.code.clone();
-            }
-            self.synced_code = cfg.code.clone();
-        }
-
-        if let Some(ref pend) = self.pending_tel_pass {
-            if cfg.tel_pass == *pend {
-                self.synced_tel_pass = cfg.tel_pass.clone();
-                self.pending_tel_pass = None;
-            } else if cfg.tel_pass != self.synced_tel_pass {
-                self.draft_tel_pass = cfg.tel_pass.clone();
-                self.synced_tel_pass = cfg.tel_pass.clone();
-                self.pending_tel_pass = None;
-            }
-        } else if cfg.tel_pass != self.synced_tel_pass {
-            if self.draft_tel_pass == self.synced_tel_pass {
-                self.draft_tel_pass = cfg.tel_pass.clone();
-            }
-            self.synced_tel_pass = cfg.tel_pass.clone();
-        }
+        self.pending_url
+            .sync(&cfg.url, &mut self.synced_url, &mut self.draft_url);
+        self.pending_code
+            .sync(&cfg.code, &mut self.synced_code, &mut self.draft_code);
+        self.pending_tel_pass.sync(
+            &cfg.tel_pass,
+            &mut self.synced_tel_pass,
+            &mut self.draft_tel_pass,
+        );
     }
 
     fn sync_viewport(&mut self, ctx: &egui::Context, snap: &UiSnapshot, pal: &AppPalette) -> bool {
@@ -839,6 +852,7 @@ impl CargoDeckApp {
         }
 
         if let Some(req_page) = snap.switch_page_req {
+            self.commit_all_drafts(snap);
             self.set_page(req_page);
             self.controller.send(UiCommand::ClearSwitchPageReq);
         }
@@ -905,8 +919,23 @@ impl CargoDeckApp {
         let want_compact = snap.cfg.compact;
         if self.last_compact != Some(want_compact) {
             if want_compact {
+                if self.compact_unmax_wait_frames == 0 {
+                    self.commit_all_drafts(snap);
+                }
                 self.stop_recording();
+                let is_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
+                if is_maximized && self.compact_unmax_wait_frames < 5 {
+                    if self.compact_unmax_wait_frames == 0 {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                    }
+                    self.compact_unmax_wait_frames =
+                        self.compact_unmax_wait_frames.saturating_add(1);
+                    ctx.request_repaint();
+                    return false;
+                }
+                self.compact_unmax_wait_frames = 0;
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
                 ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
                     close: true,
                     minimized: true,
@@ -915,8 +944,8 @@ impl CargoDeckApp {
                 ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::from(COMPACT_SIZE)));
                 ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::from(COMPACT_SIZE)));
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::from(COMPACT_SIZE)));
-                ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
             } else {
+                self.compact_unmax_wait_frames = 0;
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
                 ctx.send_viewport_cmd(ViewportCommand::EnableButtons {
                     close: true,
@@ -928,6 +957,8 @@ impl CargoDeckApp {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::from(FULL_SIZE)));
             }
             self.last_compact = Some(want_compact);
+        } else {
+            self.compact_unmax_wait_frames = 0;
         }
 
         false
@@ -984,11 +1015,11 @@ impl CargoDeckApp {
         let trimmed = self.draft_tel_pass.trim().to_string();
         let baseline = self
             .pending_tel_pass
-            .as_deref()
+            .latest_value()
             .unwrap_or(&snap.cfg.tel_pass);
         if trimmed != baseline {
             self.draft_tel_pass = trimmed.clone();
-            self.pending_tel_pass = Some(trimmed.clone());
+            self.pending_tel_pass.record_commit(trimmed.clone());
             self.controller.send(UiCommand::PatchTelPass(trimmed));
             true
         } else {
@@ -998,15 +1029,17 @@ impl CargoDeckApp {
 
     fn commit_code(&mut self, snap: &UiSnapshot) -> bool {
         let clean = sanitize_pair_code(&self.draft_code);
-        let baseline = self.pending_code.as_deref().unwrap_or(&snap.cfg.code);
+        let baseline = self.pending_code.latest_value().unwrap_or(&snap.cfg.code);
         if !clean.is_empty() && !is_valid_pair_code(&clean) {
             // Keep draft aligned with persisted state so the paired badge never disagrees with the field.
             self.draft_code = baseline.to_string();
             return false;
         }
         self.draft_code = clean.clone();
-        if clean != baseline {
-            self.pending_code = Some(clean.clone());
+        let reverify_stale =
+            snap.pair_stale && is_valid_pair_code(&clean) && self.pending_code.is_empty();
+        if clean != baseline || reverify_stale {
+            self.pending_code.record_commit(clean.clone());
             self.controller.send(UiCommand::PatchCode(clean));
             true
         } else {
@@ -1016,10 +1049,10 @@ impl CargoDeckApp {
 
     fn commit_url(&mut self, snap: &UiSnapshot) -> bool {
         let clean = normalize_site_url(&self.draft_url);
-        let baseline = self.pending_url.as_deref().unwrap_or(&snap.cfg.url);
+        let baseline = self.pending_url.latest_value().unwrap_or(&snap.cfg.url);
         self.draft_url = clean.clone();
         if clean != baseline {
-            self.pending_url = Some(clean.clone());
+            self.pending_url.record_commit(clean.clone());
             self.controller.send(UiCommand::PatchUrl(clean));
             true
         } else {
@@ -1785,15 +1818,42 @@ impl CargoDeckApp {
         }
         ui.add_space(14.0);
 
-        // Zone 2: 3 equal-width Module Cards (12px gap, uniform computed inner height >= 128px).
+        // Zone 2: 3 equal-width Module Cards at >= 680px, stacked cleanly to 1 column when narrow
+        // (eliminating header/footer overlap at 840x580 across DE/EN/FR).
         let avail_w = ui.available_width().max(320.0);
         let mod_gap = 12.0;
-        let card_w = ((avail_w - 2.0 * mod_gap) / 3.0).floor().max(180.0);
-        let card3_w = (avail_w - 2.0 * mod_gap - 2.0 * card_w).max(180.0);
+        let stack_zone2 = avail_w < 680.0;
+        let card_w = if stack_zone2 {
+            avail_w
+        } else {
+            ((avail_w - 2.0 * mod_gap) / 3.0).floor().max(180.0)
+        };
+        let card3_w = if stack_zone2 {
+            avail_w
+        } else {
+            (avail_w - 2.0 * mod_gap - 2.0 * card_w).max(180.0)
+        };
         let iw1 = (card_w - 32.0).max(120.0);
         let iw3 = (card3_w - 32.0).max(120.0);
 
-        let (ovl_val_txt, ovl_meta_txt) = if snap.cfg.overlay {
+        let ovl_theme_lbl = tr(
+            lang,
+            if snap.cfg.ovl_theme == "light" {
+                "ovl_light"
+            } else {
+                "ovl_dark"
+            },
+        );
+        let (ovl_val_txt, ovl_meta_txt) = if snap.ovl_test_mode {
+            (
+                tr(lang, "ovl_test_active").to_string(),
+                format!(
+                    "{} · {}",
+                    zone_short_label(&snap.cfg.ovl_zone, lang),
+                    ovl_theme_lbl
+                ),
+            )
+        } else if snap.cfg.overlay {
             let state = tr(
                 lang,
                 if snap.ovl_locked {
@@ -1802,26 +1862,13 @@ impl CargoDeckApp {
                     "tile_ovl_free"
                 },
             );
-            let theme_lbl = tr(
-                lang,
-                if snap.cfg.ovl_theme == "light" {
-                    "ovl_light"
-                } else {
-                    "ovl_dark"
-                },
-            );
             (
                 state.to_string(),
                 format!(
                     "{} · {}",
                     zone_short_label(&snap.cfg.ovl_zone, lang),
-                    theme_lbl
+                    ovl_theme_lbl
                 ),
-            )
-        } else if snap.ovl_test_mode {
-            (
-                tr(lang, "ovl_test_on").to_string(),
-                zone_short_label(&snap.cfg.ovl_zone, lang).to_string(),
             )
         } else {
             (
@@ -1897,268 +1944,473 @@ impl CargoDeckApp {
         let header_h = ui.spacing().interact_size.y.max(22.0);
         let font_12 = FontId::proportional(12.0);
         let font_12_semi = ui_semibold(ui, 12.0);
-        let measure_card_inner_h = |val: &str, meta: &str, meta_semi: bool, iw: f32| -> f32 {
-            let vh = ui
-                .painter()
-                .layout(val.to_owned(), font_12.clone(), pal.muted, iw)
+        let font_14_semi = ui_semibold(ui, 14.0);
+        let font_11_semi = ui_semibold(ui, 11.0);
+        let measure_link_w = |ui: &Ui, lbl: &str| -> f32 {
+            ui.painter()
+                .layout_no_wrap(lbl.to_owned(), font_12_semi.clone(), pal.accent)
                 .size()
-                .y
-                .ceil();
-            let mf = if meta_semi {
-                font_12_semi.clone()
-            } else {
-                font_12.clone()
-            };
-            let mh = ui
-                .painter()
-                .layout(meta.to_owned(), mf, pal.dim, iw)
-                .size()
-                .y
-                .ceil();
-            // Header + 3x 8px spacing + wrapped val & meta + min 6px slack + 28px footer.
-            header_h + 8.0 + vh + 8.0 + mh + 8.0 + 6.0 + 28.0
+                .x
+                + 18.0
         };
-        let uniform_inner_h = 128.0_f32
-            .max(measure_card_inner_h(&ovl_val_txt, &ovl_meta_txt, false, iw1))
-            .max(measure_card_inner_h(
-                &tel_val_txt,
-                &tel_meta_txt,
-                tel_meta_good,
-                iw1,
-            ))
-            .max(measure_card_inner_h(dk_val_txt, dk_meta_txt, false, iw3))
-            .ceil();
+        let measure_pill_w = |ui: &Ui, lbl: &str| -> f32 {
+            ui.painter()
+                .layout_no_wrap(lbl.to_owned(), font_11_semi.clone(), pal.text)
+                .size()
+                .x
+                + 18.0
+        };
 
-        ui.horizontal_top(|row| {
-            row.spacing_mut().item_spacing.x = 0.0;
+        let ovl_footer_left_w = if snap.ovl_test_mode {
+            measure_vec_btn_w(ui, BtnStyle::Small, false, tr(lang, "ovl_test_off"), 0.0)
+        } else if snap.cfg.overlay {
+            let lock_lbl = tr(
+                lang,
+                if snap.ovl_locked {
+                    "ovl_lock_on"
+                } else {
+                    "ovl_lock_off"
+                },
+            );
+            measure_vec_btn_w(ui, BtnStyle::Small, false, lock_lbl, 0.0)
+        } else {
+            0.0
+        };
+        let (tel_lbl, tel_col) = tel_status_badge(snap.tel_status, pal, lang);
+        let dk_pill_lbl = tr(lang, if snap.deck_active { "tile_on" } else { "tile_off" });
+        let dk_pill_col = if snap.deck_active {
+            pal.good
+        } else {
+            pal.muted
+        };
 
-            // Card 1: Ingame Overlay.
-            row.allocate_ui_with_layout(
-                Vec2::new(card_w, 0.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    theme::card_frame(pal).show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(iw1, uniform_inner_h));
-                        ui.set_max_width(iw1);
-                        ui.spacing_mut().item_spacing.y = 8.0;
+        let ovl_footer_stack = ovl_footer_left_w > 0.0
+            && ovl_footer_left_w + 8.0 + measure_link_w(ui, tr(lang, "mod_configure")) > iw1;
+        let tel_footer_stack =
+            measure_pill_w(ui, tel_lbl) + 8.0 + measure_link_w(ui, tr(lang, "mod_setup")) > iw1;
+        let dk_footer_stack =
+            measure_pill_w(ui, dk_pill_lbl) + 8.0 + measure_link_w(ui, tr(lang, "mod_open_qr"))
+                > iw3;
 
-                        let top_y = ui.cursor().top();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "tile_ovl"))
-                                    .font(ui_semibold(ui, 14.0))
-                                    .color(pal.text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut ovl_on = snap.cfg.overlay;
-                                if theme::toggle_switch(ui, pal, &mut ovl_on).changed() {
-                                    self.controller.send(UiCommand::SetOverlayOn(ovl_on));
-                                }
-                            });
+        let ovl_hdr_stack = ui
+            .painter()
+            .layout_no_wrap(tr(lang, "tile_ovl").to_owned(), font_14_semi.clone(), pal.text)
+            .size()
+            .x
+            + 48.0
+            > iw1;
+        let tel_hdr_stack = ui
+            .painter()
+            .layout_no_wrap(tr(lang, "tile_tel").to_owned(), font_14_semi.clone(), pal.text)
+            .size()
+            .x
+            + 48.0
+            > iw1;
+        let dk_hdr_stack = ui
+            .painter()
+            .layout_no_wrap(tr(lang, "tile_deck").to_owned(), font_14_semi.clone(), pal.text)
+            .size()
+            .x
+            + 48.0
+            > iw3;
+
+        let measure_card_inner_h =
+            |val: &str, meta: &str, meta_semi: bool, iw: f32, hdr_stack: bool, ftr_stack: bool| -> f32 {
+                let vh = ui
+                    .painter()
+                    .layout(val.to_owned(), font_12.clone(), pal.muted, iw)
+                    .size()
+                    .y
+                    .ceil();
+                let mf = if meta_semi {
+                    font_12_semi.clone()
+                } else {
+                    font_12.clone()
+                };
+                let mh = ui
+                    .painter()
+                    .layout(meta.to_owned(), mf, pal.dim, iw)
+                    .size()
+                    .y
+                    .ceil();
+                let hh = if hdr_stack { header_h + 26.0 } else { header_h };
+                let fh = if ftr_stack { 54.0 } else { 28.0 };
+                hh + 8.0 + vh + 8.0 + mh + 8.0 + 6.0 + fh
+            };
+        let uniform_inner_h = if stack_zone2 {
+            0.0
+        } else {
+            128.0_f32
+                .max(measure_card_inner_h(
+                    &ovl_val_txt,
+                    &ovl_meta_txt,
+                    false,
+                    iw1,
+                    ovl_hdr_stack,
+                    ovl_footer_stack,
+                ))
+                .max(measure_card_inner_h(
+                    &tel_val_txt,
+                    &tel_meta_txt,
+                    tel_meta_good,
+                    iw1,
+                    tel_hdr_stack,
+                    tel_footer_stack,
+                ))
+                .max(measure_card_inner_h(
+                    dk_val_txt,
+                    dk_meta_txt,
+                    false,
+                    iw3,
+                    dk_hdr_stack,
+                    dk_footer_stack,
+                ))
+                .ceil()
+        };
+
+        let render_card1 = |app: &mut Self, ui: &mut Ui| {
+            theme::card_frame(pal).show(ui, |ui| {
+                ui.set_min_size(Vec2::new(iw1, uniform_inner_h));
+                ui.set_max_width(iw1);
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                let top_y = ui.cursor().top();
+                let mut ovl_on = snap.cfg.overlay;
+                if ovl_hdr_stack {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new(tr(lang, "tile_ovl"))
+                                .font(ui_semibold(ui, 14.0))
+                                .color(pal.text),
+                        );
+                        if theme::toggle_switch(ui, pal, &mut ovl_on).changed() {
+                            app.controller.send(UiCommand::SetOverlayOn(ovl_on));
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "tile_ovl"))
+                                .font(ui_semibold(ui, 14.0))
+                                .color(pal.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::toggle_switch(ui, pal, &mut ovl_on).changed() {
+                                app.controller.send(UiCommand::SetOverlayOn(ovl_on));
+                            }
                         });
+                    });
+                }
 
-                        ui.add(
-                            Label::new(RichText::new(&ovl_val_txt).size(12.0).color(pal.muted))
-                                .wrap(),
-                        );
-                        ui.add(
-                            Label::new(RichText::new(&ovl_meta_txt).size(12.0).color(pal.dim))
-                                .wrap(),
-                        );
+                ui.add(Label::new(RichText::new(&ovl_val_txt).size(12.0).color(pal.muted)).wrap());
+                ui.add(Label::new(RichText::new(&ovl_meta_txt).size(12.0).color(pal.dim)).wrap());
 
-                        let used_h = ui.cursor().top() - top_y;
-                        let pad = (uniform_inner_h - used_h - 28.0).max(4.0);
-                        ui.add_space(pad);
+                let ftr_h = if ovl_footer_stack { 54.0 } else { 28.0 };
+                if uniform_inner_h > 0.0 {
+                    let used_h = ui.cursor().top() - top_y;
+                    let pad = (uniform_inner_h - used_h - ftr_h).max(4.0);
+                    ui.add_space(pad);
+                } else {
+                    ui.add_space(4.0);
+                }
 
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(iw1, 28.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                if snap.cfg.overlay {
-                                    let lock_lbl = tr(
-                                        lang,
-                                        if snap.ovl_locked {
-                                            "ovl_lock_on"
-                                        } else {
-                                            "ovl_lock_off"
-                                        },
-                                    );
-                                    if theme::vec_button(
-                                        ui,
-                                        pal,
-                                        BtnStyle::Small,
-                                        None,
-                                        false,
-                                        lock_lbl,
-                                        Vec2::new(0.0, 28.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.controller
-                                            .send(UiCommand::SetOverlayLocked(!snap.ovl_locked));
-                                    }
-                                } else if snap.ovl_test_mode
-                                    && theme::vec_button(
-                                        ui,
-                                        pal,
-                                        BtnStyle::Small,
-                                        None,
-                                        false,
-                                        tr(lang, "ovl_test_off"),
-                                        Vec2::new(0.0, 28.0),
-                                    )
-                                    .clicked()
+                if ovl_footer_stack {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if snap.ovl_test_mode {
+                            if theme::vec_button(
+                                ui,
+                                pal,
+                                BtnStyle::Small,
+                                None,
+                                false,
+                                tr(lang, "ovl_test_off"),
+                                Vec2::new(0.0, 28.0),
+                            )
+                            .clicked()
+                            {
+                                app.controller.send(UiCommand::ToggleOverlayTest {
+                                    kind: snap.ovl_test_kind,
+                                });
+                            }
+                        } else if snap.cfg.overlay {
+                            let lock_lbl = tr(
+                                lang,
+                                if snap.ovl_locked {
+                                    "ovl_lock_on"
+                                } else {
+                                    "ovl_lock_off"
+                                },
+                            );
+                            if theme::vec_button(
+                                ui,
+                                pal,
+                                BtnStyle::Small,
+                                None,
+                                false,
+                                lock_lbl,
+                                Vec2::new(0.0, 28.0),
+                            )
+                            .clicked()
+                            {
+                                app.controller
+                                    .send(UiCommand::SetOverlayLocked(!snap.ovl_locked));
+                            }
+                        }
+                        if theme::link_button(ui, pal, tr(lang, "mod_configure"), true).clicked() {
+                            app.commit_all_drafts(snap);
+                            app.set_page(1);
+                        }
+                    });
+                } else {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(iw1, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if snap.ovl_test_mode {
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    tr(lang, "ovl_test_off"),
+                                    Vec2::new(0.0, 28.0),
+                                )
+                                .clicked()
                                 {
-                                    self.controller.send(UiCommand::ToggleOverlayTest {
+                                    app.controller.send(UiCommand::ToggleOverlayTest {
                                         kind: snap.ovl_test_kind,
                                     });
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::link_button(ui, pal, tr(lang, "mod_configure"), true)
-                                        .clicked()
-                                    {
-                                        self.commit_all_drafts(snap);
-                                        self.set_page(1);
-                                    }
-                                });
-                            },
-                        );
-                    });
-                },
-            );
-
-            row.add_space(mod_gap);
-
-            // Card 2: Telemetrie SC 5.0.
-            row.allocate_ui_with_layout(
-                Vec2::new(card_w, 0.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    theme::card_frame(pal).show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(iw1, uniform_inner_h));
-                        ui.set_max_width(iw1);
-                        ui.spacing_mut().item_spacing.y = 8.0;
-
-                        let top_y = ui.cursor().top();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "tile_tel"))
-                                    .font(ui_semibold(ui, 14.0))
-                                    .color(pal.text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut tel_on = snap.cfg.tel_on;
-                                if theme::toggle_switch(ui, pal, &mut tel_on).changed() {
-                                    self.controller.send(UiCommand::SetTelemetryOn(tel_on));
-                                }
-                            });
-                        });
-
-                        ui.add(
-                            Label::new(RichText::new(&tel_val_txt).size(12.0).color(pal.muted))
-                                .wrap(),
-                        );
-                        let meta_rt = if tel_meta_good {
-                            RichText::new(&tel_meta_txt)
-                                .font(ui_semibold(ui, 12.0))
-                                .color(pal.good)
-                        } else {
-                            RichText::new(&tel_meta_txt).size(12.0).color(pal.dim)
-                        };
-                        ui.add(Label::new(meta_rt).wrap());
-
-                        let used_h = ui.cursor().top() - top_y;
-                        let pad = (uniform_inner_h - used_h - 28.0).max(4.0);
-                        ui.add_space(pad);
-
-                        let (tel_lbl, tel_col) = tel_status_badge(snap.tel_status, pal, lang);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(iw1, 28.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                theme::pill_badge(ui, pal, tel_lbl, tel_col);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::link_button(ui, pal, tr(lang, "mod_setup"), true)
-                                        .clicked()
-                                    {
-                                        self.commit_all_drafts(snap);
-                                        self.set_page(2);
-                                    }
-                                });
-                            },
-                        );
-                    });
-                },
-            );
-
-            row.add_space(mod_gap);
-
-            // Card 3: Handy & Tablet.
-            row.allocate_ui_with_layout(
-                Vec2::new(card3_w, 0.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    theme::card_frame(pal).show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(iw3, uniform_inner_h));
-                        ui.set_max_width(iw3);
-                        ui.spacing_mut().item_spacing.y = 8.0;
-
-                        let top_y = ui.cursor().top();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr(lang, "tile_deck"))
-                                    .font(ui_semibold(ui, 14.0))
-                                    .color(pal.text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut deck_on = snap.cfg.deck_on;
-                                if theme::toggle_switch(ui, pal, &mut deck_on).changed() {
-                                    self.controller.send(UiCommand::SetDeckOn(deck_on));
-                                }
-                            });
-                        });
-
-                        ui.add(
-                            Label::new(RichText::new(dk_val_txt).size(12.0).color(pal.muted))
-                                .wrap(),
-                        );
-                        ui.add(
-                            Label::new(RichText::new(dk_meta_txt).size(12.0).color(pal.dim))
-                                .wrap(),
-                        );
-
-                        let used_h = ui.cursor().top() - top_y;
-                        let pad = (uniform_inner_h - used_h - 28.0).max(4.0);
-                        ui.add_space(pad);
-
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(iw3, 28.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                theme::pill_badge(
-                                    ui,
-                                    pal,
-                                    tr(lang, if snap.deck_active { "tile_on" } else { "tile_off" }),
-                                    if snap.deck_active {
-                                        pal.good
+                            } else if snap.cfg.overlay {
+                                let lock_lbl = tr(
+                                    lang,
+                                    if snap.ovl_locked {
+                                        "ovl_lock_on"
                                     } else {
-                                        pal.muted
+                                        "ovl_lock_off"
                                     },
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::link_button(ui, pal, tr(lang, "mod_open_qr"), true)
-                                        .clicked()
-                                    {
-                                        self.commit_all_drafts(snap);
-                                        self.set_page(3);
-                                    }
-                                });
-                            },
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    lock_lbl,
+                                    Vec2::new(0.0, 28.0),
+                                )
+                                .clicked()
+                                {
+                                    app.controller
+                                        .send(UiCommand::SetOverlayLocked(!snap.ovl_locked));
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::link_button(ui, pal, tr(lang, "mod_configure"), true)
+                                    .clicked()
+                                {
+                                    app.commit_all_drafts(snap);
+                                    app.set_page(1);
+                                }
+                            });
+                        },
+                    );
+                }
+            });
+        };
+
+        let render_card2 = |app: &mut Self, ui: &mut Ui| {
+            theme::card_frame(pal).show(ui, |ui| {
+                ui.set_min_size(Vec2::new(iw1, uniform_inner_h));
+                ui.set_max_width(iw1);
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                let top_y = ui.cursor().top();
+                let mut tel_on = snap.cfg.tel_on;
+                if tel_hdr_stack {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new(tr(lang, "tile_tel"))
+                                .font(ui_semibold(ui, 14.0))
+                                .color(pal.text),
                         );
+                        if theme::toggle_switch(ui, pal, &mut tel_on).changed() {
+                            app.controller.send(UiCommand::SetTelemetryOn(tel_on));
+                        }
                     });
-                },
-            );
-        });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "tile_tel"))
+                                .font(ui_semibold(ui, 14.0))
+                                .color(pal.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::toggle_switch(ui, pal, &mut tel_on).changed() {
+                                app.controller.send(UiCommand::SetTelemetryOn(tel_on));
+                            }
+                        });
+                    });
+                }
+
+                ui.add(Label::new(RichText::new(&tel_val_txt).size(12.0).color(pal.muted)).wrap());
+                let meta_rt = if tel_meta_good {
+                    RichText::new(&tel_meta_txt)
+                        .font(ui_semibold(ui, 12.0))
+                        .color(pal.good)
+                } else {
+                    RichText::new(&tel_meta_txt).size(12.0).color(pal.dim)
+                };
+                ui.add(Label::new(meta_rt).wrap());
+
+                let ftr_h = if tel_footer_stack { 54.0 } else { 28.0 };
+                if uniform_inner_h > 0.0 {
+                    let used_h = ui.cursor().top() - top_y;
+                    let pad = (uniform_inner_h - used_h - ftr_h).max(4.0);
+                    ui.add_space(pad);
+                } else {
+                    ui.add_space(4.0);
+                }
+
+                if tel_footer_stack {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        theme::pill_badge(ui, pal, tel_lbl, tel_col);
+                        if theme::link_button(ui, pal, tr(lang, "mod_setup"), true).clicked() {
+                            app.commit_all_drafts(snap);
+                            app.set_page(2);
+                        }
+                    });
+                } else {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(iw1, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            theme::pill_badge(ui, pal, tel_lbl, tel_col);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::link_button(ui, pal, tr(lang, "mod_setup"), true)
+                                    .clicked()
+                                {
+                                    app.commit_all_drafts(snap);
+                                    app.set_page(2);
+                                }
+                            });
+                        },
+                    );
+                }
+            });
+        };
+
+        let render_card3 = |app: &mut Self, ui: &mut Ui| {
+            theme::card_frame(pal).show(ui, |ui| {
+                ui.set_min_size(Vec2::new(iw3, uniform_inner_h));
+                ui.set_max_width(iw3);
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                let top_y = ui.cursor().top();
+                let mut deck_on = snap.cfg.deck_on;
+                if dk_hdr_stack {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new(tr(lang, "tile_deck"))
+                                .font(ui_semibold(ui, 14.0))
+                                .color(pal.text),
+                        );
+                        if theme::toggle_switch(ui, pal, &mut deck_on).changed() {
+                            app.controller.send(UiCommand::SetDeckOn(deck_on));
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, "tile_deck"))
+                                .font(ui_semibold(ui, 14.0))
+                                .color(pal.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::toggle_switch(ui, pal, &mut deck_on).changed() {
+                                app.controller.send(UiCommand::SetDeckOn(deck_on));
+                            }
+                        });
+                    });
+                }
+
+                ui.add(Label::new(RichText::new(dk_val_txt).size(12.0).color(pal.muted)).wrap());
+                ui.add(Label::new(RichText::new(dk_meta_txt).size(12.0).color(pal.dim)).wrap());
+
+                let ftr_h = if dk_footer_stack { 54.0 } else { 28.0 };
+                if uniform_inner_h > 0.0 {
+                    let used_h = ui.cursor().top() - top_y;
+                    let pad = (uniform_inner_h - used_h - ftr_h).max(4.0);
+                    ui.add_space(pad);
+                } else {
+                    ui.add_space(4.0);
+                }
+
+                if dk_footer_stack {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        theme::pill_badge(ui, pal, dk_pill_lbl, dk_pill_col);
+                        if theme::link_button(ui, pal, tr(lang, "mod_open_qr"), true).clicked() {
+                            app.commit_all_drafts(snap);
+                            app.set_page(3);
+                        }
+                    });
+                } else {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(iw3, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            theme::pill_badge(ui, pal, dk_pill_lbl, dk_pill_col);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::link_button(ui, pal, tr(lang, "mod_open_qr"), true)
+                                    .clicked()
+                                {
+                                    app.commit_all_drafts(snap);
+                                    app.set_page(3);
+                                }
+                            });
+                        },
+                    );
+                }
+            });
+        };
+
+        if stack_zone2 {
+            ui.vertical(|col| {
+                col.spacing_mut().item_spacing.y = mod_gap;
+                render_card1(self, col);
+                render_card2(self, col);
+                render_card3(self, col);
+            });
+        } else {
+            ui.horizontal_top(|row| {
+                row.spacing_mut().item_spacing.x = 0.0;
+
+                row.allocate_ui_with_layout(
+                    Vec2::new(card_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| render_card1(self, ui),
+                );
+                row.add_space(mod_gap);
+                row.allocate_ui_with_layout(
+                    Vec2::new(card_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| render_card2(self, ui),
+                );
+                row.add_space(mod_gap);
+                row.allocate_ui_with_layout(
+                    Vec2::new(card3_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| render_card3(self, ui),
+                );
+            });
+        }
 
         ui.add_space(14.0);
 
@@ -2462,8 +2714,12 @@ impl CargoDeckApp {
                                     ),
                                 ));
                             }
-                            let mut cur_mon = snap.cfg.ovl_monitor.clone();
-                            let sel_lbl = monitor_display_label(&cur_mon, &snap.monitors, lang);
+                            let mut cur_mon =
+                                find_matching_monitor(&snap.cfg.ovl_monitor, &snap.monitors)
+                                    .map(|(_, m)| m.id.clone())
+                                    .unwrap_or_else(|| "auto".to_string());
+                            let sel_lbl =
+                                monitor_display_label(&snap.cfg.ovl_monitor, &snap.monitors, lang);
                             if theme::styled_combo(
                                 ui,
                                 pal,
@@ -3549,12 +3805,33 @@ impl CargoDeckApp {
                     } else {
                         (tr(lang, "tile_off"), pal.muted)
                     };
-                    ui.horizontal(|ui| {
-                        card_title_inline(ui, pal, tr(lang, "deck_srv_card"));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let iw = ui.available_width().max(120.0);
+                    let title_txt = tr(lang, "deck_srv_card");
+                    let title_w = ui
+                        .painter()
+                        .layout_no_wrap(title_txt.to_owned(), ui_semibold(ui, 12.0), pal.muted)
+                        .size()
+                        .x;
+                    let pill_w = ui
+                        .painter()
+                        .layout_no_wrap(dk_lbl.to_owned(), ui_semibold(ui, 11.0), dk_col)
+                        .size()
+                        .x
+                        + 18.0;
+                    if title_w + 8.0 + pill_w > iw {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            card_title_inline(ui, pal, title_txt);
                             theme::pill_badge(ui, pal, dk_lbl, dk_col);
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            card_title_inline(ui, pal, title_txt);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                theme::pill_badge(ui, pal, dk_lbl, dk_col);
+                            });
+                        });
+                    }
                     ui.add_space(2.0);
 
                     let mut deck_on = snap.cfg.deck_on;
@@ -3609,55 +3886,101 @@ impl CargoDeckApp {
                         });
 
                     let deck_url_opt = snap.deck_url.as_non_empty().filter(|_| snap.deck_active);
-                    let row_w = ui.available_width().max(180.0);
-                    let half_w = ((row_w - 8.0) * 0.5).floor().max(80.0);
+                    let row_w = ui.available_width().max(140.0);
+                    let copied = self
+                        .copied_deck_until
+                        .is_some_and(|until| Instant::now() < until);
+                    let open_lbl = tr(lang, "deck_open");
+                    let cp_lbl = if copied {
+                        tr(lang, "copied")
+                    } else {
+                        tr(lang, "deck_copy")
+                    };
+                    let w_open = measure_vec_btn_w(ui, BtnStyle::Small, false, open_lbl, 80.0);
+                    let w_copy = measure_vec_btn_w(ui, BtnStyle::Small, false, cp_lbl, 80.0);
+                    let stack_btns = w_open + 8.0 + w_copy > row_w;
 
                     ui.add_enabled_ui(deck_url_opt.is_some(), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if theme::vec_button(
-                                ui,
-                                pal,
-                                BtnStyle::Small,
-                                None,
-                                false,
-                                tr(lang, "deck_open"),
-                                Vec2::new(half_w, 34.0),
-                            )
-                            .clicked()
-                            {
-                                if let Some(url) = deck_url_opt {
-                                    self.controller.send(UiCommand::OpenUrl(url.to_string()));
+                        if stack_btns {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    open_lbl,
+                                    Vec2::new(row_w, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    if let Some(url) = deck_url_opt {
+                                        self.controller.send(UiCommand::OpenUrl(url.to_string()));
+                                    }
                                 }
-                            }
-
-                            let copied = self
-                                .copied_deck_until
-                                .is_some_and(|until| Instant::now() < until);
-                            let cp_lbl = if copied {
-                                tr(lang, "copied")
-                            } else {
-                                tr(lang, "deck_copy")
-                            };
-                            if theme::vec_button(
-                                ui,
-                                pal,
-                                BtnStyle::Small,
-                                None,
-                                false,
-                                cp_lbl,
-                                Vec2::new((row_w - 8.0 - half_w).max(80.0), 34.0),
-                            )
-                            .clicked()
-                            {
-                                if let Some(url) = deck_url_opt {
-                                    ui.ctx().copy_text(url.to_string());
-                                    self.copied_deck_until = Some(
-                                        Instant::now() + Duration::from_millis(COPY_FEEDBACK_MS),
-                                    );
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    cp_lbl,
+                                    Vec2::new(row_w, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    if let Some(url) = deck_url_opt {
+                                        ui.ctx().copy_text(url.to_string());
+                                        self.copied_deck_until = Some(
+                                            Instant::now()
+                                                + Duration::from_millis(COPY_FEEDBACK_MS),
+                                        );
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        } else {
+                            let half_w = ((row_w - 8.0) * 0.5).floor().max(80.0);
+                            let left_w = half_w.max(w_open).min(row_w - 8.0 - w_copy);
+                            let right_w = (row_w - 8.0 - left_w).max(80.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    open_lbl,
+                                    Vec2::new(left_w, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    if let Some(url) = deck_url_opt {
+                                        self.controller.send(UiCommand::OpenUrl(url.to_string()));
+                                    }
+                                }
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    cp_lbl,
+                                    Vec2::new(right_w, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    if let Some(url) = deck_url_opt {
+                                        ui.ctx().copy_text(url.to_string());
+                                        self.copied_deck_until = Some(
+                                            Instant::now()
+                                                + Duration::from_millis(COPY_FEEDBACK_MS),
+                                        );
+                                    }
+                                }
+                            });
+                        }
                     });
                 });
             },
@@ -4022,9 +4345,23 @@ impl CargoDeckApp {
                                                 format!("{}  ({}x{})", m.name, m.width, m.height),
                                             ));
                                         }
-                                        let mut cur_scr = snap.cfg.screen.clone();
-                                        let sel_lbl =
-                                            screen_display_label(&cur_scr, &snap.monitors, lang);
+                                        let mut cur_scr = if snap
+                                            .cfg
+                                            .screen
+                                            .trim()
+                                            .eq_ignore_ascii_case("all")
+                                        {
+                                            "all".to_string()
+                                        } else {
+                                            find_matching_monitor(&snap.cfg.screen, &snap.monitors)
+                                                .map(|(_, m)| m.id.clone())
+                                                .unwrap_or_else(|| "auto".to_string())
+                                        };
+                                        let sel_lbl = screen_display_label(
+                                            &snap.cfg.screen,
+                                            &snap.monitors,
+                                            lang,
+                                        );
                                         if theme::styled_combo(
                                             ui,
                                             pal,
@@ -4057,11 +4394,7 @@ impl CargoDeckApp {
                         let (dot_col, txt, txt_col) = if snap.ocr_ready {
                             (pal.good, tr(lang, "engine_paddle").to_string(), pal.good)
                         } else if let Some(err) = snap.ocr_error.as_non_empty() {
-                            let detail = if err.starts_with("ONNX Runtime library not found") {
-                                tf(lang, "engine_missing", &[err])
-                            } else {
-                                tf(lang, "ocr_err", &[err])
-                            };
+                            let detail = format_ocr_error_display(lang, err);
                             (pal.bad, detail, pal.bad)
                         } else {
                             (pal.warn, tr(lang, "engine_load").to_string(), pal.muted)
@@ -4616,7 +4949,7 @@ impl CargoDeckApp {
                             pal,
                             "help_tips_col",
                             tr(lang, "tips_title"),
-                            tr(lang, "col_tips_s"),
+                            tips_collapsible_subtitle(lang, cfg!(windows)),
                             |ui| {
                                 let tips: &[(&str, &str)] = if cfg!(windows) {
                                     &[("tip1_k", "tip1"), ("tip2_k", "tip2")]
@@ -5106,48 +5439,83 @@ fn zone_short_label(zone: &str, lang: Lang) -> &'static str {
     full.split(" (").next().unwrap_or(full)
 }
 
-fn monitor_display_label(cur: &str, monitors: &[cd_platform::MonitorInfo], lang: Lang) -> String {
-    if cur == "auto" {
-        return tr(lang, "ov_mon_auto").to_string();
+/// Matches a configured monitor preference (`id`, `name`, or 0-based index, trimmed & case-insensitive)
+/// identically to `cd_platform::resolve_overlay_monitor`.
+fn find_matching_monitor<'a>(
+    pref: &str,
+    monitors: &'a [cd_platform::MonitorInfo],
+) -> Option<(usize, &'a cd_platform::MonitorInfo)> {
+    let p = pref.trim();
+    if p.is_empty() || p.eq_ignore_ascii_case("auto") {
+        return None;
     }
-    for (idx, m) in monitors.iter().enumerate() {
-        if m.id == cur {
-            return format!(
-                "Monitor {}: {} ({}\u{00d7}{})",
-                idx + 1,
-                m.name,
-                m.width,
-                m.height
-            );
-        }
+    if let Some((idx, m)) = monitors
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.id.eq_ignore_ascii_case(p) || m.name.eq_ignore_ascii_case(p))
+    {
+        return Some((idx, m));
     }
-    if let Ok(idx) = cur.trim().parse::<usize>() {
+    if let Ok(idx) = p.parse::<usize>() {
         if let Some(m) = monitors.get(idx) {
-            return format!(
-                "Monitor {}: {} ({}\u{00d7}{})",
-                idx + 1,
-                m.name,
-                m.width,
-                m.height
-            );
+            return Some((idx, m));
         }
+    }
+    None
+}
+
+fn monitor_display_label(cur: &str, monitors: &[cd_platform::MonitorInfo], lang: Lang) -> String {
+    if let Some((idx, m)) = find_matching_monitor(cur, monitors) {
+        return format!(
+            "Monitor {}: {} ({}\u{00d7}{})",
+            idx + 1,
+            m.name,
+            m.width,
+            m.height
+        );
     }
     tr(lang, "ov_mon_auto").to_string()
 }
 
 fn screen_display_label(cur: &str, monitors: &[cd_platform::MonitorInfo], lang: Lang) -> String {
-    if cur == "auto" {
-        return tr(lang, "scr_auto").to_string();
-    }
-    if cur == "all" {
+    let trimmed = cur.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
         return tr(lang, "scr_all").to_string();
     }
-    for m in monitors {
-        if m.id == cur {
-            return format!("{}  ({}x{})", m.name, m.width, m.height);
-        }
+    if let Some((_, m)) = find_matching_monitor(trimmed, monitors) {
+        return format!("{}  ({}x{})", m.name, m.width, m.height);
     }
     tr(lang, "scr_auto").to_string()
+}
+
+fn format_ocr_error_display(lang: Lang, err: &str) -> String {
+    let trimmed = err.trim();
+    if let Some(rest) = trimmed.strip_prefix("ONNX Runtime library not found") {
+        let detail = rest.trim().strip_prefix(':').unwrap_or(rest).trim();
+        if detail.is_empty() {
+            t_or(lang, "engine_missing")
+                .replace(" ({0})", "")
+                .replace("({0})", "")
+                .trim()
+                .to_string()
+        } else {
+            tf(lang, "engine_missing", &[detail])
+        }
+    } else {
+        tf(lang, "ocr_err", &[trimmed])
+    }
+}
+
+fn tips_collapsible_subtitle(lang: Lang, is_windows: bool) -> &'static str {
+    if is_windows {
+        match lang {
+            Lang::De => "Anpinnen und Stationserkennung",
+            Lang::En => "Pinning and station matching",
+            Lang::Fr => "Épinglage et reconnaissance de station",
+        }
+    } else {
+        tr(lang, "col_tips_s")
+    }
 }
 
 fn deck_safe_display_url(snap: &UiSnapshot) -> Option<&str> {
@@ -5373,21 +5741,103 @@ pub(crate) enum CaptureOutcome {
     Rejected(String),
 }
 
-fn map_umlaut_text(text: &str) -> Option<(u32, &'static str, &'static str)> {
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn capture_windows_polled_vk(
+    slot: HotkeySlot,
+    is_focused: bool,
+    mods: Modifiers,
+    cfg: &Config,
+    lang: Lang,
+    pre_held_vks: &mut HashSet<u32>,
+    is_vk_down: impl Fn(u32) -> bool,
+    poll_numpad_iso: impl Fn() -> Option<u32>,
+    poll_clip_edit: impl Fn() -> Option<u32>,
+    vk_label: impl Fn(u32) -> Option<String>,
+) -> Option<CaptureOutcome> {
+    pre_held_vks.retain(|&vk| is_vk_down(vk));
+    if !is_focused {
+        return None;
+    }
+    if let Some(np_vk) = poll_numpad_iso() {
+        if !pre_held_vks.contains(&np_vk) {
+            let (tok, disp) = match np_vk {
+                0x60..=0x69 => {
+                    let d = np_vk - 0x60;
+                    (format!("num{d}"), format!("Num {d}"))
+                }
+                0x6A => ("num*".to_string(), "Num *".to_string()),
+                0x6B => ("num+".to_string(), "Num +".to_string()),
+                0x6D => ("num-".to_string(), "Num -".to_string()),
+                0x6E => ("num.".to_string(), "Num .".to_string()),
+                0x6F => ("num/".to_string(), "Num /".to_string()),
+                0xE2 => {
+                    let lbl = vk_label(0xE2)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "<".to_string());
+                    let tok = if lbl == "<" {
+                        "<less>".to_string()
+                    } else {
+                        lbl.to_lowercase()
+                    };
+                    (tok, lbl)
+                }
+                _ => (format!("vk_{np_vk:#x}"), format!("VK {np_vk:#04X}")),
+            };
+            return Some(resolve_recorded_parts(
+                slot,
+                RecordedKey {
+                    vk: np_vk,
+                    linux_token: tok,
+                    display_name: disp,
+                },
+                mods,
+                cfg,
+                lang,
+                true,
+            ));
+        }
+    }
+    if mods.ctrl || mods.shift {
+        if let Some(ed_vk) = poll_clip_edit() {
+            if !pre_held_vks.contains(&ed_vk) {
+                let (tok, disp) = match ed_vk {
+                    0x2D => ("<insert>", "Insert"),
+                    0x2E => ("<delete>", "Delete"),
+                    0x43 => ("c", "C"),
+                    0x58 => ("x", "X"),
+                    0x56 => ("v", "V"),
+                    _ => return None,
+                };
+                return Some(resolve_recorded_parts(
+                    slot,
+                    RecordedKey {
+                        vk: ed_vk,
+                        linux_token: tok.to_string(),
+                        display_name: disp.to_string(),
+                    },
+                    mods,
+                    cfg,
+                    lang,
+                    true,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn map_umlaut_text(text: &str, is_windows: bool) -> Option<(u32, &'static str, &'static str)> {
     let mut chars = text.chars();
     let ch = chars.next()?;
     if chars.next().is_some() {
         return None;
     }
     let resolve_or_linux = |key: &str, linux_vk: u32| -> Option<u32> {
-        #[cfg(windows)]
-        {
-            let _ = linux_vk;
+        if is_windows {
             cd_platform::resolve_key_vk(key)
-        }
-        #[cfg(not(windows))]
-        {
-            Some(cd_platform::resolve_key_vk(key).unwrap_or(linux_vk))
+        } else {
+            Some(linux_vk)
         }
     };
     match ch {
@@ -5395,7 +5845,7 @@ fn map_umlaut_text(text: &str) -> Option<(u32, &'static str, &'static str)> {
         'ä' | 'Ä' => Some((resolve_or_linux("ä", 0xDE)?, "ä", "Ä")),
         'ü' | 'Ü' => Some((resolve_or_linux("ü", 0xBA)?, "ü", "Ü")),
         'ß' => Some((resolve_or_linux("ß", 0xDB)?, "ß", "ß")),
-        '<' => Some((cd_platform::resolve_key_vk("<").unwrap_or(0xE2), "<less>", "<")),
+        '<' => Some((resolve_or_linux("<", 0xE2)?, "<less>", "<")),
         _ => None,
     }
 }
@@ -5477,7 +5927,8 @@ pub(crate) fn map_egui_key(key: Key) -> Option<(u32, &'static str, &'static str)
         Key::End => (0x23, "<end>", "End"),
         Key::PageUp => (0x21, "<page_up>", "PageUp"),
         Key::PageDown => (0x22, "<page_down>", "PageDown"),
-        Key::Semicolon | Key::Colon => (0xBA, ";", ";"),
+        Key::Semicolon => (0xBA, ";", ";"),
+        Key::Colon => (0xBF, ":", ":"),
         Key::Plus => (0xBB, "<plus>", "+"),
         Key::Equals => (0xBB, "=", "="),
         Key::Comma => (0xBC, ",", ","),
@@ -5495,7 +5946,7 @@ pub(crate) fn map_egui_key(key: Key) -> Option<(u32, &'static str, &'static str)
 
 fn us_oem_key_token(key: Key) -> Option<&'static str> {
     Some(match key {
-        Key::Semicolon | Key::Colon => ";",
+        Key::Semicolon => ";",
         Key::Quote => "'",
         Key::OpenBracket => "[",
         Key::CloseBracket => "]",
@@ -5610,8 +6061,12 @@ fn canonical_combo(raw: &str) -> String {
     let mut cmd = false;
     let mut key = String::new();
     for part in parse_slice.split('+') {
-        let tok = part
-            .trim()
+        let p = part.trim();
+        if p == "<" {
+            key = "less".to_string();
+            continue;
+        }
+        let tok = p
             .trim_matches(|c| c == '<' || c == '>')
             .to_lowercase();
         if tok.is_empty() {
@@ -5848,7 +6303,7 @@ where
     // Prioritize umlaut text events (e.g. DE keyboard `ö` emits Text("ö") alongside Key::Semicolon).
     for ev in events {
         if let Event::Text(text) = ev {
-            if let Some((vk, linux_token, display_name)) = map_umlaut_text(text) {
+            if let Some((vk, linux_token, display_name)) = map_umlaut_text(text, is_windows) {
                 return Some(resolve_recorded_parts(
                     slot,
                     RecordedKey {
@@ -5901,34 +6356,50 @@ where
         } = ev
         {
             // egui-winit suppresses Event::Text while Ctrl/Cmd is held; resolve physical US OEM keys via OS layout.
+            // On Linux, skip OEM remapping when winit already resolved a distinct active-layout logical key
+            // (`physical_key.is_some()` and `*key != phys`), and never remap `/` -> `-` when `*key == Key::Slash`
+            // so `Ctrl + Numpad /` stays `/` on DE/AT/CH keyboards.
             let phys = physical_key.unwrap_or(*key);
-            if let Some(us_tok) = us_oem_key_token(phys) {
-                if let Some((os_tok, os_vk)) = oem_resolver(us_tok, lang.code()) {
-                    let default_vk = map_egui_key(phys).map(|(vk, _, _)| vk).unwrap_or(0);
-                    let (linux_token, display_name, fallback_vk) =
-                        format_oem_token(&os_tok, default_vk);
-                    let resolved_vk = if os_vk != 0 {
-                        os_vk
-                    } else {
-                        cd_platform::resolve_key_vk(&os_tok).unwrap_or(fallback_vk)
-                    };
-                    return Some(resolve_recorded_parts(
-                        slot,
-                        RecordedKey {
-                            vk: resolved_vk,
-                            linux_token,
-                            display_name,
-                        },
-                        *modifiers,
-                        cfg,
-                        lang,
-                        is_windows,
-                    ));
+            let allow_oem_remap = is_windows || physical_key.is_none() || *key == phys;
+            if allow_oem_remap {
+                if let Some(us_tok) = us_oem_key_token(phys) {
+                    if let Some((os_tok, os_vk)) = oem_resolver(us_tok, lang.code()) {
+                        let skip_slash_to_minus =
+                            !is_windows && *key == Key::Slash && us_tok == "/" && os_tok == "-";
+                        if !skip_slash_to_minus {
+                            let default_vk = map_egui_key(phys).map(|(vk, _, _)| vk).unwrap_or(0);
+                            let (linux_token, display_name, fallback_vk) =
+                                format_oem_token(&os_tok, default_vk);
+                            let resolved_vk = if os_vk != 0 {
+                                os_vk
+                            } else if is_windows {
+                                cd_platform::resolve_key_vk(&os_tok).unwrap_or(fallback_vk)
+                            } else {
+                                fallback_vk
+                            };
+                            return Some(resolve_recorded_parts(
+                                slot,
+                                RecordedKey {
+                                    vk: resolved_vk,
+                                    linux_token,
+                                    display_name,
+                                },
+                                *modifiers,
+                                cfg,
+                                lang,
+                                is_windows,
+                            ));
+                        }
+                    }
                 }
             }
 
             if let Some((vk, linux_token, display_name)) = map_egui_key(*key) {
-                let resolved_vk = cd_platform::resolve_key_vk(linux_token).unwrap_or(vk);
+                let resolved_vk = if is_windows {
+                    cd_platform::resolve_key_vk(linux_token).unwrap_or(vk)
+                } else {
+                    vk
+                };
                 return Some(resolve_recorded_parts(
                     slot,
                     RecordedKey {
@@ -6487,9 +6958,9 @@ mod tests {
             synced_url: cfg.url.clone(),
             synced_code: cfg.code.clone(),
             synced_tel_pass: String::new(),
-            pending_url: None,
-            pending_code: None,
-            pending_tel_pass: None,
+            pending_url: PendingDraftField::default(),
+            pending_code: PendingDraftField::default(),
+            pending_tel_pass: PendingDraftField::default(),
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
@@ -6497,6 +6968,7 @@ mod tests {
             recording_started_frame: false,
             recording_ended_frame: false,
             recording_row_rect: None,
+            pre_held_vks: HashSet::new(),
             hotkey_feedback: None,
             ovl_phase: 0,
             ovl_ship: 0,
@@ -6507,6 +6979,7 @@ mod tests {
             last_applied_theme: cfg.app_theme.clone(),
             last_topmost: Some(cfg.topmost),
             last_compact: Some(cfg.compact),
+            compact_unmax_wait_frames: 0,
             ui_shot: None,
             ui_shot_frames: 0,
             ui_shot_requested: false,
@@ -6526,6 +6999,15 @@ mod tests {
         app.draft_code = "ABCD".to_string();
         assert!(!app.commit_code(&snap1));
         assert_eq!(app.draft_code, "ABCDEF234567");
+
+        // Re-submitting the SAME valid code while `pair_stale == true` re-triggers PatchCode.
+        app.sync_drafts_from_cfg(&snap1.cfg);
+        let mut stale_snap = snap1.clone();
+        stale_snap.pair_stale = true;
+        assert!(
+            app.commit_code(&stale_snap),
+            "re-submitting valid code while pair_stale must re-verify"
+        );
 
         app.controller.shutdown();
     }
@@ -6553,9 +7035,9 @@ mod tests {
             synced_url: cfg.url.clone(),
             synced_code: cfg.code.clone(),
             synced_tel_pass: String::new(),
-            pending_url: None,
-            pending_code: None,
-            pending_tel_pass: None,
+            pending_url: PendingDraftField::default(),
+            pending_code: PendingDraftField::default(),
+            pending_tel_pass: PendingDraftField::default(),
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
@@ -6563,6 +7045,7 @@ mod tests {
             recording_started_frame: false,
             recording_ended_frame: false,
             recording_row_rect: None,
+            pre_held_vks: HashSet::new(),
             hotkey_feedback: None,
             ovl_phase: 0,
             ovl_ship: 0,
@@ -6573,6 +7056,7 @@ mod tests {
             last_applied_theme: cfg.app_theme.clone(),
             last_topmost: Some(cfg.topmost),
             last_compact: Some(cfg.compact),
+            compact_unmax_wait_frames: 0,
             ui_shot: None,
             ui_shot_frames: 0,
             ui_shot_requested: false,
@@ -6695,12 +7179,27 @@ mod tests {
 
     #[test]
     fn headless_egui_renders_all_six_pages_and_compact_in_both_themes_and_languages() {
+        // 10-second deadlock watchdog protecting against nested egui RwLock regressions.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_w = std::sync::Arc::clone(&done);
+        let watchdog = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !done_w.load(std::sync::atomic::Ordering::Acquire) {
+                if start.elapsed() >= Duration::from_secs(10) {
+                    eprintln!("WATCHDOG: headless egui render test deadlocked (>10s) — aborting!");
+                    std::process::abort();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+
         let mut cfg = Config {
             code: "CARGODECK234".to_string(),
             overlay: true,
             tel_on: true,
             deck_on: true,
             deck_lan: true,
+            gamelog: true,
             ..Config::default()
         };
         cfg.normalize();
@@ -6719,9 +7218,9 @@ mod tests {
             synced_url: cfg.url.clone(),
             synced_code: cfg.code.clone(),
             synced_tel_pass: String::new(),
-            pending_url: None,
-            pending_code: None,
-            pending_tel_pass: None,
+            pending_url: PendingDraftField::default(),
+            pending_code: PendingDraftField::default(),
+            pending_tel_pass: PendingDraftField::default(),
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
@@ -6729,6 +7228,7 @@ mod tests {
             recording_started_frame: false,
             recording_ended_frame: false,
             recording_row_rect: None,
+            pre_held_vks: HashSet::new(),
             hotkey_feedback: None,
             ovl_phase: 2,
             ovl_ship: 1,
@@ -6739,13 +7239,41 @@ mod tests {
             last_applied_theme: cfg.app_theme.clone(),
             last_topmost: Some(cfg.topmost),
             last_compact: Some(cfg.compact),
+            compact_unmax_wait_frames: 0,
             ui_shot: None,
             ui_shot_frames: 0,
             ui_shot_requested: false,
             ui_shot_saved: false,
         };
 
+        let monitors = vec![
+            cd_platform::MonitorInfo {
+                id: "DP-1".to_string(),
+                name: "Primary Ultrawide".to_string(),
+                x: 0,
+                y: 0,
+                width: 3440,
+                height: 1440,
+                scale: 1.0,
+                primary: true,
+                ..cd_platform::MonitorInfo::default()
+            },
+            cd_platform::MonitorInfo {
+                id: "HDMI-1".to_string(),
+                name: "Side Panel".to_string(),
+                x: 3440,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                primary: false,
+                ..cd_platform::MonitorInfo::default()
+            },
+        ];
+
         let mut snap = app.controller.snapshot();
+        snap.running = true;
+        snap.status = ScannerStatus::Live;
         snap.show_news = true;
         snap.news_forced = true;
         snap.update_err = true;
@@ -6753,6 +7281,14 @@ mod tests {
         snap.is_wayland = true;
         snap.is_gamescope = true;
         snap.pending_count = 2;
+        snap.monitors = monitors.clone();
+        snap.log_lines = vec![
+            "15:54:01  Everus Harbor · 12 Preise gesendet".to_string(),
+            "15:53:40  Game.log gefunden".to_string(),
+        ];
+        snap.hotkey_status = "Global Shortcuts (Strg + F9)".to_string();
+        snap.gamelog_path = Some("/games/StarCitizen/LIVE/Game.log".to_string());
+        snap.ovl_locked = true;
         snap.deck_active = true;
         snap.deck_port = 31234;
         snap.deck_url = Some("http://192.168.1.42:31234/#t=demo".to_string());
@@ -6836,6 +7372,518 @@ mod tests {
             }
         }
 
+        // Exercise all error/stale/test-mode/custom/busy/packaged/recording_slot branches.
+        let pal = AppPalette::dark();
+        theme::apply_egui_style(&ctx, &pal);
+        let mut edge_snap = snap.clone();
+        edge_snap.ocr_ready = false;
+        edge_snap.ocr_error = Some("ONNX Runtime library not found: libonnxruntime.so".to_string());
+        edge_snap.pair_stale = true;
+        edge_snap.running = false;
+        edge_snap.status = ScannerStatus::Warn;
+        edge_snap.ovl_test_mode = true;
+        edge_snap.ovl_locked = false;
+        edge_snap.cfg.ovl_zone = "custom".to_string();
+        edge_snap.cfg.ovl_x = Some(40);
+        edge_snap.cfg.ovl_y = Some(60);
+        edge_snap.cfg.ovl_monitor = "DP-1".to_string();
+        edge_snap.tel_diag_busy = true;
+        edge_snap.shot_busy = true;
+        edge_snap.last_shot_msg = Some((false, "Capture failed".to_string()));
+        edge_snap.update_checking = true;
+        edge_snap.update_downloading = false;
+        edge_snap.is_packaged = false;
+
+        for kind in 0..=4u8 {
+            edge_snap.ovl_test_kind = kind;
+            for pg in 0..=5 {
+                app.page = pg;
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::from(MIN_FULL_SIZE),
+                        )),
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| app.render_full(ctx, &edge_snap, &pal, Lang::De),
+                );
+                assert!(!out.shapes.is_empty());
+            }
+        }
+
+        // Also exercise `ocr_error: None` loading state, `update_downloading: true`, and `is_packaged: true`.
+        edge_snap.ocr_error = None;
+        edge_snap.update_checking = false;
+        edge_snap.update_downloading = true;
+        edge_snap.is_packaged = true;
+        for pg in [0, 4, 5] {
+            app.page = pg;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::from(FULL_SIZE),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| app.render_full(ctx, &edge_snap, &pal, Lang::En),
+            );
+            assert!(!out.shapes.is_empty());
+        }
+
+        // Exercise every `recording_slot` across pages 1 and 4.
+        for slot in [
+            HotkeySlot::Scan,
+            HotkeySlot::Auto,
+            HotkeySlot::Overlay,
+            HotkeySlot::Lock,
+            HotkeySlot::Peek,
+        ] {
+            app.recording_slot = Some(slot);
+            app.page = if is_overlay_slot(slot) { 1 } else { 4 };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::from(MIN_FULL_SIZE),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ctx| app.render_full(ctx, &edge_snap, &pal, Lang::Fr),
+            );
+            assert!(!out.shapes.is_empty());
+        }
+        app.recording_slot = None;
+
         app.controller.shutdown();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let _ = watchdog.join();
+    }
+
+    /// Scans Rust source code (ignoring comments and string literals) and returns line numbers
+    /// where a `.fonts(|` closure nests another `.fonts(`, `fonts_mut(`, `ui_semibold(`,
+    /// `ui_mono_semibold(`, `resolve_medium(`, `resolve_semibold(`, `resolve_bold(`,
+    /// `resolve_mono_semibold(`, or `.painter().layout` call (preventing egui `RwLock` deadlocks).
+    fn find_nested_fonts_lock_lines(src: &str) -> Vec<(usize, String)> {
+        let bytes = src.as_bytes();
+        let mut clean = String::with_capacity(src.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Line comment
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    clean.push(' ');
+                    i += 1;
+                }
+                continue;
+            }
+            // Block comment
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                clean.push_str("  ");
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        clean.push_str("  ");
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        clean.push_str("  ");
+                        i += 2;
+                    } else if bytes[i] == b'\n' {
+                        clean.push('\n');
+                        i += 1;
+                    } else {
+                        clean.push(' ');
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // Raw string literal r#*"..."#*
+            if bytes[i] == b'r' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let hashes = j - (i + 1);
+                    let prev_ident = i > 0
+                        && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    if !prev_ident {
+                        while i <= j {
+                            clean.push(' ');
+                            i += 1;
+                        }
+                        while i < bytes.len() {
+                            if bytes[i] == b'"' {
+                                let mut k = 0usize;
+                                while k < hashes && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
+                                    k += 1;
+                                }
+                                if k == hashes {
+                                    for _ in 0..=hashes {
+                                        clean.push(' ');
+                                        i += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                            if bytes[i] == b'\n' {
+                                clean.push('\n');
+                            } else {
+                                clean.push(' ');
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            // Normal string literal
+            if bytes[i] == b'"' {
+                clean.push(' ');
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        clean.push(' ');
+                        clean.push(if bytes[i + 1] == b'\n' { '\n' } else { ' ' });
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        clean.push(' ');
+                        i += 1;
+                        break;
+                    } else {
+                        clean.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // Char literal
+            if bytes[i] == b'\'' {
+                let mut j = i + 1;
+                if j < bytes.len() && bytes[j] == b'\\' {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    while i <= j {
+                        clean.push(' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            let ch = src[i..].chars().next().unwrap();
+            clean.push(ch);
+            i += ch.len_utf8();
+        }
+
+        const FORBIDDEN_INNER: &[&str] = &[
+            ".fonts(",
+            ".fonts_mut(",
+            "ui_semibold(",
+            "ui_mono_semibold(",
+            "resolve_medium(",
+            "resolve_semibold(",
+            "resolve_bold(",
+            "resolve_mono_semibold(",
+            ".painter().layout",
+        ];
+
+        let mut violations = Vec::new();
+        let mut search_from = 0usize;
+        while let Some(rel) = clean[search_from..].find(".fonts(|") {
+            let start = search_from + rel;
+            let open_paren = start + ".fonts".len();
+            let mut depth = 0usize;
+            let mut end = clean.len();
+            for (offset, ch) in clean[open_paren..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = open_paren + offset;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let inner = &clean[open_paren + 1..end];
+            for pat in FORBIDDEN_INNER {
+                if let Some(hit) = inner.find(pat) {
+                    let abs_pos = open_paren + 1 + hit;
+                    let line = clean[..abs_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+                    violations.push((line, (*pat).to_string()));
+                }
+            }
+            search_from = open_paren + 1;
+        }
+        violations
+    }
+
+    #[test]
+    fn no_nested_fonts_lock_in_ui_and_theme_sources() {
+        // Self-test proves scanner catches nested font-lock calls inside `.fonts(|`.
+        let bad_sample = "fn f(ui: &Ui) { ui.fonts(|f| { let ft = ui_semibold(ui, 12.0); ui.fonts(|g| g.families()); }); }";
+        let sample_hits = find_nested_fonts_lock_lines(bad_sample);
+        assert!(
+            sample_hits.len() >= 2,
+            "scanner must detect nested ui_semibold and .fonts( calls: {sample_hits:?}"
+        );
+
+        let ui_hits = find_nested_fonts_lock_lines(include_str!("ui.rs"));
+        assert!(
+            ui_hits.is_empty(),
+            "nested egui fonts RwLock calls found in ui.rs: {ui_hits:?}"
+        );
+        let theme_hits = find_nested_fonts_lock_lines(include_str!("theme.rs"));
+        assert!(
+            theme_hits.is_empty(),
+            "nested egui fonts RwLock calls found in theme.rs: {theme_hits:?}"
+        );
+    }
+
+    #[test]
+    fn hotkey_capture_handles_colon_slash_iso_less_and_windows_polled_vks() {
+        let mut cfg = Config {
+            scan_key: "<ctrl>+<f9>".to_string(),
+            ovl_key: "<ctrl>+<alt>+o".to_string(),
+            lock_key: "<ctrl>+<alt>+l".to_string(),
+            peek_key: "<f8>".to_string(),
+            ..Config::default()
+        };
+        cfg.normalize();
+
+        // `canonical_combo` handles raw `<` identically to `<less>`.
+        assert_eq!(canonical_combo("<ctrl>+<"), "ctrl+less");
+        assert_eq!(canonical_combo("<ctrl>+<less>"), "ctrl+less");
+        assert_eq!(canonical_combo("<"), "less");
+
+        // `Key::Colon` maps to (0xBF, ":", ":") distinct from `Key::Semicolon`.
+        assert_eq!(map_egui_key(Key::Colon), Some((0xBF, ":", ":")));
+        assert_eq!(map_egui_key(Key::Semicolon), Some((0xBA, ";", ";")));
+
+        // Linux: when winit already resolved `key != physical_key`, preserve `key` instead of OEM remap.
+        let ctrl_mod = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let de_oem = |us_tok: &str, _lang: &str| -> Option<(String, u32)> {
+            match us_tok {
+                ";" => Some(("ö".to_string(), 0)),
+                "/" => Some(("-".to_string(), 0)),
+                _ => None,
+            }
+        };
+        let azerty_colon = vec![Event::Key {
+            key: Key::Colon,
+            physical_key: Some(Key::Semicolon),
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_mod,
+        }];
+        assert_eq!(
+            capture_hotkey_from_events_with_oem(
+                HotkeySlot::Scan,
+                &azerty_colon,
+                ctrl_mod,
+                &cfg,
+                Lang::Fr,
+                false,
+                de_oem,
+            ),
+            Some(CaptureOutcome::Bound {
+                combo: "<ctrl>+:".to_string(),
+                vk: 0xBF,
+                pretty: "Ctrl + :".to_string(),
+            })
+        );
+
+        // Linux: `Ctrl + Key::Slash` (e.g. Numpad `/`) must stay `/` instead of remapping to `-`.
+        let ctrl_slash = vec![Event::Key {
+            key: Key::Slash,
+            physical_key: Some(Key::Slash),
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_mod,
+        }];
+        assert_eq!(
+            capture_hotkey_from_events_with_oem(
+                HotkeySlot::Scan,
+                &ctrl_slash,
+                ctrl_mod,
+                &cfg,
+                Lang::De,
+                false,
+                de_oem,
+            ),
+            Some(CaptureOutcome::Bound {
+                combo: "<ctrl>+/".to_string(),
+                vk: 0xBF,
+                pretty: "Strg + /".to_string(),
+            })
+        );
+
+        // Windows polled VK edge-detection: pre-held key suppressed until released; Numpad *, 0xE2, Ctrl+Insert work.
+        for required_vk in [0x60u32, 0x6A, 0x6F, 0xE2, 0x2D, 0x2E, 0x43, 0x58, 0x56] {
+            assert!(WINDOWS_POLLED_CAPTURE_VKS.contains(&required_vk));
+        }
+        let mut pre_held = HashSet::from([0x6Au32]);
+        assert_eq!(
+            capture_windows_polled_vk(
+                HotkeySlot::Scan,
+                true,
+                Modifiers::NONE,
+                &cfg,
+                Lang::De,
+                &mut pre_held,
+                |vk| vk == 0x6A,
+                || Some(0x6A),
+                || None,
+                |_| None,
+            ),
+            None,
+            "pre-held Numpad * must not misfire"
+        );
+        // Once released and pressed anew, Numpad * binds cleanly without Event::Key.
+        assert_eq!(
+            capture_windows_polled_vk(
+                HotkeySlot::Scan,
+                true,
+                Modifiers::NONE,
+                &cfg,
+                Lang::De,
+                &mut pre_held,
+                |_| false,
+                || None,
+                || None,
+                |_| None,
+            ),
+            None
+        );
+        assert!(pre_held.is_empty());
+        assert!(matches!(
+            capture_windows_polled_vk(
+                HotkeySlot::Scan,
+                true,
+                Modifiers::NONE,
+                &cfg,
+                Lang::De,
+                &mut pre_held,
+                |vk| vk == 0x6A,
+                || Some(0x6A),
+                || None,
+                |_| None,
+            ),
+            Some(CaptureOutcome::Bound { vk: 0x6A, .. })
+        ));
+        // 0xE2 uses vk_char_label with `<` fallback.
+        assert!(matches!(
+            capture_windows_polled_vk(
+                HotkeySlot::Scan,
+                true,
+                ctrl_mod,
+                &cfg,
+                Lang::De,
+                &mut pre_held,
+                |vk| vk == 0xE2,
+                || Some(0xE2),
+                || None,
+                |_| None,
+            ),
+            Some(CaptureOutcome::Bound { vk: 0xE2, ref combo, .. }) if combo == "<"
+        ));
+        // Focused Ctrl+Insert binds VK 0x2D cleanly instead of clipboard letter.
+        assert!(matches!(
+            capture_windows_polled_vk(
+                HotkeySlot::Scan,
+                true,
+                ctrl_mod,
+                &cfg,
+                Lang::En,
+                &mut pre_held,
+                |vk| vk == 0x2D,
+                || None,
+                || Some(0x2D),
+                |_| None,
+            ),
+            Some(CaptureOutcome::Bound { vk: 0x2D, .. })
+        ));
+    }
+
+    #[test]
+    fn pending_draft_field_preserves_newer_draft_across_overlapping_commits() {
+        let mut field = PendingDraftField::default();
+        let mut synced = "https://a.com".to_string();
+        field.record_commit("https://b.com".to_string());
+
+        // User edits again to `c.com` before `b.com` echoes back from Tokio.
+        let mut draft = "https://c.com".to_string();
+        field.record_commit("https://c.com".to_string());
+
+        // Delayed snapshot for `b.com` must NOT clobber `draft` (`c.com`).
+        field.sync("https://b.com", &mut synced, &mut draft);
+        assert_eq!(synced, "https://b.com");
+        assert_eq!(draft, "https://c.com");
+        assert!(!field.is_empty());
+
+        // Final snapshot for `c.com` completes cleanly.
+        field.sync("https://c.com", &mut synced, &mut draft);
+        assert_eq!(synced, "https://c.com");
+        assert_eq!(draft, "https://c.com");
+        assert!(field.is_empty());
+    }
+
+    #[test]
+    fn monitor_matching_ocr_error_and_windows_tips_subtitle() {
+        let monitors = vec![
+            cd_platform::MonitorInfo {
+                id: "DP-1".to_string(),
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale: 1.0,
+                primary: true,
+                ..cd_platform::MonitorInfo::default()
+            },
+            cd_platform::MonitorInfo {
+                id: "HDMI-2".to_string(),
+                name: "Side".to_string(),
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                primary: false,
+                ..cd_platform::MonitorInfo::default()
+            },
+        ];
+        assert_eq!(find_matching_monitor(" dp-1 ", &monitors).map(|(i, _)| i), Some(0));
+        assert_eq!(find_matching_monitor("side", &monitors).map(|(i, _)| i), Some(1));
+        assert_eq!(find_matching_monitor("1", &monitors).map(|(i, _)| i), Some(1));
+        assert!(monitor_display_label("side", &monitors, Lang::De).contains("Monitor 2: Side"));
+        assert!(screen_display_label(" 1 ", &monitors, Lang::En).contains("Side"));
+
+        assert_eq!(
+            format_ocr_error_display(Lang::De, "ONNX Runtime library not found"),
+            "ONNX Runtime nicht gefunden"
+        );
+        assert_eq!(
+            format_ocr_error_display(Lang::En, "ONNX Runtime library not found: libonnxruntime.so"),
+            "ONNX Runtime not found (libonnxruntime.so)"
+        );
+        assert!(!tips_collapsible_subtitle(Lang::De, true).contains("Wayland"));
+        assert!(!tips_collapsible_subtitle(Lang::En, true).contains("Wayland"));
+        assert!(!tips_collapsible_subtitle(Lang::Fr, true).contains("Wayland"));
+        assert!(tips_collapsible_subtitle(Lang::De, false).contains("Wayland"));
     }
 }

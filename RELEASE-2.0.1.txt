@@ -1,8 +1,8 @@
 ## Deutsch
-- Wichtiger ONNX Runtime Fix für Windows 10 und 11: behebt den Fehler `graph_optimization_level is not valid` beim Scannen von Handelsterminals
+- Wichtiger ONNX Runtime Fix für Windows 10 und 11: behebt `graph_optimization_level is not valid` beim Scannen von Handelsterminals
 - Verbesserte OCR Preisbereinigung, stabilere Erkennung dunkler Pyro und HDR Terminals sowie verlässlicher Windows Capture Fallback
-- Korrigierter 3D Frachtraum Ladeplan für Hull A und Hull B Spindelarme, Schiffe mit mehreren Ebenen und Caterpillar Ladebuchten mit Trennwänden
-- Beenden aus dem versteckten Tray und Selbstupdate unter Windows und Linux Wayland ohne Hänger sowie zuverlässigere Tastenkürzel und Offline Scan Warteschlange
+- Korrigierter 3D Frachtraum Ladeplan für Hull A und B Spindelarme, Schiffe mit mehreren Ebenen und Caterpillar Ladebuchten mit Trennwänden
+- Beenden aus dem Tray und Selbstupdate unter Windows und Linux Wayland ohne Hänger sowie stabilere Tastenkürzel und Offline Warteschlange
 
 ## English
 - Critical ONNX Runtime fix for Windows 10 and 11 eliminating the `graph_optimization_level is not valid` error during terminal scans
@@ -11,7 +11,7 @@
 - Fixed hidden tray quit and self update hangs on Windows and Linux Wayland, plus improved hotkeys and offline scan queue reliability
 
 ## Français
-- Correctif critique ONNX Runtime pour Windows 10 et 11 supprimant l'erreur `graph_optimization_level is not valid` lors des scans de terminaux
+- Correctif critique ONNX Runtime pour Windows 10 et 11 corrigeant `graph_optimization_level is not valid` lors des scans de terminaux
 - Normalisation OCR des prix renforcée, meilleure prise en charge des terminaux sombres Pyro et HDR et capture écran de secours sous Windows
 - Plan de soute 3D corrigé pour les bras des Hull A et Hull B, les vaisseaux à plusieurs niveaux et les cloisons des soutes du Caterpillar
-- Fermeture depuis la zone de notification et mise à jour automatique sans blocage sous Windows et Linux Wayland, avec raccourcis et file hors ligne fiabilisés
+- Fermeture depuis la zone de notification et mise à jour sans blocage sous Windows et Wayland, raccourcis et file hors ligne fiabilisés

@@ -396,6 +396,7 @@ static TABLE: &[(&str, (&str, &str, &str))] = &[
     ("ovl_prev_off", ("Overlay ist ausgeschaltet", "Overlay is turned off", "Overlay désactivé")),
     ("ovl_prot_card", ("Schutz & Modi", "Protection & Modes", "Protections & Modes")),
     ("ovl_show_pw", ("Zeigen", "Show", "Voir")),
+    ("ovl_test_active", ("Test Overlay aktiv", "Test overlay active", "Test overlay actif")),
     ("ovl_test_hint", ("Zeigt das echte Ingame Overlay 1:1 mit Beispieldaten direkt auf deinem Monitor.", "Shows the real 1:1 ingame overlay with sample data right on your screen.", "Affiche le vrai overlay 1:1 avec des données d'exemple sur ton écran.")),
     ("ovl_test_off", ("Test beenden", "Stop test", "Arrêter le test")),
     ("ovl_test_on", ("Echtes Overlay testen", "Test real overlay", "Tester le vrai overlay")),
@@ -483,6 +484,7 @@ static TABLE: &[(&str, (&str, &str, &str))] = &[
     ("seconds", ("Sek.", "sec", "s")),
     ("send_fail", ("Senden fehlgeschlagen ({0})", "Sending failed ({0})", "Échec de l'envoi ({0})")),
     ("send_fail_n", ("Senden fehlgeschlagen, ist die Adresse richtig?", "Sending failed, is the address correct?", "Échec de l'envoi, l'adresse est-elle correcte\u{00A0}?")),
+    ("sending", ("Wird gesendet…", "Sending…", "Envoi…")),
     ("sent_look", ("{n} Preise erkannt{st}, schau auf die Seite", "{n} prices recognized{st}, check the website", "{n} prix reconnus{st}, vérifie sur le site")),
     ("sent_ok", ("{n} Preise erkannt{st}", "{n} prices recognized{st}", "{n} prix reconnus{st}")),
     ("shot", ("Aufnahme und Bildschirm", "Capture and display", "Capture et écran")),
@@ -642,5 +644,14 @@ mod tests {
             "Échec de l'envoi, l'adresse est-elle correcte\u{00A0}?"
         );
         assert!(!t(Lang::Fr, "send_fail_n").contains("u00A0"));
+
+        assert_eq!(t(Lang::De, "sending"), "Wird gesendet…");
+        assert_eq!(t(Lang::En, "sending"), "Sending…");
+        assert_eq!(t(Lang::Fr, "sending"), "Envoi…");
+
+        assert_eq!(t(Lang::De, "ovl_test_active"), "Test Overlay aktiv");
+        assert_eq!(t(Lang::En, "ovl_test_active"), "Test overlay active");
+        assert_eq!(t(Lang::Fr, "ovl_test_active"), "Test overlay actif");
+        assert!(!t(Lang::De, "ovl_test_active").contains('-'));
     }
 }

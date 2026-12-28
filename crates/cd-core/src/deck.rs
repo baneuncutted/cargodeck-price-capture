@@ -16,7 +16,8 @@ use tokio::sync::{watch, Semaphore};
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_CONN_PER_IP: usize = 6;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(3);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024;
 
@@ -634,10 +635,29 @@ async fn handle_client(mut stream: TcpStream, shared: &ServerShared) {
         if have > 0 {
             body_buf[..have].copy_from_slice(&buf[body_start..body_start + have]);
         }
-        while have < content_len {
-            match stream.read(&mut body_buf[have..]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => have += n,
+        if have < content_len {
+            let read_body = async {
+                while have < content_len {
+                    match stream.read(&mut body_buf[have..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => have += n,
+                    }
+                }
+            };
+            if tokio::time::timeout(BODY_READ_TIMEOUT, read_body)
+                .await
+                .is_err()
+            {
+                let _ = write_resp(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    "application/json",
+                    br#"{"error":"body timeout"}"#,
+                    "no-store",
+                )
+                .await;
+                return;
             }
         }
         if have < content_len {
@@ -1892,5 +1912,13 @@ mod tests {
         .expect("immediate rebind");
         assert_eq!(srv2.port, bound_port);
         srv2.stop_async().await;
+    }
+
+    #[test]
+    fn timeout_budgets_allow_upstream_overlay_while_capping_slow_reads() {
+        assert_eq!(HEADER_READ_TIMEOUT, Duration::from_secs(3));
+        assert_eq!(BODY_READ_TIMEOUT, Duration::from_secs(3));
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(15));
+        assert!(REQUEST_TIMEOUT > Duration::from_secs(10));
     }
 }

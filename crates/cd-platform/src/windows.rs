@@ -44,7 +44,9 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -170,6 +172,16 @@ static AUDIO_TX: OnceLock<Option<mpsc::SyncSender<Vec<u8>>>> = OnceLock::new();
 // ---------------------------------------------------------------------------
 // Process DPI, App HWND Wakeups, OS Version Guard, MSIX Startup Detection
 // ---------------------------------------------------------------------------
+
+/// Hardens the Win32 DLL search order at process startup so untrusted working directories
+/// cannot hijack delayed-load system DLLs (`SetDefaultDllDirectories` + `SetDllDirectoryW("")`).
+pub fn harden_windows_dll_search() {
+    // SAFETY: Standard Win32 process-wide DLL search-path hardening calls; harmless if unsupported.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
+    }
+}
 
 /// Enables Per-Monitor V2 DPI awareness before any Win32/egui window is created so 1440p/4K
 /// displays render crisp UI and GDI screenshots use physical coordinates.
@@ -468,6 +480,91 @@ fn bgra_to_rgb(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> 
         rgb.push(px[0]); // B
     }
     Ok(rgb)
+}
+
+/// Converts a cropped rectangle `(crop_x, crop_y, crop_w, crop_h)` from a top-down 32-bit BGRA
+/// buffer of dimensions `(full_w, full_h)` into packed 24-bit RGB bytes.
+fn bgra_to_rgb_crop(
+    bgra: &[u8],
+    full_w: u32,
+    full_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Result<Vec<u8>, String> {
+    if crop_x == 0 && crop_y == 0 && crop_w == full_w && crop_h == full_h {
+        return bgra_to_rgb(bgra, full_w, full_h);
+    }
+    let end_x = crop_x
+        .checked_add(crop_w)
+        .ok_or_else(|| "crop X overflow".to_string())?;
+    let end_y = crop_y
+        .checked_add(crop_h)
+        .ok_or_else(|| "crop Y overflow".to_string())?;
+    if crop_w == 0 || crop_h == 0 || end_x > full_w || end_y > full_h {
+        return Err(format!(
+            "crop rect ({crop_x},{crop_y} {crop_w}x{crop_h}) out of bounds ({full_w}x{full_h})"
+        ));
+    }
+    let full_bytes = (full_w as usize)
+        .checked_mul(full_h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "capture byte size overflow".to_string())?;
+    if bgra.len() < full_bytes {
+        return Err(format!("short BGRA buffer: {} < {full_bytes}", bgra.len()));
+    }
+    let rgb_len = (crop_w as usize)
+        .checked_mul(crop_h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "RGB buffer size overflow".to_string())?;
+    let mut rgb = Vec::with_capacity(rgb_len);
+    let stride = (full_w as usize) * 4;
+    let row_start_off = (crop_x as usize) * 4;
+    let row_len = (crop_w as usize) * 4;
+    for y in crop_y..end_y {
+        let off = (y as usize) * stride + row_start_off;
+        for px in bgra[off..off + row_len].as_chunks::<4>().0 {
+            rgb.push(px[2]); // R
+            rgb.push(px[1]); // G
+            rgb.push(px[0]); // B
+        }
+    }
+    Ok(rgb)
+}
+
+/// Computes the clamped crop rectangle inside a `PrintWindow` buffer rendered from `GetWindowRect`
+/// `(wr_left, wr_top, full_w, full_h)` corresponding to screen clip rect `(clip_left, clip_top, clip_w, clip_h)`.
+#[allow(clippy::too_many_arguments)]
+fn compute_printwindow_crop(
+    wr_left: i32,
+    wr_top: i32,
+    full_w: i32,
+    full_h: i32,
+    clip_left: i32,
+    clip_top: i32,
+    clip_w: i32,
+    clip_h: i32,
+) -> Option<(u32, u32, u32, u32)> {
+    if full_w <= 0 || full_h <= 0 || clip_w <= 0 || clip_h <= 0 {
+        return None;
+    }
+    let rel_x0 = clip_left.saturating_sub(wr_left).clamp(0, full_w);
+    let rel_y0 = clip_top.saturating_sub(wr_top).clamp(0, full_h);
+    let rel_x1 = clip_left
+        .saturating_add(clip_w)
+        .saturating_sub(wr_left)
+        .clamp(rel_x0, full_w);
+    let rel_y1 = clip_top
+        .saturating_add(clip_h)
+        .saturating_sub(wr_top)
+        .clamp(rel_y0, full_h);
+    let cw = rel_x1.saturating_sub(rel_x0);
+    let ch = rel_y1.saturating_sub(rel_y0);
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    Some((rel_x0 as u32, rel_y0 as u32, cw as u32, ch as u32))
 }
 
 /// Packs raw WAV bytes into an aligned `Vec<u16>` so `PlaySoundW(SND_MEMORY)` gets a 2-byte aligned pointer.
@@ -1755,23 +1852,33 @@ fn max_luma_thumb(img: &image::RgbImage) -> u8 {
     if w == 0 || h == 0 {
         return 0;
     }
+    // Skip top titlebar/chrome strip and sample centered interior grid cells so a bright
+    // window frame or 1-2 stray cursor/artifact pixels never mask a black DirectX/Vulkan frame.
+    let y0 = (h / 12).min(48);
+    let y_span = h.saturating_sub(y0).max(1);
     let cols = 32u32.min(w);
-    let rows = 18u32.min(h);
-    let mut max_l = 0u8;
+    let rows = 18u32.min(y_span);
+    let mut non_black = 0u32;
+    let mut max_sig = 0u8;
     for gy in 0..rows {
-        let y = (gy * h) / rows;
+        let y = (y0
+            + (((u64::from(gy) * 2 + 1) * u64::from(y_span)) / (u64::from(rows) * 2)) as u32)
+            .min(h - 1);
         for gx in 0..cols {
-            let x = (gx * w) / cols;
+            let x = ((((u64::from(gx) * 2 + 1) * u64::from(w)) / (u64::from(cols) * 2)) as u32)
+                .min(w - 1);
             let p = img.get_pixel(x, y);
             let luma =
                 ((u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000)
                     as u8;
-            if luma > max_l {
-                max_l = luma;
+            let max_ch = p[0].max(p[1]).max(p[2]);
+            if luma >= 8 || max_ch >= 12 {
+                non_black += 1;
+                max_sig = max_sig.max(luma.max(max_ch));
             }
         }
     }
-    max_l
+    if non_black >= 3 { max_sig } else { 0 }
 }
 
 unsafe extern "system" fn enum_sc_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1898,6 +2005,44 @@ fn fallback_screen_rect() -> (i32, i32, i32, i32) {
     }
 }
 
+/// Matches a configured `screen` selector against enumerated monitors by device id, name,
+/// or 0-based numeric index (consistent with `resolve_overlay_monitor`).
+fn find_monitor_by_screen_spec<'a>(monitors: &'a [MonitorInfo], spec: &str) -> Option<&'a MonitorInfo> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("all")
+    {
+        return None;
+    }
+    monitors
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(trimmed) || m.name.eq_ignore_ascii_case(trimmed))
+        .or_else(|| trimmed.parse::<usize>().ok().and_then(|i| monitors.get(i)))
+}
+
+fn non_own_foreground_window() -> Option<HWND> {
+    // SAFETY: Queries foreground HWND, own PID, and overlay HWND without mutating window state.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let own_pid = GetCurrentProcessId();
+        let ovl_raw = OVERLAY_HWND.load(Ordering::Acquire);
+        let mut fg_pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid != own_pid
+            && (ovl_raw == 0 || fg.0 as isize != ovl_raw)
+            && capture_rect_for_window(fg).is_some()
+        {
+            Some(fg)
+        } else {
+            None
+        }
+    }
+}
+
 fn resolve_capture_target(screen: &str) -> ((i32, i32, i32, i32), Option<HWND>) {
     let trimmed = screen.trim();
     if trimmed.eq_ignore_ascii_case("all") {
@@ -1913,44 +2058,24 @@ fn resolve_capture_target(screen: &str) -> ((i32, i32, i32, i32), Option<HWND>) 
         }
     } else if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
         let monitors = list_monitors();
-        if let Some(m) = monitors
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(trimmed) || m.name.eq_ignore_ascii_case(trimmed))
-            .or_else(|| {
-                trimmed
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| i.checked_sub(1))
-                    .and_then(|i| monitors.get(i))
-            })
-        {
-            return ((m.x, m.y, m.width as i32, m.height as i32), None);
+        if let Some(m) = find_monitor_by_screen_spec(&monitors, trimmed) {
+            let on_monitor = |hwnd: HWND| {
+                monitor_device_id_for_window(hwnd)
+                    .is_some_and(|dev| dev.eq_ignore_ascii_case(&m.id))
+            };
+            let target_hwnd = find_star_citizen_window()
+                .filter(|&hwnd| on_monitor(hwnd))
+                .or_else(|| non_own_foreground_window().filter(|&hwnd| on_monitor(hwnd)));
+            return ((m.x, m.y, m.width as i32, m.height as i32), target_hwnd);
         }
     }
 
     // Default auto mode: foreground window (unless own process/overlay or too small/taskbar)
     // -> Star Citizen window -> monitor under cursor.
-    // SAFETY: Queries foreground HWND and own PID.
-    let fg_target = unsafe {
-        let fg = GetForegroundWindow();
-        let own_pid = GetCurrentProcessId();
-        let ovl_raw = OVERLAY_HWND.load(Ordering::Acquire);
-        let mut fg_pid: u32 = 0;
-        if !fg.is_invalid() {
-            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+    if let Some(fg) = non_own_foreground_window() {
+        if let Some(rect) = capture_rect_for_window(fg) {
+            return (rect, Some(fg));
         }
-        if !fg.is_invalid()
-            && fg_pid != own_pid
-            && (ovl_raw == 0 || fg.0 as isize != ovl_raw)
-        {
-            capture_rect_for_window(fg).map(|rect| (rect, fg))
-        } else {
-            None
-        }
-    };
-
-    if let Some((rect, hwnd)) = fg_target {
-        return (rect, Some(hwnd));
     }
     if let Some(sc_hwnd) = find_star_citizen_window() {
         if let Some(rect) = capture_rect_for_window(sc_hwnd) {
@@ -2042,16 +2167,39 @@ fn capture_rect_gdi(left: i32, top: i32, w: i32, h: i32) -> Result<image::RgbIma
         .ok_or_else(|| "failed to assemble RgbImage from GDI buffer".to_string())
 }
 
-fn capture_window_printwindow(hwnd: HWND, w: i32, h: i32) -> Result<image::RgbImage, String> {
+fn capture_window_printwindow(
+    hwnd: HWND,
+    clip_left: i32,
+    clip_top: i32,
+    clip_w: i32,
+    clip_h: i32,
+) -> Result<image::RgbImage, String> {
     if hwnd.is_invalid() {
         return Err("PrintWindow requires a valid target window".to_string());
     }
-    if w <= 0 || h <= 0 || w > MAX_CAPTURE_DIM || h > MAX_CAPTURE_DIM {
-        return Err(format!("invalid capture bounds: {w}x{h}"));
+    if clip_w <= 0 || clip_h <= 0 || clip_w > MAX_CAPTURE_DIM || clip_h > MAX_CAPTURE_DIM {
+        return Err(format!("invalid capture bounds: {clip_w}x{clip_h}"));
     }
 
-    let pixel_count = (w as usize)
-        .checked_mul(h as usize)
+    // `PrintWindow` always renders from `GetWindowRect`'s top-left (including invisible DWM
+    // shadow borders), so allocate the full window dimensions and crop to the desired screen rect.
+    let mut wr = RECT::default();
+    // SAFETY: Valid HWND and output `RECT` pointer.
+    unsafe {
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return Err("GetWindowRect failed for PrintWindow".to_string());
+        }
+    }
+    let raw_w = wr.right.saturating_sub(wr.left);
+    let raw_h = wr.bottom.saturating_sub(wr.top);
+    if raw_w <= 0 || raw_h <= 0 {
+        return Err(format!("invalid window bounds for PrintWindow: {raw_w}x{raw_h}"));
+    }
+    let full_w = raw_w.clamp(1, MAX_CAPTURE_DIM);
+    let full_h = raw_h.clamp(1, MAX_CAPTURE_DIM);
+
+    let pixel_count = (full_w as usize)
+        .checked_mul(full_h as usize)
         .ok_or_else(|| "capture dimensions overflow".to_string())?;
     let buf_len = pixel_count
         .checked_mul(4)
@@ -2072,7 +2220,7 @@ fn capture_window_printwindow(hwnd: HWND, w: i32, h: i32) -> Result<image::RgbIm
         }
         let _mem_dc = MemDcGuard(mem_dc);
 
-        let h_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        let h_bmp = CreateCompatibleBitmap(screen_dc, full_w, full_h);
         if h_bmp.is_invalid() {
             return Err("CreateCompatibleBitmap failed".to_string());
         }
@@ -2088,8 +2236,8 @@ fn capture_window_printwindow(hwnd: HWND, w: i32, h: i32) -> Result<image::RgbIm
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
+                biWidth: full_w,
+                biHeight: -full_h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -2104,7 +2252,7 @@ fn capture_window_printwindow(hwnd: HWND, w: i32, h: i32) -> Result<image::RgbIm
                 mem_dc,
                 h_bmp,
                 0,
-                h as u32,
+                full_h as u32,
                 Some(bgra.as_mut_ptr().cast::<c_void>()),
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -2117,13 +2265,18 @@ fn capture_window_printwindow(hwnd: HWND, w: i32, h: i32) -> Result<image::RgbIm
         if !pw_ok {
             return Err("PrintWindow failed".to_string());
         }
-        if dib_lines != h {
-            return Err(format!("GetDIBits returned {dib_lines} lines, expected {h}"));
+        if dib_lines != full_h {
+            return Err(format!(
+                "GetDIBits returned {dib_lines} lines, expected {full_h}"
+            ));
         }
     }
 
-    let rgb = bgra_to_rgb(&bgra, w as u32, h as u32)?;
-    image::RgbImage::from_raw(w as u32, h as u32, rgb)
+    let (cx, cy, cw, ch) =
+        compute_printwindow_crop(wr.left, wr.top, full_w, full_h, clip_left, clip_top, clip_w, clip_h)
+            .unwrap_or((0, 0, full_w as u32, full_h as u32));
+    let rgb = bgra_to_rgb_crop(&bgra, full_w as u32, full_h as u32, cx, cy, cw, ch)?;
+    image::RgbImage::from_raw(cw, ch, rgb)
         .ok_or_else(|| "failed to assemble RgbImage from PrintWindow buffer".to_string())
 }
 
@@ -2154,7 +2307,7 @@ pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, Strin
                         .to_string(),
                 );
             };
-            let image = capture_window_printwindow(hwnd, w, h)?;
+            let image = capture_window_printwindow(hwnd, left, top, w, h)?;
             Ok(CaptureResult {
                 image,
                 backend: "printwindow".to_string(),
@@ -2164,7 +2317,7 @@ pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, Strin
             Ok(gdi_img) => {
                 if max_luma_thumb(&gdi_img) < 8 {
                     if let Some(hwnd) = target_hwnd {
-                        if let Ok(pw_img) = capture_window_printwindow(hwnd, w, h) {
+                        if let Ok(pw_img) = capture_window_printwindow(hwnd, left, top, w, h) {
                             if max_luma_thumb(&pw_img) >= 8 {
                                 return Ok(CaptureResult {
                                     image: pw_img,
@@ -2181,7 +2334,7 @@ pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, Strin
             }
             Err(gdi_err) => {
                 if let Some(hwnd) = target_hwnd {
-                    if let Ok(pw_img) = capture_window_printwindow(hwnd, w, h) {
+                    if let Ok(pw_img) = capture_window_printwindow(hwnd, left, top, w, h) {
                         return Ok(CaptureResult {
                             image: pw_img,
                             backend: "printwindow".to_string(),
@@ -2472,6 +2625,13 @@ pub fn spawn_hotkeys(cfg: &Config, tx: Sender<PlatformEvent>) -> WinHotkeyHandle
         .spawn(move || {
             let mut sm = HotkeyStateMachine::default();
             let mut last_fg_raw: isize = 0;
+            // `WM_NULL` is explicitly exempt from Win32 UIPI filtering; register a private probe
+            // message so `PostMessageW` reliably returns `ERROR_ACCESS_DENIED` against elevated SC.
+            // SAFETY: Static NUL-terminated UTF-16 message name.
+            let uipi_probe_msg: u32 = unsafe {
+                let m = RegisterWindowMessageW(w!("CargoDeckScanner_UipiProbe"));
+                if m != 0 { m } else { WM_APP + 0x7F0 }
+            };
             while !stop_clone.load(Ordering::Acquire) {
                 // SAFETY: Read-only foreground HWND check; probes UIPI once per foreground change to SC.
                 unsafe {
@@ -2480,13 +2640,14 @@ pub fn spawn_hotkeys(cfg: &Config, tx: Sender<PlatformEvent>) -> WinHotkeyHandle
                     if fg_raw != last_fg_raw {
                         last_fg_raw = fg_raw;
                         if !fg.is_invalid() && is_star_citizen_hwnd(fg) {
-                            let blocked = match PostMessageW(fg, WM_NULL, WPARAM(0), LPARAM(0)) {
-                                Ok(()) => false,
-                                Err(err) => {
-                                    err.code() == ERROR_ACCESS_DENIED.to_hresult()
-                                        || GetLastError() == ERROR_ACCESS_DENIED
-                                }
-                            };
+                            let blocked =
+                                match PostMessageW(fg, uipi_probe_msg, WPARAM(0), LPARAM(0)) {
+                                    Ok(()) => false,
+                                    Err(err) => {
+                                        err.code() == ERROR_ACCESS_DENIED.to_hresult()
+                                            || GetLastError() == ERROR_ACCESS_DENIED
+                                    }
+                                };
                             uipi_clone.store(blocked, Ordering::Release);
                         }
                     }
@@ -3038,21 +3199,13 @@ pub fn is_star_citizen_foreground() -> bool {
     }
 }
 
-pub fn star_citizen_monitor() -> Option<String> {
-    // SAFETY: Resolves the monitor device name for the Star Citizen window.
+fn monitor_device_id_for_window(hwnd: HWND) -> Option<String> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    // SAFETY: Queries monitor device name (`\\.\DISPLAYn`) hosting `hwnd`.
     unsafe {
-        let fg = GetForegroundWindow();
-        let target = if !fg.is_invalid()
-            && IsWindowVisible(fg).as_bool()
-            && !IsIconic(fg).as_bool()
-            && !is_window_cloaked(fg)
-            && is_star_citizen_hwnd(fg)
-        {
-            fg
-        } else {
-            find_star_citizen_window()?
-        };
-        let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if hmon.is_invalid() {
             return None;
         }
@@ -3064,6 +3217,24 @@ pub fn star_citizen_monitor() -> Option<String> {
         let dev = utf16_to_string(&mi.szDevice);
         if dev.is_empty() { None } else { Some(dev) }
     }
+}
+
+pub fn star_citizen_monitor() -> Option<String> {
+    // SAFETY: Resolves the monitor device name for the Star Citizen window.
+    let target = unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid()
+            && IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+            && !is_window_cloaked(fg)
+            && is_star_citizen_hwnd(fg)
+        {
+            fg
+        } else {
+            find_star_citizen_window()?
+        }
+    };
+    monitor_device_id_for_window(target)
 }
 
 pub fn cursor_position() -> Option<(i32, i32)> {
@@ -3395,8 +3566,68 @@ impl Drop for ComAptGuard {
     }
 }
 
-/// Opens the native Win32 `comdlg32!GetOpenFileNameW` dialog on a dedicated STA thread
-/// with `hwndOwner: HWND::default()` so no cross-thread modal deadlock can occur.
+struct TempOwnerHwndGuard(HWND);
+
+impl Drop for TempOwnerHwndGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Destroys the temporary hidden owner window created on this same STA thread.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+fn compute_rect_center(left: i32, top: i32, right: i32, bottom: i32) -> (i32, i32) {
+    let cx = ((i64::from(left) + i64::from(right)) / 2).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let cy = ((i64::from(top) + i64::from(bottom)) / 2).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (cx, cy)
+}
+
+/// Creates a hidden 0x0 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW` owner HWND on the caller's STA thread
+/// centered over `APP_HWND` whenever `APP_HWND` is topmost, so the file dialog never opens behind
+/// an AlwaysOnTop CargoDeck window and never triggers cross-thread modal input attachment deadlocks.
+fn create_topmost_dialog_owner() -> TempOwnerHwndGuard {
+    let app_raw = APP_HWND.load(Ordering::Acquire);
+    if app_raw == 0 {
+        return TempOwnerHwndGuard(HWND::default());
+    }
+    let app_hwnd = HWND(app_raw as *mut c_void);
+    // SAFETY: Read-only window style/rect query on our app window, plus same-thread hidden STATIC owner creation.
+    unsafe {
+        let ex_style = GetWindowLongPtrW(app_hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOPMOST.0) == 0 {
+            return TempOwnerHwndGuard(HWND::default());
+        }
+        let mut r = RECT::default();
+        let (cx, cy) = if GetWindowRect(app_hwnd, &mut r).is_ok() {
+            compute_rect_center(r.left, r.top, r.right, r.bottom)
+        } else {
+            (0, 0)
+        };
+        let owner = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            PCWSTR::null(),
+            WS_POPUP,
+            cx,
+            cy,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            HINSTANCE::default(),
+            None,
+        )
+        .unwrap_or_default();
+        TempOwnerHwndGuard(owner)
+    }
+}
+
+/// Opens the native Win32 `comdlg32!GetOpenFileNameW` dialog on a dedicated STA thread.
+/// Uses a same-thread hidden topmost owner HWND when `APP_HWND` is AlwaysOnTop so the dialog
+/// stays above our window without cross-thread modal deadlocks.
 pub fn pick_folder_or_file(title: &str, start_dir: Option<&str>) -> Option<String> {
     let safe_title = sanitize_dialog_title(title);
     let initial_dir = resolve_dialog_start_dir(start_dir);
@@ -3405,6 +3636,7 @@ pub fn pick_folder_or_file(title: &str, start_dir: Option<&str>) -> Option<Strin
         .name("cd-win-file-dialog".to_string())
         .spawn(move || {
             let _com = ComAptGuard::init_sta();
+            let owner_guard = create_topmost_dialog_owner();
             let title_wide = to_wide_null(&safe_title);
             let filter_wide = build_open_file_filter();
             let dir_wide = initial_dir.as_deref().map(to_wide_null);
@@ -3412,7 +3644,7 @@ pub fn pick_folder_or_file(title: &str, start_dir: Option<&str>) -> Option<Strin
 
             let mut ofn = OPENFILENAMEW {
                 lStructSize: size_of::<OPENFILENAMEW>() as u32,
-                hwndOwner: HWND::default(),
+                hwndOwner: owner_guard.0,
                 lpstrFilter: PCWSTR(filter_wide.as_ptr()),
                 nFilterIndex: 1,
                 lpstrFile: PWSTR(file_buf.as_mut_ptr()),
@@ -3426,7 +3658,7 @@ pub fn pick_folder_or_file(title: &str, start_dir: Option<&str>) -> Option<Strin
                 ..Default::default()
             };
 
-            // SAFETY: All wide buffers outlive the synchronous `GetOpenFileNameW` call on this STA thread.
+            // SAFETY: All wide buffers and `owner_guard` outlive synchronous `GetOpenFileNameW`.
             let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
             if !ok {
                 return None;
@@ -3525,6 +3757,28 @@ pub fn poll_pressed_numpad_or_iso_vk() -> Option<u32> {
         return Some(0xE2);
     }
     None
+}
+
+fn select_pressed_clipboard_or_edit_vk(is_down: impl Fn(i32) -> bool) -> Option<u32> {
+    // Check Insert/Delete BEFORE C/X/V so Ctrl+Insert / Ctrl+Shift+Delete are never misbound
+    // as clipboard letters and Ctrl+V works even when the system clipboard is empty.
+    const CANDIDATES: [i32; 5] = [0x2D, 0x2E, 0x43, 0x58, 0x56];
+    CANDIDATES
+        .into_iter()
+        .find(|&vk| is_down(vk))
+        .map(|vk| vk as u32)
+}
+
+/// Probes Insert (`0x2D`), Delete (`0x2E`), C (`0x43`), X (`0x58`), and V (`0x56`) via read-only
+/// `GetAsyncKeyState` (checking Insert/Delete before C/X/V).
+pub fn poll_pressed_clipboard_or_edit_vk() -> Option<u32> {
+    select_pressed_clipboard_or_edit_vk(key_down)
+}
+
+/// Returns true iff `vk` is currently pressed (`GetAsyncKeyState` high bit set) so callers can
+/// edge-detect pre-held keys cleanly during hotkey capture.
+pub fn is_vk_currently_down(vk: u32) -> bool {
+    i32::try_from(vk).ok().is_some_and(key_down)
 }
 
 /// Translates a Win32 Virtual-Key code to its active-layout printable character label.
@@ -4127,5 +4381,109 @@ mod tests {
         assert_eq!(extract_mapvk_char(0), None);
         assert_eq!(extract_mapvk_char(0x8000), None);
         assert_eq!(extract_mapvk_char(0x000D), None);
+    }
+
+    #[test]
+    fn clipboard_edit_vk_probe_checks_insert_delete_before_cxv() {
+        assert_eq!(select_pressed_clipboard_or_edit_vk(|_| false), None);
+        assert_eq!(select_pressed_clipboard_or_edit_vk(|vk| vk == 0x2D), Some(0x2D));
+        assert_eq!(select_pressed_clipboard_or_edit_vk(|vk| vk == 0x2E), Some(0x2E));
+        assert_eq!(select_pressed_clipboard_or_edit_vk(|vk| vk == 0x43), Some(0x43));
+        assert_eq!(select_pressed_clipboard_or_edit_vk(|vk| vk == 0x58), Some(0x58));
+        assert_eq!(select_pressed_clipboard_or_edit_vk(|vk| vk == 0x56), Some(0x56));
+        // Insert/Delete must take precedence over C/X/V when both are reported down.
+        assert_eq!(
+            select_pressed_clipboard_or_edit_vk(|vk| vk == 0x2D || vk == 0x43),
+            Some(0x2D)
+        );
+        assert_eq!(
+            select_pressed_clipboard_or_edit_vk(|vk| vk == 0x2E || vk == 0x58),
+            Some(0x2E)
+        );
+    }
+
+    #[test]
+    fn max_luma_thumb_ignores_titlebar_and_stray_pixels_but_accepts_dark_interior() {
+        // 1. All-black 640x480 frame with bright white 40px Windows titlebar (y0 = min(40, 48) = 40)
+        //    must still score 0 (< 8) so PrintWindow fallback engages!
+        let mut titlebar_black = image::RgbImage::from_pixel(640, 480, image::Rgb([0, 0, 0]));
+        for y in 0..40 {
+            for x in 0..640 {
+                titlebar_black.put_pixel(x, y, image::Rgb([245, 245, 245]));
+            }
+        }
+        assert_eq!(max_luma_thumb(&titlebar_black), 0);
+
+        // 2. Two stray bright interior sample pixels (< 3) still score 0.
+        let mut two_dots = image::RgbImage::from_pixel(64, 100, image::Rgb([0, 0, 0]));
+        // y0 = 8, y_span = 92; fill 2 small non-overlapping cells only.
+        two_dots.put_pixel(1, 10, image::Rgb([255, 255, 255]));
+        two_dots.put_pixel(3, 10, image::Rgb([255, 255, 255]));
+        assert_eq!(max_luma_thumb(&two_dots), 0);
+
+        // 3. Dark blue terminal interior (r=0, g=0, b=14 -> luma=1, max_ch=14 >= 12) across >= 3
+        //    interior cells must score >= 8 (non-black).
+        let dark_blue = image::RgbImage::from_pixel(640, 480, image::Rgb([0, 0, 14]));
+        assert!(max_luma_thumb(&dark_blue) >= 8);
+    }
+
+    #[test]
+    fn printwindow_crop_and_bgra_crop_strip_dwm_shadow_borders() {
+        // Window with 7px invisible left/right/bottom DWM borders: GetWindowRect = (-7, 0, 1927, 1087),
+        // DWM extended frame clip = (0, 0, 1920, 1080).
+        assert_eq!(
+            compute_printwindow_crop(-7, 0, 1934, 1087, 0, 0, 1920, 1080),
+            Some((7, 0, 1920, 1080))
+        );
+        // Clip larger than window (e.g. pinned monitor capture of a windowed game) clamps cleanly.
+        assert_eq!(
+            compute_printwindow_crop(1993, 50, 1280, 720, 1920, 0, 2560, 1440),
+            Some((0, 0, 1280, 720))
+        );
+        // Completely disjoint rect returns None.
+        assert_eq!(
+            compute_printwindow_crop(0, 0, 800, 600, 1920, 0, 1920, 1080),
+            None
+        );
+
+        // Verify 4x3 BGRA cropped to (1, 1, 2, 1) extracts exact RGB pixels.
+        let mut bgra = vec![0u8; 4 * 3 * 4];
+        // Pixel (1, 1): B=10, G=20, R=30; Pixel (2, 1): B=40, G=50, R=60
+        let p1 = (4 + 1) * 4;
+        bgra[p1..p1 + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let p2 = (4 + 2) * 4;
+        bgra[p2..p2 + 4].copy_from_slice(&[40, 50, 60, 255]);
+        let rgb = bgra_to_rgb_crop(&bgra, 4, 3, 1, 1, 2, 1).expect("crop");
+        assert_eq!(rgb, vec![30, 20, 10, 60, 50, 40]);
+    }
+
+    #[test]
+    fn screen_spec_uses_0based_monitor_index_and_rect_center_handles_negatives() {
+        let mons = vec![
+            MonitorInfo {
+                id: r"\\.\DISPLAY1".to_string(),
+                name: "DISPLAY1".to_string(),
+                ..MonitorInfo::default()
+            },
+            MonitorInfo {
+                id: r"\\.\DISPLAY2".to_string(),
+                name: "DISPLAY2".to_string(),
+                x: 1920,
+                primary: false,
+                ..MonitorInfo::default()
+            },
+        ];
+        assert_eq!(find_monitor_by_screen_spec(&mons, "0").map(|m| m.id.as_str()), Some(r"\\.\DISPLAY1"));
+        assert_eq!(find_monitor_by_screen_spec(&mons, "1").map(|m| m.id.as_str()), Some(r"\\.\DISPLAY2"));
+        assert!(find_monitor_by_screen_spec(&mons, "2").is_none());
+        assert_eq!(
+            find_monitor_by_screen_spec(&mons, r"\\.\display2").map(|m| m.id.as_str()),
+            Some(r"\\.\DISPLAY2")
+        );
+        assert!(find_monitor_by_screen_spec(&mons, "auto").is_none());
+        assert!(find_monitor_by_screen_spec(&mons, "all").is_none());
+
+        assert_eq!(compute_rect_center(100, 200, 500, 600), (300, 400));
+        assert_eq!(compute_rect_center(-1920, -1080, 0, 0), (-960, -540));
     }
 }

@@ -14,6 +14,7 @@ permissions:
 
 env:
   ORT_VERSION: "1.20.1"
+  ORT_LINUX_SHA256: "67db4dc1561f1e3fd42e619575c82c601ef89849afc7ea85a003abbac1a1a105"
 
 jobs:
   verify:
@@ -38,6 +39,7 @@ jobs:
           curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 5 \
             "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
             -o ort-tmp/ort.tgz
+          echo "${ORT_LINUX_SHA256}  ort-tmp/ort.tgz" | sha256sum -c -
           tar -xzf ort-tmp/ort.tgz -C ort-tmp
           ORT_SO="$(find ort-tmp -type f -name 'libonnxruntime.so.*' | head -n 1)"
           [ -n "$ORT_SO" ] || ORT_SO="$(find ort-tmp -name 'libonnxruntime.so' | head -n 1)"
@@ -97,6 +99,7 @@ jobs:
           curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 5 \
             "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
             -o ort-tmp/ort.tgz
+          echo "${ORT_LINUX_SHA256}  ort-tmp/ort.tgz" | sha256sum -c -
           tar -xzf ort-tmp/ort.tgz -C ort-tmp
           # Dereference symlinks because both v1.14.1 and v2.0 updaters reject symlinks inside the tarball.
           ORT_SO="$(find ort-tmp -type f -name 'libonnxruntime.so.*' | head -n 1)"

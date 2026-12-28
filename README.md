@@ -39,7 +39,7 @@ Zusätzlich kannst du dein Handy, iPad oder einen Zweitmonitor per QR Code als F
 ## Was die App macht und was nicht
 
 - Macht nur einen Screenshot vom aktiven Fenster, wenn du die Taste drückst oder die Automatik läuft.
-- Liest den Text lokal auf deinem PC mit PaddleOCR über ONNX Runtime (die Modelle liegen im Ordner `ocr`). Klappt das mal nicht, springt unter Windows die eingebaute OCR ein und unter Linux Tesseract.
+- Liest den Text vollständig lokal auf deinem PC mit PaddleOCR über ONNX Runtime (die Modelle sind direkt eingebettet bzw. liegen lokal im Ordner `ocr`, ohne externe OCR Dienste oder Cloud).
 - Schickt nur den erkannten Text und ein verkleinertes Kontrollbild an deinen Browser. Dauerhaft gespeichert wird kein Screenshot.
 - Greift nicht ins Spiel ein, drückt keine Tasten und liest keinen Spielspeicher aus.
 - Liest keine Spieldateien, ausser du schaltest das Einlesen von Käufen aus der `Game.log` selbst ein. Gekoppelte Käufe aktualisieren Live Preise dann automatisch direkt serverseitig, auch ohne offenen Browser Tab.

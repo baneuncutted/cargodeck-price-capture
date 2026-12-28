@@ -10,7 +10,7 @@ const FLUSH_BACKOFF_SECS: u64 = 15;
 const FLUSH_AUTH_BACKOFF_SECS: u64 = 60;
 const GLOG_BACKOFF_SECS: u64 = 15;
 const WEB_ALIVE_SKIP_PING_SECS: u64 = 12;
-const MAX_TRADE_PAYLOAD_BYTES: usize = 36_000;
+const MAX_TRADE_PAYLOAD_BYTES: usize = 110_000;
 
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -74,6 +74,7 @@ pub struct TradeResponse {
     pub web: bool,
     pub saved: usize,
     pub auto_saved: usize,
+    pub review_queued: Option<usize>,
     pub results: Vec<TradeResultItem>,
     pub raw: Value,
 }
@@ -210,6 +211,27 @@ impl SyncClient {
         st.last_web_true = Some(now);
         !is_deadline_active(st.rate_limit_until, now)
             && !is_deadline_active(st.flush_backoff_until, now)
+    }
+
+    /// Generation-checked variant of `note_web_alive` so late responses from an older pair code
+    /// cannot mutate `last_web_true` or wake a flush for the new pair generation.
+    pub fn note_web_alive_if_gen(&self, expected_gen: u64, alive: bool) -> bool {
+        let mut st = self.lock_state();
+        if st.pair_gen != expected_gen {
+            return false;
+        }
+        if !alive {
+            st.last_web_true = None;
+            return false;
+        }
+        let now = Instant::now();
+        st.last_web_true = Some(now);
+        !is_deadline_active(st.rate_limit_until, now)
+            && !is_deadline_active(st.flush_backoff_until, now)
+    }
+
+    pub fn sync_pair_gen(&self) -> u64 {
+        self.pair_gen()
     }
 
     pub fn web_alive_within(&self, secs: u64) -> bool {
@@ -362,7 +384,9 @@ impl SyncClient {
         let parsed_opt = parse_json_opt(&body_text);
 
         if (200..300).contains(&status) {
-            let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
+            let val = parsed_opt
+                .filter(Value::is_object)
+                .ok_or_else(|| SyncError::InvalidJson("ping response was not a JSON object".into()))?;
             let unlinked = json_bool(val.get("unlinked"));
             if unlinked {
                 self.mark_pair_stale_if_gen(req_gen, false);
@@ -438,7 +462,9 @@ impl SyncClient {
         let parsed_opt = parse_json_opt(&body_text);
 
         if (200..300).contains(&status) {
-            let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
+            let val = parsed_opt
+                .filter(Value::is_object)
+                .ok_or_else(|| SyncError::InvalidJson("scan response was not a JSON object".into()))?;
             let web = json_bool(val.get("web"));
             {
                 let mut st = self.lock_state();
@@ -626,10 +652,14 @@ impl SyncClient {
             }
 
             match send_res {
-                Ok(_) => {
+                Ok(resp) => {
                     self.lock_state().flush_backoff_until = None;
                     queue.pop_front();
                     sent += 1;
+                    if !resp.web {
+                        stop_reason = FlushStopReason::WebOffline;
+                        break;
+                    }
                 }
                 Err(SyncError::PairStale) => {
                     self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
@@ -677,23 +707,47 @@ impl SyncClient {
         pair: &str,
         trades: &[crate::gamelog::TradeEvent],
     ) -> Result<TradeResponse, SyncError> {
+        let (resp, _sent, err) = self
+            .send_trades_with_progress(base_url, pair, trades)
+            .await;
+        if let Some(e) = err {
+            Err(e)
+        } else {
+            Ok(resp)
+        }
+    }
+
+    pub async fn send_trades_with_progress(
+        &self,
+        base_url: &str,
+        pair: &str,
+        trades: &[crate::gamelog::TradeEvent],
+    ) -> (TradeResponse, usize, Option<SyncError>) {
+        let empty_resp = || TradeResponse {
+            web: false,
+            saved: 0,
+            auto_saved: 0,
+            review_queued: None,
+            results: Vec::new(),
+            raw: Value::Object(Map::new()),
+        };
         if trades.is_empty() {
-            return Ok(TradeResponse {
-                web: false,
-                saved: 0,
-                auto_saved: 0,
-                results: Vec::new(),
-                raw: Value::Object(Map::new()),
-            });
+            return (empty_resp(), 0, None);
         }
 
-        let base = normalize_base_url(base_url)?;
-        let pair_clean = validate_pair_nonempty(pair)?;
+        let base = match normalize_base_url(base_url) {
+            Ok(b) => b,
+            Err(e) => return (empty_resp(), 0, Some(e)),
+        };
+        let pair_clean = match validate_pair_nonempty(pair) {
+            Ok(p) => p,
+            Err(e) => return (empty_resp(), 0, Some(e)),
+        };
         let url = format!("{base}/api/pair/trade");
         let req_gen = self.pair_gen();
 
-        // Split trades into chunks whose serialized JSON payload stays <= 36,000 bytes
-        // so large 30-trade x 40-inventory batches never hit the server's 40,000-byte limit.
+        // Split trades into chunks whose serialized JSON payload stays <= 110,000 bytes
+        // (under the server's 128,000-byte trade body cap).
         let wrapper_bytes = serde_json::to_vec(&serde_json::json!({
             "pair": pair_clean,
             "ver": crate::APP_VERSION,
@@ -731,8 +785,11 @@ impl SyncClient {
         let mut merged_web = false;
         let mut merged_saved = 0usize;
         let mut merged_auto_saved = 0usize;
+        let mut merged_review_queued: Option<usize> = None;
         let mut merged_results = Vec::new();
         let mut last_raw = Value::Object(Map::new());
+        let mut sent_trades = 0usize;
+        let mut err: Option<SyncError> = None;
 
         for chunk in chunks {
             let payload = serde_json::json!({
@@ -752,14 +809,16 @@ impl SyncClient {
                 Ok(r) => r,
                 Err(e) => {
                     self.set_glog_backoff(GLOG_BACKOFF_SECS);
-                    return Err(SyncError::Network(e.without_url().to_string()));
+                    err = Some(SyncError::Network(e.without_url().to_string()));
+                    break;
                 }
             };
 
             let status = resp.status().as_u16();
             if status == 404 {
                 self.mark_pair_stale_if_gen(req_gen, false);
-                return Err(SyncError::PairStale);
+                err = Some(SyncError::PairStale);
+                break;
             }
             if status == 429 {
                 let until = Instant::now() + Duration::from_secs(RATE_LIMIT_SECS);
@@ -768,38 +827,49 @@ impl SyncClient {
                     st.rate_limit_until = Some(until);
                     st.glog_backoff_until = Some(until);
                 }
-                return Err(SyncError::RateLimited {
+                err = Some(SyncError::RateLimited {
                     retry_after_secs: RATE_LIMIT_SECS,
                 });
+                break;
             }
             if status == 401 || status == 403 {
-                return Err(SyncError::Forbidden(status));
+                err = Some(SyncError::Forbidden(status));
+                break;
             }
 
             let body_text = match read_bounded_text(resp, MAX_API_BODY_BYTES).await {
                 Ok(t) => t,
                 Err(e) => {
                     self.set_glog_backoff(GLOG_BACKOFF_SECS);
-                    return Err(e);
+                    err = Some(e);
+                    break;
                 }
             };
             let parsed_opt = parse_json_opt(&body_text);
 
             if status >= 500 {
                 self.set_glog_backoff(GLOG_BACKOFF_SECS);
-                return Err(SyncError::ServerError {
+                err = Some(SyncError::ServerError {
                     status,
                     message: extract_error_message(parsed_opt.as_ref(), status),
                 });
+                break;
             }
             if !(200..300).contains(&status) {
-                return Err(SyncError::HttpError {
+                err = Some(SyncError::HttpError {
                     status,
                     message: extract_error_message(parsed_opt.as_ref(), status),
                 });
+                break;
             }
 
-            let val = parsed_opt.unwrap_or_else(|| Value::Object(Map::new()));
+            let Some(val) = parsed_opt.filter(Value::is_object) else {
+                self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                err = Some(SyncError::InvalidJson(
+                    "trade response was not a JSON object".into(),
+                ));
+                break;
+            };
             let web = json_bool(val.get("web"));
             {
                 let mut st = self.lock_state();
@@ -855,21 +925,31 @@ impl SyncClient {
                 .get("autoSaved")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
+            if let Some(rq) = val.get("reviewQueued").and_then(Value::as_u64) {
+                merged_review_queued =
+                    Some(merged_review_queued.unwrap_or(0).saturating_add(rq as usize));
+            }
 
-            merged_web |= web;
+            merged_web = web;
             merged_saved += chunk_saved;
             merged_auto_saved += chunk_auto_saved;
             merged_results.extend(chunk_results);
             last_raw = val;
+            sent_trades += chunk.len();
         }
 
-        Ok(TradeResponse {
-            web: merged_web,
-            saved: merged_saved,
-            auto_saved: merged_auto_saved,
-            results: merged_results,
-            raw: last_raw,
-        })
+        (
+            TradeResponse {
+                web: merged_web,
+                saved: merged_saved,
+                auto_saved: merged_auto_saved,
+                review_queued: merged_review_queued,
+                results: merged_results,
+                raw: last_raw,
+            },
+            sent_trades,
+            err,
+        )
     }
 
     pub async fn get_overlay(&self, base_url: &str, pair: &str) -> Result<Value, SyncError> {
@@ -1960,9 +2040,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_trades_chunks_large_batches_under_36kb_and_merges_auto_saved() {
+    async fn send_trades_chunks_large_batches_under_110kb_and_merges_fields() {
         let max_body = Arc::new(AtomicUsize::new(0));
         let max_body_cl = Arc::clone(&max_body);
+        let chunk_idx = Arc::new(AtomicUsize::new(0));
+        let chunk_idx_cl = Arc::clone(&chunk_idx);
         let (base, hits) = spawn_mock_server(move |_, path, raw| {
             assert_eq!(path, "/api/pair/trade");
             let body = raw.split_once("\r\n\r\n\n").map(|(_, b)| b).unwrap_or("");
@@ -1970,19 +2052,22 @@ mod tests {
             max_body_cl.fetch_max(len, Ordering::SeqCst);
             let parsed: Value = serde_json::from_str(body).expect("valid trade json");
             let n = parsed["trades"].as_array().map(Vec::len).unwrap_or(0);
+            let idx = chunk_idx_cl.fetch_add(1, Ordering::SeqCst);
             let results: Vec<Value> = (0..n)
                 .map(|i| serde_json::json!({"item": format!("Item{i}"), "action": "BUY", "price": 100.0, "station": "Area18", "ok": true}))
                 .collect();
+            // First chunk reports web=true, later chunks report web=false to prove merged_web tracks latest truth.
+            let web_val = idx == 0;
             MockReply {
                 status: 200,
-                body: serde_json::json!({"web": true, "autoSaved": 2, "results": results}).to_string(),
+                body: serde_json::json!({"web": web_val, "autoSaved": 2, "reviewQueued": 3, "results": results}).to_string(),
                 delay_ms: 0,
             }
         })
         .await;
 
         let big_inv: Vec<String> = (0..40).map(|i| format!("CommodityNameLongEntry_{i:02}_Stanton")).collect();
-        let trades: Vec<crate::gamelog::TradeEvent> = (0..30)
+        let trades: Vec<crate::gamelog::TradeEvent> = (0..80)
             .map(|i| crate::gamelog::TradeEvent {
                 kind: "buy".to_string(),
                 loc: "Stanton_ArcCorp_Area18".to_string(),
@@ -2004,13 +2089,14 @@ mod tests {
         assert!(num_reqs >= 2, "expected chunked requests, got {num_reqs}");
         assert!(
             max_body.load(Ordering::SeqCst) <= MAX_TRADE_PAYLOAD_BYTES,
-            "chunk exceeded 36KB cap: {}",
+            "chunk exceeded 110KB cap: {}",
             max_body.load(Ordering::SeqCst)
         );
-        assert!(resp.web);
-        assert_eq!(resp.saved, 30);
-        assert_eq!(resp.results.len(), 30);
+        assert!(!resp.web, "merged_web must reflect last chunk web=false");
+        assert_eq!(resp.saved, 80);
+        assert_eq!(resp.results.len(), 80);
         assert_eq!(resp.auto_saved, num_reqs * 2);
+        assert_eq!(resp.review_queued, Some(num_reqs * 3));
     }
 
     #[tokio::test]
@@ -2083,5 +2169,177 @@ mod tests {
         assert!(c403.is_flush_backed_off());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn captive_portal_html_200_returns_invalid_json_and_preserves_queues() {
+        let (base_html, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 200,
+            body: "<html><body>Captive Portal Login</body></html>".to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let (base_arr, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 200,
+            body: "[]".to_string(),
+            delay_ms: 0,
+        })
+        .await;
+
+        let sample = vec![crate::gamelog::TradeEvent {
+            kind: "buy".to_string(),
+            loc: "Stanton_ArcCorp_Area18".to_string(),
+            shop: "TDD_Area18".to_string(),
+            guid: "11111111-2222-3333-4444-555555555555".to_string(),
+            inv: vec!["Gold".to_string()],
+            price: 6100.0,
+            qty: 10.0,
+            time: 1_700_000_000_000,
+        }];
+
+        for base in [&base_html, &base_arr] {
+            let client = SyncClient::new_direct();
+            assert!(matches!(
+                client.ping(base, "ABCD23456789").await,
+                Err(SyncError::InvalidJson(_))
+            ));
+            assert!(matches!(
+                client
+                    .send_scan(base, &serde_json::json!({"pair":"ABCD23456789"}))
+                    .await,
+                Err(SyncError::InvalidJson(_))
+            ));
+            let err = client
+                .send_trades(base, "ABCD23456789", &sample)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SyncError::InvalidJson(_)));
+            assert!(client.is_glog_backed_off());
+        }
+
+        // flush_pending must NOT delete queued scans on HTML 200!
+        let dir = std::env::temp_dir().join(format!(
+            "cd_sync_html_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut q = PendingQueue::load_from(dir.join("pending.json"));
+        q.enqueue(serde_json::json!({"pair": "ABCD23456789", "seq": 1}));
+        let client = SyncClient::new_direct();
+        client.note_web_alive(true);
+        let out = client.flush_pending(&base_html, "ABCD23456789", &mut q).await;
+        assert_eq!(out.sent, 0);
+        assert_eq!(out.remaining, 1);
+        assert_eq!(out.stop_reason, FlushStopReason::InvalidInput);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flush_stops_with_web_offline_after_popping_accepted_item_when_web_false() {
+        let (base, hits) = spawn_mock_server(|_, path, _| {
+            assert_eq!(path, "/api/pair/scan");
+            MockReply {
+                status: 200,
+                body: r#"{"web":false,"rows":2}"#.to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cd_sync_weboff_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut q = PendingQueue::load_from(dir.join("pending.json"));
+        q.enqueue(serde_json::json!({"pair": "ABCD23456789", "seq": 1}));
+        q.enqueue(serde_json::json!({"pair": "ABCD23456789", "seq": 2}));
+
+        let client = SyncClient::new_direct();
+        client.note_web_alive(true);
+        let out = client.flush_pending(&base, "ABCD23456789", &mut q).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(out.sent, 1);
+        assert_eq!(out.remaining, 1);
+        assert_eq!(out.stop_reason, FlushStopReason::WebOffline);
+        assert_eq!(q.peek().unwrap()["seq"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn note_web_alive_if_gen_and_send_trades_with_progress_partial_chunk() {
+        let client = SyncClient::new_direct();
+        let gen0 = client.sync_pair_gen();
+        assert_eq!(gen0, 0);
+        assert!(client.note_web_alive_if_gen(gen0, true));
+        assert!(client.web_alive_within(12));
+        client.clear_pair_stale();
+        let gen1 = client.sync_pair_gen();
+        assert_eq!(gen1, 1);
+        // Stale gen0 must be ignored.
+        assert!(!client.note_web_alive_if_gen(gen0, true));
+        assert!(!client.web_alive_within(12));
+        assert!(client.note_web_alive_if_gen(gen1, true));
+        assert!(client.web_alive_within(12));
+        // Stale gen0 false must not wipe gen1's web_alive.
+        assert!(!client.note_web_alive_if_gen(gen0, false));
+        assert!(client.web_alive_within(12));
+
+        // Partial chunk progress: chunk 1 succeeds, chunk 2 fails with 503.
+        let chunk_hit = Arc::new(AtomicUsize::new(0));
+        let chunk_hit_cl = Arc::clone(&chunk_hit);
+        let (base, _) = spawn_mock_server(move |_, path, raw| {
+            assert_eq!(path, "/api/pair/trade");
+            let idx = chunk_hit_cl.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                let body = raw.split_once("\r\n\r\n\n").map(|(_, b)| b).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body).expect("valid json");
+                let n = parsed["trades"].as_array().map(Vec::len).unwrap_or(0);
+                MockReply {
+                    status: 200,
+                    body: serde_json::json!({"web": true, "saved": n, "autoSaved": 1, "reviewQueued": 0}).to_string(),
+                    delay_ms: 0,
+                }
+            } else {
+                MockReply {
+                    status: 503,
+                    body: r#"{"error":"overloaded"}"#.to_string(),
+                    delay_ms: 0,
+                }
+            }
+        })
+        .await;
+
+        let big_inv: Vec<String> = (0..40)
+            .map(|i| format!("CommodityNameLongEntry_{i:02}_Stanton"))
+            .collect();
+        let trades: Vec<crate::gamelog::TradeEvent> = (0..80)
+            .map(|i| crate::gamelog::TradeEvent {
+                kind: "buy".to_string(),
+                loc: "Stanton_ArcCorp_Area18".to_string(),
+                shop: "TDD_Area18".to_string(),
+                guid: "11111111-2222-3333-4444-555555555555".to_string(),
+                inv: big_inv.clone(),
+                price: 5000.0 + i as f64,
+                qty: 10.0,
+                time: 1_700_000_000_000 + i,
+            })
+            .collect();
+
+        let (resp, sent_trades, err) = client
+            .send_trades_with_progress(&base, "ABCD23456789", &trades)
+            .await;
+        assert!(sent_trades > 0 && sent_trades < trades.len());
+        assert_eq!(resp.saved, sent_trades);
+        assert_eq!(resp.auto_saved, 1);
+        assert_eq!(resp.review_queued, Some(0));
+        assert!(matches!(err, Some(SyncError::ServerError { status: 503, .. })));
+        assert!(client.is_glog_backed_off());
     }
 }

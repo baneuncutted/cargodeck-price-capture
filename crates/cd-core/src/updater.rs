@@ -353,7 +353,7 @@ fn build_no_redirect_client() -> Result<reqwest::Client, String> {
         .user_agent(format!("CargoDeckPriceCapture/{}", crate::APP_VERSION))
         .connect_timeout(Duration::from_secs(10))
         .build()
-        .map_err(|e| format!("Failed to construct updater HTTP client: {e}"))
+        .map_err(|e| format!("Failed to construct updater HTTP client: {}", e.without_url()))
 }
 
 fn validate_redirect_hop(url: &str, hop: usize) -> Result<(), String> {
@@ -388,7 +388,7 @@ async fn get_trusted(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+            .map_err(|e| format!("HTTP request failed: {}", e.without_url()))?;
 
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -424,7 +424,7 @@ async fn read_bounded_bytes(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Download read failed: {e}"))?
+        .map_err(|e| format!("Download read failed: {}", e.without_url()))?
     {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!("Download exceeded {max_bytes} byte safety cap"));
@@ -1031,13 +1031,17 @@ fn atomic_write_file(path: &Path, data: &[u8], unix_mode: u32) -> io::Result<()>
 }
 
 fn escape_desktop_exec(path: &Path) -> String {
+    // Freedesktop Desktop Entry spec requires two-pass escaping for quoted Exec values:
+    // Pass 1 (Exec quoting + field codes): \, ", `, $, % -> \\, \", \`, \$, %%
+    // Pass 2 (general string key escaping): double every backslash -> \\\\, \\", \\`, \\$, %%
     let mut out = String::new();
     for ch in path.to_string_lossy().chars() {
         match ch {
-            '\\' | '"' | '`' | '$' => {
-                out.push('\\');
-                out.push(ch);
-            }
+            '\\' => out.push_str(r"\\\\"),
+            '"' => out.push_str(r#"\\""#),
+            '$' => out.push_str(r"\\$"),
+            '`' => out.push_str(r"\\`"),
+            '%' => out.push_str("%%"),
             '\n' | '\r' => {}
             _ => out.push(ch),
         }
@@ -1170,7 +1174,7 @@ fn refresh_linux_desktop_entry(
          Icon={icon_entry}\n\
          Terminal=false\n\
          Categories=Game;Utility;\n\
-         StartupWMClass=cargodeck-scanner-bin\n"
+         StartupWMClass={LINUX_APP_ID}\n"
     );
 
     atomic_write_file(&desktop_path, desktop.as_bytes(), 0o644)
@@ -1380,34 +1384,38 @@ fn windows_swap_args(was_running: bool) -> &'static str {
     }
 }
 
-fn windows_elevated_params(ps_path: &Path) -> String {
+fn windows_elevated_params(encoded_cmd: &str) -> String {
     format!(
-        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",
-        ps_path.display()
+        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded_cmd}"
     )
 }
 
-/// Builds the hidden PowerShell swap script matching `Updater.cs`.
-/// Paths and arguments are read exclusively from environment variables or a private companion
-/// JSON file (never interpolated into PowerShell source).
+fn encode_powershell_command(script: &str) -> String {
+    use base64::Engine;
+    let mut utf16_le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(utf16_le)
+}
+
+fn encode_utf8_base64(raw: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+}
+
+/// Builds the hidden unelevated PowerShell swap script for writable install directories.
+/// Reads paths exclusively from environment variables; on swap failure it deletes `$newExe`
+/// and relaunches `$self` WITHOUT `--updated` so staged binaries are never executed.
 fn build_windows_swap_script() -> &'static str {
     concat!(
         "$ErrorActionPreference = 'SilentlyContinue'\r\n",
-        "$cfgPath = $MyInvocation.MyCommand.Path + '.json'\r\n",
-        "if (-not [string]::IsNullOrEmpty($env:CD_UPD_SRC)) {\r\n",
-        "  $newExe = $env:CD_UPD_SRC\r\n",
-        "  $target = $env:CD_UPD_DST\r\n",
-        "  $self = if (-not [string]::IsNullOrEmpty($env:CD_UPD_SELF)) { $env:CD_UPD_SELF } else { $target }\r\n",
-        "  $argStr = $env:CD_UPD_ARGS\r\n",
-        "  $pid0 = [int]$env:CD_UPD_PID\r\n",
-        "} elseif (Test-Path -LiteralPath $cfgPath) {\r\n",
-        "  $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json\r\n",
-        "  $newExe = [string]$cfg.src\r\n",
-        "  $target = [string]$cfg.dst\r\n",
-        "  $self = if (-not [string]::IsNullOrEmpty([string]$cfg.self)) { [string]$cfg.self } else { $target }\r\n",
-        "  $argStr = [string]$cfg.args\r\n",
-        "  $pid0 = [int]$cfg.pid\r\n",
-        "} else { exit 1 }\r\n",
+        "if ([string]::IsNullOrEmpty($env:CD_UPD_SRC) -or [string]::IsNullOrEmpty($env:CD_UPD_DST)) { exit 1 }\r\n",
+        "$newExe = $env:CD_UPD_SRC\r\n",
+        "$target = $env:CD_UPD_DST\r\n",
+        "$self = if (-not [string]::IsNullOrEmpty($env:CD_UPD_SELF)) { $env:CD_UPD_SELF } else { $target }\r\n",
+        "$argStr = $env:CD_UPD_ARGS\r\n",
+        "$pid0 = [int]$env:CD_UPD_PID\r\n",
         "$argArr = @($argStr -split '\\s+' | Where-Object { $_ })\r\n",
         "for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $pid0)) { break }; Start-Sleep -Milliseconds 250 }\r\n",
         "$moved = $false\r\n",
@@ -1421,9 +1429,109 @@ fn build_windows_swap_script() -> &'static str {
         "    }\r\n",
         "  } catch { Start-Sleep -Milliseconds 300 }\r\n",
         "}\r\n",
-        "if ($moved) { Start-Process -FilePath $target -ArgumentList $argArr } elseif (Test-Path -LiteralPath $newExe) { Start-Process -FilePath $newExe -ArgumentList $argArr }\r\n",
-        "if (Test-Path -LiteralPath $cfgPath) { Remove-Item -LiteralPath $cfgPath -Force }\r\n",
-        "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\r\n",
+        "if ($moved) {\r\n",
+        "  Start-Process -FilePath $target -ArgumentList $argArr\r\n",
+        "} else {\r\n",
+        "  if (Test-Path -LiteralPath $newExe) { Remove-Item -LiteralPath $newExe -Force }\r\n",
+        "  $fallbackArgs = @($argArr | Where-Object { $_ -ne '--updated' })\r\n",
+        "  if (Test-Path -LiteralPath $self) {\r\n",
+        "    if ($fallbackArgs.Count -gt 0) { Start-Process -FilePath $self -ArgumentList $fallbackArgs } else { Start-Process -FilePath $self }\r\n",
+        "  }\r\n",
+        "}\r\n",
+    )
+}
+
+/// Builds the inline elevated PowerShell script for read-only install directories.
+/// Passed strictly via `-EncodedCommand` (no writable `%TEMP%\*.ps1` EoP TOCTOU):
+/// copies staged binary into the protected install dir, verifies pinned SHA-256 there,
+/// moves into place, cleans up, and NEVER invokes `Start-Process` as Administrator.
+fn build_windows_elevated_swap_script(
+    src: &Path,
+    dst: &Path,
+    self_exe: &Path,
+    stage: &Path,
+    expected_sha256: &str,
+    pid: u32,
+) -> Result<String, String> {
+    let sha = expected_sha256.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid expected SHA-256 digest for elevated swap".to_string());
+    }
+    let src_s = src
+        .to_str()
+        .ok_or_else(|| "Staged path is not valid UTF-8".to_string())?;
+    let dst_s = dst
+        .to_str()
+        .ok_or_else(|| "Target path is not valid UTF-8".to_string())?;
+    let self_s = self_exe
+        .to_str()
+        .ok_or_else(|| "Current executable path is not valid UTF-8".to_string())?;
+    let stage_s = stage
+        .to_str()
+        .ok_or_else(|| "Protected stage path is not valid UTF-8".to_string())?;
+
+    let b64_src = encode_utf8_base64(src_s);
+    let b64_dst = encode_utf8_base64(dst_s);
+    let b64_stage = encode_utf8_base64(stage_s);
+    let self_assign = if self_s == dst_s {
+        "$f=$t".to_string()
+    } else {
+        format!("$f=&$d '{}'", encode_utf8_base64(self_s))
+    };
+
+    Ok(format!(
+        "$ErrorActionPreference='SilentlyContinue'\n\
+         $d={{param($x)[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($x))}}\n\
+         $s=&$d '{b64_src}'\n\
+         $t=&$d '{b64_dst}'\n\
+         {self_assign}\n\
+         $g=&$d '{b64_stage}'\n\
+         $h='{sha}'\n\
+         for($i=0;$i-lt 60;$i++){{if(!(Get-Process -Id {pid})){{break}};Start-Sleep -Milliseconds 250}}\n\
+         $ok=$false\n\
+         try{{\n\
+         Copy-Item -LiteralPath $s -Destination $g -Force -ErrorAction Stop\n\
+         $a=(Get-FileHash -Algorithm SHA256 -LiteralPath $g -ErrorAction Stop).Hash\n\
+         if($a -and ($a.ToLowerInvariant() -eq $h)){{\n\
+         for($i=0;$i-lt 30;$i++){{try{{Move-Item -LiteralPath $g -Destination $t -Force -ErrorAction Stop;if(!(Test-Path -LiteralPath $g)){{$ok=$true;break}}}}catch{{Start-Sleep -Milliseconds 300}}}}\n\
+         }}\n\
+         }}catch{{}}\n\
+         if($ok){{if(($f -ne $t) -and (Test-Path -LiteralPath $f)){{Remove-Item -LiteralPath $f -Force}}}}else{{if(Test-Path -LiteralPath $g){{Remove-Item -LiteralPath $g -Force}}}}\n\
+         if(Test-Path -LiteralPath $s){{Remove-Item -LiteralPath $s -Force}}\n\
+         if(!$ok){{exit 1}}"
+    ))
+}
+
+/// Builds the tiny unelevated waiter script spawned in the original user's token/profile
+/// after UAC approval to relaunch `$target` once the elevated swap finishes (or relaunch
+/// `$self` without `--updated` if the elevated swap failed).
+fn build_windows_unelevated_waiter_script() -> &'static str {
+    concat!(
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n",
+        "$src = $env:CD_UPD_SRC\r\n",
+        "$target = $env:CD_UPD_DST\r\n",
+        "$self = if (-not [string]::IsNullOrEmpty($env:CD_UPD_SELF)) { $env:CD_UPD_SELF } else { $target }\r\n",
+        "$stage = $env:CD_UPD_STAGE\r\n",
+        "$sha = $env:CD_UPD_SHA\r\n",
+        "$argStr = $env:CD_UPD_ARGS\r\n",
+        "$pid0 = [int]$env:CD_UPD_PID\r\n",
+        "if ([string]::IsNullOrEmpty($target) -or [string]::IsNullOrEmpty($sha)) { exit 1 }\r\n",
+        "$argArr = @($argStr -split '\\s+' | Where-Object { $_ })\r\n",
+        "for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $pid0)) { break }; Start-Sleep -Milliseconds 250 }\r\n",
+        "for ($i = 0; $i -lt 120; $i++) {\r\n",
+        "  if ((-not (Test-Path -LiteralPath $src)) -and (-not (Test-Path -LiteralPath $stage))) { break }\r\n",
+        "  Start-Sleep -Milliseconds 250\r\n",
+        "}\r\n",
+        "$curHash = if (Test-Path -LiteralPath $target) { (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash } else { $null }\r\n",
+        "if ($curHash -and ($curHash.ToLowerInvariant() -eq $sha.ToLowerInvariant())) {\r\n",
+        "  Start-Process -FilePath $target -ArgumentList $argArr\r\n",
+        "} else {\r\n",
+        "  if (Test-Path -LiteralPath $src) { Remove-Item -LiteralPath $src -Force }\r\n",
+        "  $fallbackArgs = @($argArr | Where-Object { $_ -ne '--updated' })\r\n",
+        "  if (Test-Path -LiteralPath $self) {\r\n",
+        "    if ($fallbackArgs.Count -gt 0) { Start-Process -FilePath $self -ArgumentList $fallbackArgs } else { Start-Process -FilePath $self }\r\n",
+        "  }\r\n",
+        "}\r\n",
     )
 }
 
@@ -1467,6 +1575,7 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
         std::env::temp_dir().join(format!("cargodeck-upd-{upd_id}.exe"))
     };
 
+    let expected_sha = sha256_hex(exe_bytes);
     let write_exe = (|| -> io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
@@ -1482,28 +1591,12 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
     }
 
     let target_exe = dir.join("CargoDeckPriceCapture.exe");
-    let ps_path = std::env::temp_dir().join(format!("cargodeck-upd-{upd_id}.ps1"));
-    let cfg_path = PathBuf::from(format!("{}.json", ps_path.display()));
     let args_val = windows_swap_args(was_running);
-
-    let write_ps = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&ps_path)?;
-        f.write_all(build_windows_swap_script().as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_ps {
-        let _ = fs::remove_file(&tmp_exe);
-        let _ = fs::remove_file(&ps_path);
-        return Err(format!("Failed writing swap script: {e}"));
-    }
-
     let ps_exe = windows_powershell_exe();
+    let cur_pid = std::process::id();
 
     if dir_writable {
+        let swap_encoded = encode_powershell_command(build_windows_swap_script());
         let spawn_res = Command::new(&ps_exe)
             .creation_flags(CREATE_NO_WINDOW)
             .args([
@@ -1513,52 +1606,46 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
                 "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-File",
+                "-EncodedCommand",
+                &swap_encoded,
             ])
-            .arg(&ps_path)
             .env("CD_UPD_SRC", &tmp_exe)
             .env("CD_UPD_DST", &target_exe)
             .env("CD_UPD_SELF", &self_exe)
             .env("CD_UPD_ARGS", args_val)
-            .env("CD_UPD_PID", std::process::id().to_string())
+            .env("CD_UPD_PID", cur_pid.to_string())
             .spawn();
 
         if let Err(e) = spawn_res {
-            let _ = fs::remove_file(&ps_path);
             let _ = fs::remove_file(&tmp_exe);
             return Err(format!("Failed launching updater script: {e}"));
         }
         return Ok(());
     }
 
-    // Elevated swap for read-only install directories: pass parameters via private GUID JSON.
-    let cfg_json = serde_json::json!({
-        "src": tmp_exe.to_string_lossy(),
-        "dst": target_exe.to_string_lossy(),
-        "self": self_exe.to_string_lossy(),
-        "args": args_val,
-        "pid": std::process::id(),
-    })
-    .to_string();
+    // Elevated swap for read-only install directories: pass an inline `-EncodedCommand`
+    // containing the pinned expected SHA-256 (zero `%TEMP%\*.ps1` EoP TOCTOU) that performs
+    // ONLY Wait + Copy-to-protected-stage + Verify SHA-256 + Move-Item (no Start-Process as Admin).
+    let protected_stage = dir.join(format!("CargoDeckPriceCapture.exe.upd-{upd_id}"));
+    let elev_script = match build_windows_elevated_swap_script(
+        &tmp_exe,
+        &target_exe,
+        &self_exe,
+        &protected_stage,
+        &expected_sha,
+        cur_pid,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_exe);
+            return Err(e);
+        }
+    };
+    let elev_encoded = encode_powershell_command(&elev_script);
+    let waiter_encoded = encode_powershell_command(build_windows_unelevated_waiter_script());
 
-    let write_cfg = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&cfg_path)?;
-        f.write_all(cfg_json.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_cfg {
-        let _ = fs::remove_file(&cfg_path);
-        let _ = fs::remove_file(&ps_path);
-        let _ = fs::remove_file(&tmp_exe);
-        return Err(format!("Failed writing elevated swap config: {e}"));
-    }
-
-    // Launch elevated PowerShell directly via ShellExecuteW("runas") matching Updater.cs:486-502,
-    // so paths with spaces are double-quoted and UAC cancellation is detected synchronously.
+    // Launch elevated PowerShell directly via ShellExecuteW("runas") so UAC cancellation is
+    // detected synchronously before spawning the unelevated relaunch waiter.
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{GetLastError, ERROR_CANCELLED, HWND};
@@ -1570,22 +1657,10 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-
-    let params_wide: Vec<u16> = if ps_path.to_str().is_some() {
-        windows_elevated_params(&ps_path)
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect()
-    } else {
-        let mut wide: Vec<u16> =
-            "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \""
-                .encode_utf16()
-                .collect();
-        wide.extend(ps_path.as_os_str().encode_wide());
-        wide.push('"' as u16);
-        wide.push(0);
-        wide
-    };
+    let params_wide: Vec<u16> = windows_elevated_params(&elev_encoded)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     // SAFETY: `w!("runas")` is a static NUL-terminated UTF-16 literal and `ps_exe_wide`
     // and `params_wide` are NUL-terminated for the duration of the synchronous ShellExecuteW call.
@@ -1604,8 +1679,6 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
         // Capture Win32 error before cleanup file removals overwrite GetLastError().
         // SAFETY: Reading thread-local Win32 last error has no memory-safety preconditions.
         let last_err = unsafe { GetLastError() };
-        let _ = fs::remove_file(&cfg_path);
-        let _ = fs::remove_file(&ps_path);
         let _ = fs::remove_file(&tmp_exe);
         if last_err == ERROR_CANCELLED || code == SE_ERR_ACCESSDENIED as isize {
             return Err(
@@ -1619,6 +1692,32 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
         ));
     }
 
+    // Spawn a tiny unelevated waiter in the original user's token/profile before exiting so
+    // the updated app relaunches unelevated once the elevated swap finishes.
+    if let Err(e) = Command::new(&ps_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &waiter_encoded,
+        ])
+        .env("CD_UPD_SRC", &tmp_exe)
+        .env("CD_UPD_DST", &target_exe)
+        .env("CD_UPD_SELF", &self_exe)
+        .env("CD_UPD_STAGE", &protected_stage)
+        .env("CD_UPD_SHA", &expected_sha)
+        .env("CD_UPD_ARGS", args_val)
+        .env("CD_UPD_PID", cur_pid.to_string())
+        .spawn()
+    {
+        tracing::warn!("Elevated swap launched but unelevated relaunch waiter failed: {e}");
+    }
+
     Ok(())
 }
 
@@ -1628,8 +1727,18 @@ pub fn launch_windows_swap(exe_bytes: &[u8], was_running: bool) -> Result<(), St
         exe_bytes,
         windows_powershell_exe(),
         windows_swap_args(was_running),
-        windows_elevated_params(Path::new("")),
+        windows_elevated_params(""),
+        encode_powershell_command(""),
         build_windows_swap_script(),
+        build_windows_elevated_swap_script(
+            Path::new(""),
+            Path::new(""),
+            Path::new(""),
+            Path::new(""),
+            "",
+            0,
+        ),
+        build_windows_unelevated_waiter_script(),
     );
     Err("Windows swap is only supported on Windows".to_string())
 }
@@ -2151,7 +2260,7 @@ mod tests {
         assert!(desktop_txt.contains("[Desktop Entry]"));
         assert!(desktop_txt.contains(&format!("Exec=\"{}\"", escape_desktop_exec(&starter))));
         assert!(desktop_txt.contains(&format!("Icon={}", icon_dst.to_string_lossy())));
-        assert!(desktop_txt.contains("StartupWMClass=cargodeck-scanner-bin"));
+        assert!(desktop_txt.contains("StartupWMClass=io.github.baneuncutted.CargoDeckScanner"));
 
         #[cfg(unix)]
         {
@@ -2166,20 +2275,77 @@ mod tests {
     }
 
     #[test]
+    fn escape_desktop_exec_uses_freedesktop_two_pass_escaping() {
+        let p = Path::new("/home/a\\b\"c$d`e%f\r\n/cargodeck-scanner");
+        assert_eq!(
+            escape_desktop_exec(p),
+            r#"/home/a\\\\b\\"c\\$d\\`e%%f/cargodeck-scanner"#
+        );
+    }
+
+    #[test]
     fn windows_swap_script_and_args_match_contract() {
         assert_eq!(windows_swap_args(false), "--restart --updated");
         assert_eq!(windows_swap_args(true), "--restart --updated --run");
-        let params = windows_elevated_params(Path::new(
-            r"C:\Users\Jane Doe\AppData\Local\Temp\cargodeck-upd-123.ps1",
-        ));
-        assert_eq!(
-            params,
-            "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\\Users\\Jane Doe\\AppData\\Local\\Temp\\cargodeck-upd-123.ps1\""
-        );
+
         let ps = build_windows_swap_script();
         assert!(ps.contains("$env:CD_UPD_SRC"));
         assert!(ps.contains("Move-Item -LiteralPath $newExe -Destination $target"));
         assert!(ps.contains("Start-Process -FilePath $target -ArgumentList $argArr"));
+        // On failed swap, staged $newExe must be deleted and $self relaunched WITHOUT --updated.
+        assert!(ps.contains("Remove-Item -LiteralPath $newExe -Force"));
+        assert!(ps.contains("$_ -ne '--updated'"));
+        assert!(!ps.contains("Start-Process -FilePath $newExe"));
+
+        // Elevated UAC swap uses inline -EncodedCommand (no %TEMP%\*.ps1) with pinned SHA-256 and zero Start-Process.
+        let expected_sha = sha256_hex(b"MZ-test-binary");
+        let elev = build_windows_elevated_swap_script(
+            Path::new(r"C:\Users\Jane's PC\AppData\Local\Temp\cargodeck-upd-1.exe"),
+            Path::new(r"C:\Program Files\CargoDeck\CargoDeckPriceCapture.exe"),
+            Path::new(r"C:\Program Files\CargoDeck\CargoDeckPriceCapture.exe"),
+            Path::new(r"C:\Program Files\CargoDeck\CargoDeckPriceCapture.exe.upd-1"),
+            &expected_sha,
+            4242,
+        )
+        .expect("build elevated script");
+        assert!(elev.contains("Get-FileHash -Algorithm SHA256 -LiteralPath"));
+        assert!(elev.contains(&expected_sha));
+        assert!(elev.contains("Move-Item -LiteralPath $g -Destination $t"));
+        assert!(!elev.contains("Start-Process"));
+
+        // Invalid SHA-256 digest is rejected.
+        assert!(build_windows_elevated_swap_script(
+            Path::new("a"),
+            Path::new("b"),
+            Path::new("b"),
+            Path::new("c"),
+            "not-a-sha",
+            1,
+        )
+        .is_err());
+
+        // UTF-16LE Base64 -EncodedCommand round-trips cleanly.
+        let encoded = encode_powershell_command(&elev);
+        let params = windows_elevated_params(&encoded);
+        assert!(params.contains("-EncodedCommand "));
+        assert!(!params.contains("-File"));
+        use base64::Engine;
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .expect("decode b64");
+        let (chunks, rem) = decoded_bytes.as_chunks::<2>();
+        assert!(rem.is_empty());
+        let decoded_u16: Vec<u16> = chunks
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(String::from_utf16(&decoded_u16).expect("utf16"), elev);
+
+        // Unelevated waiter verifies SHA-256 before relaunching $target and strips --updated on fallback.
+        let waiter = build_windows_unelevated_waiter_script();
+        assert!(waiter.contains("Get-FileHash -Algorithm SHA256 -LiteralPath $target"));
+        assert!(waiter.contains("Start-Process -FilePath $target -ArgumentList $argArr"));
+        assert!(waiter.contains("$_ -ne '--updated'"));
 
         // Absolute PowerShell path helper returns full path when file exists and falls back otherwise.
         let fake_sysroot = std::env::temp_dir().join(format!("cd_upd_sysroot_{}", random_hex_id()));

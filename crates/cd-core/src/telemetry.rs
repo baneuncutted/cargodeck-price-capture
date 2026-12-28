@@ -706,8 +706,13 @@ impl StopVisitTracker {
     pub fn mark_trade(&mut self, aid: &str, stop_name: &str, shop_or_loc: &str) {
         let cur_nm = stop_name.trim();
         let shop = shop_or_loc.trim();
-        if !shop.is_empty() && !cur_nm.is_empty() && !crate::flightnav::norm_loc_match(shop, cur_nm)
+        if shop.is_empty() || cur_nm.is_empty() || !crate::flightnav::norm_loc_match(shop, cur_nm)
         {
+            return;
+        }
+        let shop_sys = crate::flightnav::resolve_astro("", &[shop]).0;
+        let target_sys = crate::flightnav::resolve_astro("", &[cur_nm]).0;
+        if !shop_sys.is_empty() && !target_sys.is_empty() && shop_sys != target_sys {
             return;
         }
         if aid != self.route_id {
@@ -719,13 +724,10 @@ impl StopVisitTracker {
         }
         let active_key = (aid.to_string(), self.last_step);
         if let Some(known_nm) = self.stop_names.get(&active_key) {
-            if !cur_nm.is_empty()
-                && known_nm != cur_nm
-                && !crate::flightnav::norm_loc_match(known_nm, cur_nm)
-            {
+            if known_nm != cur_nm && !crate::flightnav::norm_loc_match(known_nm, cur_nm) {
                 return;
             }
-        } else if !cur_nm.is_empty() {
+        } else {
             self.stop_names.insert(active_key.clone(), cur_nm.to_string());
         }
         self.stops.entry(active_key).or_default().trade_ok = true;
@@ -733,10 +735,28 @@ impl StopVisitTracker {
 
     /// Explicit-step variant of `mark_trade` for callers that already know the exact stop index.
     pub fn mark_trade_step(&mut self, aid: &str, stop_name: &str, step: usize, shop_or_loc: &str) {
-        let cur_nm = stop_name.trim();
+        self.mark_trade_step_with_sys(aid, step, stop_name, "", shop_or_loc);
+    }
+
+    /// System-aware explicit-step variant rejecting cross-system Gateway mismatches
+    /// (e.g. Stanton Pyro Gateway vs Nyx Pyro Gateway).
+    pub fn mark_trade_step_with_sys(
+        &mut self,
+        aid: &str,
+        step: usize,
+        cur_stop: &str,
+        stop_sys: &str,
+        shop_or_loc: &str,
+    ) {
+        let cur_nm = cur_stop.trim();
         let shop = shop_or_loc.trim();
-        if !shop.is_empty() && !cur_nm.is_empty() && !crate::flightnav::norm_loc_match(shop, cur_nm)
+        if shop.is_empty() || cur_nm.is_empty() || !crate::flightnav::norm_loc_match(shop, cur_nm)
         {
+            return;
+        }
+        let shop_sys = crate::flightnav::resolve_astro("", &[shop]).0;
+        let target_sys = crate::flightnav::resolve_astro(stop_sys, &[cur_nm]).0;
+        if !shop_sys.is_empty() && !target_sys.is_empty() && shop_sys != target_sys {
             return;
         }
         if aid != self.route_id {
@@ -746,10 +766,8 @@ impl StopVisitTracker {
             self.away_from_next.clear();
         }
         self.last_step = step;
-        if !cur_nm.is_empty() {
-            self.stop_names
-                .insert((aid.to_string(), step), cur_nm.to_string());
-        }
+        self.stop_names
+            .insert((aid.to_string(), step), cur_nm.to_string());
         self.stops
             .entry((aid.to_string(), step))
             .or_default()
@@ -1173,8 +1191,7 @@ fn read_f32(buf: &[u8], pos: &mut usize) -> Option<f32> {
     }
     let arr: [u8; 4] = buf[*pos..end].try_into().ok()?;
     *pos = end;
-    let v = f32::from_le_bytes(arr);
-    Some(if v.is_finite() { v } else { 0.0 })
+    Some(f32::from_le_bytes(arr))
 }
 
 fn read_f64(buf: &[u8], pos: &mut usize) -> Option<f64> {
@@ -1184,8 +1201,7 @@ fn read_f64(buf: &[u8], pos: &mut usize) -> Option<f64> {
     }
     let arr: [u8; 8] = buf[*pos..end].try_into().ok()?;
     *pos = end;
-    let v = f64::from_le_bytes(arr);
-    Some(if v.is_finite() { v } else { 0.0 })
+    Some(f64::from_le_bytes(arr))
 }
 
 fn read_str(sl: &[u8]) -> String {
@@ -1213,6 +1229,7 @@ fn dec_avail_active(buf: &[u8]) -> bool {
 
 fn dec_gauge_pct(buf: &[u8]) -> Option<f32> {
     let mut cur: Option<f32> = None;
+    let mut saw_cur = false;
     let mut mx: Option<f32> = None;
     let mut pos = 0;
     while pos < buf.len() {
@@ -1224,26 +1241,28 @@ fn dec_gauge_pct(buf: &[u8]) -> Option<f32> {
                 break;
             };
             if fn_num == 1 {
-                cur = Some(v);
+                saw_cur = true;
+                cur = v.is_finite().then_some(v);
             } else {
-                mx = Some(v);
+                mx = v.is_finite().then_some(v);
             }
         } else if !skip_field(buf, &mut pos, wt) {
             break;
         }
     }
-    // Proto3 omits cur == 0.0 when max > 0.
-    if cur.is_none() && mx.is_some_and(|m| m > 0.0) {
+    // Proto3 omits cur == 0.0 when max > 0 (never coerce an explicit non-finite cur to 0.0).
+    if !saw_cur && cur.is_none() && mx.is_some_and(|m| m > 0.0) {
         cur = Some(0.0);
     }
     let cur_v = cur?;
     if let Some(m) = mx {
         if m > 0.0 {
-            return Some((cur_v / m * 100.0).clamp(0.0, 100.0));
+            let pct = cur_v / m * 100.0;
+            return pct.is_finite().then(|| pct.clamp(0.0, 100.0));
         }
     }
     let scaled = if cur_v <= 1.05 { cur_v * 100.0 } else { cur_v };
-    Some(scaled.clamp(0.0, 100.0))
+    scaled.is_finite().then(|| scaled.clamp(0.0, 100.0))
 }
 
 fn dec_loc_name(buf: &[u8]) -> String {
@@ -1554,12 +1573,14 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                             let Some(v) = read_f32(sv, &mut sp) else {
                                 break;
                             };
-                            f.shield = Some(v.clamp(0.0, 1.0));
+                            f.shield = v.is_finite().then(|| v.clamp(0.0, 1.0));
                         } else if shfn == 2 && shwt == 5 {
                             let Some(v) = read_f32(sv, &mut sp) else {
                                 break;
                             };
-                            f.shield_faces.push(v.clamp(0.0, 1.0));
+                            if v.is_finite() {
+                                f.shield_faces.push(v.clamp(0.0, 1.0));
+                            }
                         } else if shfn == 2 && shwt == 2 {
                             let Some(fsl) = read_bytes(sv, &mut sp) else {
                                 break;
@@ -1567,7 +1588,9 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                             let mut fp = 0;
                             while fp + 4 <= fsl.len() {
                                 if let Some(v) = read_f32(fsl, &mut fp) {
-                                    f.shield_faces.push(v.clamp(0.0, 1.0));
+                                    if v.is_finite() {
+                                        f.shield_faces.push(v.clamp(0.0, 1.0));
+                                    }
                                 }
                             }
                         } else if !skip_field(sv, &mut sp, shwt) {
@@ -1578,7 +1601,7 @@ fn decode_vehicle(buf: &[u8], f: &mut RawTelFrame) {
                     let Some(v) = read_f32(sl, &mut p) else {
                         break;
                     };
-                    f.health = Some(v.clamp(0.0, 1.0));
+                    f.health = v.is_finite().then(|| v.clamp(0.0, 1.0));
                 } else if swt == 2 && sfn == 12 {
                     let Some(sv) = read_bytes(sl, &mut p) else {
                         break;
@@ -1688,12 +1711,12 @@ fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
                             break;
                         };
                         match ifn {
-                            1 => f.speed_ms = Some(fv.max(0.0)),
-                            2 => f.h2_fuel = Some(fv.clamp(0.0, 1.0)),
-                            3 => f.qt_fuel = Some(fv.clamp(0.0, 1.0)),
-                            6 => f.alt_m = Some(fv),
-                            7 => f.radar_alt_m = Some(fv),
-                            9 => f.atmo = fv.max(0.0),
+                            1 => f.speed_ms = fv.is_finite().then(|| fv.max(0.0)),
+                            2 => f.h2_fuel = fv.is_finite().then(|| fv.clamp(0.0, 1.0)),
+                            3 => f.qt_fuel = fv.is_finite().then(|| fv.clamp(0.0, 1.0)),
+                            6 => f.alt_m = fv.is_finite().then_some(fv),
+                            7 => f.radar_alt_m = fv.is_finite().then_some(fv),
+                            9 => f.atmo = if fv.is_finite() { fv.max(0.0) } else { 0.0 },
                             _ => {}
                         }
                     } else if ifn == 5 && iwt == 2 {
@@ -1711,8 +1734,10 @@ fn decode_flight(buf: &[u8], f: &mut RawTelFrame) {
                                 let Some(bv) = read_f32(bsl, &mut bp) else {
                                     break;
                                 };
-                                let scaled = if bv <= 1.05 { bv * 100.0 } else { bv };
-                                f.boost_pct = Some(scaled.clamp(0.0, 100.0));
+                                f.boost_pct = bv.is_finite().then(|| {
+                                    let scaled = if bv <= 1.05 { bv * 100.0 } else { bv };
+                                    scaled.clamp(0.0, 100.0)
+                                });
                             } else if !skip_field(bsl, &mut bp, bwt) {
                                 break;
                             }
@@ -1742,12 +1767,12 @@ fn decode_quantum(buf: &[u8], f: &mut RawTelFrame) {
             let Some(v) = read_f32(buf, &mut pos) else {
                 break;
             };
-            f.qt_spool = v.clamp(0.0, 1.0);
+            f.qt_spool = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         } else if fn_num == 3 && wt == 5 {
             let Some(v) = read_f32(buf, &mut pos) else {
                 break;
             };
-            f.qt_calib = v.clamp(0.0, 1.0);
+            f.qt_calib = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         } else if fn_num == 4 && wt == 2 {
             let Some(sl) = read_bytes(buf, &mut pos) else {
                 break;
@@ -1757,12 +1782,12 @@ fn decode_quantum(buf: &[u8], f: &mut RawTelFrame) {
             let Some(v) = read_f32(buf, &mut pos) else {
                 break;
             };
-            f.qt_eta = Some(v.max(0.0));
+            f.qt_eta = v.is_finite().then(|| v.max(0.0));
         } else if fn_num == 6 && wt == 1 {
             let Some(v) = read_f64(buf, &mut pos) else {
                 break;
             };
-            f.qt_dist_m = Some(v.max(0.0));
+            f.qt_dist_m = v.is_finite().then(|| v.max(0.0));
         } else if !skip_field(buf, &mut pos, wt) {
             break;
         }
@@ -1793,7 +1818,7 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
                     let Some(v) = read_f32(vsl, &mut vp) else {
                         break;
                     };
-                    f.grav = Some(v);
+                    f.grav = v.is_finite().then_some(v);
                 } else if !skip_field(vsl, &mut vp, vwt) {
                     break;
                 }
@@ -1885,6 +1910,7 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
                 break;
             };
             let mut breath = false;
+            let mut saw_temp = false;
             let mut ep = 0;
             while ep < esl.len() {
                 let Some((efn, ewt)) = read_tag(esl, &mut ep) else {
@@ -1894,12 +1920,13 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
                     let Some(v) = read_f32(esl, &mut ep) else {
                         break;
                     };
-                    f.ext_temp = Some(v);
+                    saw_temp = true;
+                    f.ext_temp = v.is_finite().then_some(v);
                 } else if efn == 2 && ewt == 5 {
                     let Some(v) = read_f32(esl, &mut ep) else {
                         break;
                     };
-                    f.rad_rate = Some(v);
+                    f.rad_rate = v.is_finite().then_some(v);
                 } else if efn == 3 && ewt == 0 {
                     let Some(bv) = read_varint(esl, &mut ep) else {
                         break;
@@ -1909,9 +1936,11 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
                     break;
                 }
             }
-            let temp = *f.ext_temp.get_or_insert(0.0);
+            if !saw_temp {
+                f.ext_temp.get_or_insert(0.0);
+            }
             // Suppress uninitialized -273 C space/menu readings as Breathable=None unless explicitly true.
-            if breath || temp > -265.0 {
+            if breath || f.ext_temp.is_some_and(|t| t > -265.0) {
                 f.breathable = Some(breath);
             }
         } else if !skip_field(buf, &mut pos, wt) {
@@ -1961,12 +1990,12 @@ fn decode_game(buf: &[u8], f: &mut RawTelFrame) {
                             let Some(v) = read_f32(nsl, &mut np) else {
                                 break;
                             };
-                            f.ping_ms = Some(v);
+                            f.ping_ms = v.is_finite().then_some(v);
                         } else if nfn == 2 && nwt == 5 {
                             let Some(v) = read_f32(nsl, &mut np) else {
                                 break;
                             };
-                            f.loss_pct = Some(v);
+                            f.loss_pct = v.is_finite().then_some(v);
                         } else if !skip_field(nsl, &mut np, nwt) {
                             break;
                         }
@@ -1987,7 +2016,7 @@ fn decode_game(buf: &[u8], f: &mut RawTelFrame) {
                             let Some(v) = read_f32(svsl, &mut svp) else {
                                 break;
                             };
-                            f.server_fps = Some(v);
+                            f.server_fps = v.is_finite().then_some(v);
                         } else if svfn == 4 && svwt == 0 {
                             let Some(hv) = read_varint(svsl, &mut svp) else {
                                 break;
@@ -4403,5 +4432,119 @@ mod tests {
         client.publish_state(None, &mut |_| calls += 1);
         assert_eq!(calls, 2);
         assert!(!rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn stop_visit_tracker_rejects_empty_and_cross_system_gateway_trades() {
+        let mut vt = StopVisitTracker::new();
+
+        // Empty shop or empty stop name must NOT mark trade_ok.
+        vt.mark_trade("r1", "Area18", "");
+        vt.mark_trade("r1", "", "Area18");
+        vt.mark_trade_step("r1", "Area18", 0, "");
+        vt.mark_trade_step("r1", "", 0, "Area18");
+        vt.mark_trade_step_with_sys("r1", 0, "Area18", "Stanton", "");
+        vt.mark_trade_step_with_sys("r1", 0, "", "Stanton", "Area18");
+        assert!(!vt.has_visited_or_traded("r1", 0));
+
+        // Cross-system Gateway mismatch (Stanton Pyro Gateway trade vs Nyx Pyro Gateway stop) rejected.
+        vt.mark_trade_step_with_sys("r-gw", 0, "Pyro Gateway", "Nyx", "Stanton_PyroGateway");
+        vt.mark_trade_step_with_sys("r-gw", 0, "Pyro Gateway", "Nyx", "Pyro Gateway (Stanton)");
+        assert!(!vt.has_visited_or_traded("r-gw", 0));
+
+        // Matching system Gateway trade accepted.
+        vt.mark_trade_step_with_sys("r-gw", 0, "Pyro Gateway", "Stanton", "Stanton_PyroGateway");
+        assert!(vt.has_visited_or_traded("r-gw", 0));
+        vt.mark_trade_step_with_sys("r-gw2", 0, "Pyro Gateway", "Nyx", "Pyro Gateway (Nyx)");
+        assert!(vt.has_visited_or_traded("r-gw2", 0));
+    }
+
+    #[test]
+    fn decode_response_frame_leaves_non_finite_optional_floats_none() {
+        let mut boost = Vec::new();
+        enc_f32_field(&mut boost, 3, f32::NAN);
+
+        let mut flt_inst = Vec::new();
+        enc_f32_field(&mut flt_inst, 1, f32::NAN); // speed_ms
+        enc_f32_field(&mut flt_inst, 2, f32::INFINITY); // h2_fuel
+        enc_f32_field(&mut flt_inst, 3, f32::NEG_INFINITY); // qt_fuel
+        enc_bytes_field(&mut flt_inst, 5, &boost); // boost_pct
+        enc_f32_field(&mut flt_inst, 6, f32::NAN); // alt_m
+        enc_f32_field(&mut flt_inst, 7, f32::INFINITY); // radar_alt_m
+        enc_f32_field(&mut flt_inst, 9, f32::NAN); // atmo (non-optional -> 0.0)
+        let mut flt = Vec::new();
+        enc_bytes_field(&mut flt, 3, &flt_inst);
+
+        let mut sh = Vec::new();
+        enc_f32_field(&mut sh, 1, f32::NAN); // shield
+        enc_f32_field(&mut sh, 2, f32::INFINITY); // shield face (dropped)
+        enc_f32_field(&mut sh, 2, 0.5); // valid shield face (kept)
+
+        let mut qt = Vec::new();
+        enc_f32_field(&mut qt, 2, f32::NAN); // qt_spool -> 0.0
+        enc_f32_field(&mut qt, 3, f32::INFINITY); // qt_calib -> 0.0
+        enc_f32_field(&mut qt, 5, f32::NAN); // qt_eta -> None
+        enc_f64_field(&mut qt, 6, f64::INFINITY); // qt_dist_m -> None
+
+        let mut veh_in = Vec::new();
+        enc_bytes_field(&mut veh_in, 8, &flt);
+        enc_bytes_field(&mut veh_in, 10, &sh);
+        enc_f32_field(&mut veh_in, 11, f32::NAN); // health -> None
+        enc_bytes_field(&mut veh_in, 13, &qt);
+        let mut veh = Vec::new();
+        enc_bytes_field(&mut veh, 2, &veh_in);
+
+        let mut o2 = Vec::new();
+        enc_f32_field(&mut o2, 1, f32::NAN);
+        enc_f32_field(&mut o2, 2, 100.0);
+        let mut vitals = Vec::new();
+        enc_bytes_field(&mut vitals, 2, &o2);
+        enc_f32_field(&mut vitals, 7, f32::NAN); // grav -> None
+        let mut env = Vec::new();
+        enc_f32_field(&mut env, 1, f32::NAN); // ext_temp -> None
+        enc_f32_field(&mut env, 2, f32::INFINITY); // rad_rate -> None
+        let mut actor = Vec::new();
+        enc_bytes_field(&mut actor, 1, &vitals);
+        enc_bytes_field(&mut actor, 3, &env);
+
+        let mut net = Vec::new();
+        enc_f32_field(&mut net, 1, f32::NAN); // ping_ms -> None
+        enc_f32_field(&mut net, 2, f32::INFINITY); // loss_pct -> None
+        let mut srv = Vec::new();
+        enc_f32_field(&mut srv, 1, f32::NAN); // server_fps -> None
+        let mut dbg = Vec::new();
+        enc_bytes_field(&mut dbg, 7, &net);
+        enc_bytes_field(&mut dbg, 8, &srv);
+        let mut game = Vec::new();
+        enc_bytes_field(&mut game, 5, &dbg);
+
+        let mut frame = Vec::new();
+        enc_bytes_field(&mut frame, 3, &veh);
+        enc_bytes_field(&mut frame, 6, &actor);
+        enc_bytes_field(&mut frame, 9, &game);
+
+        let raw = decode_response_frame(&frame);
+        assert_eq!(raw.speed_ms, None);
+        assert_eq!(raw.h2_fuel, None);
+        assert_eq!(raw.qt_fuel, None);
+        assert_eq!(raw.boost_pct, None);
+        assert_eq!(raw.alt_m, None);
+        assert_eq!(raw.radar_alt_m, None);
+        assert_eq!(raw.atmo, 0.0);
+        assert_eq!(raw.shield, None);
+        assert_eq!(raw.shield_faces, vec![0.5]);
+        assert_eq!(raw.health, None);
+        assert_eq!(raw.qt_spool, 0.0);
+        assert_eq!(raw.qt_calib, 0.0);
+        assert_eq!(raw.qt_eta, None);
+        assert_eq!(raw.qt_dist_m, None);
+        assert_eq!(raw.o2_pct, None);
+        assert_eq!(raw.grav, None);
+        assert_eq!(raw.ext_temp, None);
+        assert_eq!(raw.rad_rate, None);
+        assert_eq!(raw.breathable, None);
+        assert_eq!(raw.ping_ms, None);
+        assert_eq!(raw.loss_pct, None);
+        assert_eq!(raw.server_fps, None);
     }
 }

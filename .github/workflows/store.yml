@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 2.0.1.0"
+        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 2.0.2.0"
         required: true
-        default: "2.0.1.0"
+        default: "2.0.2.0"
       name:
         description: "Name im Store, muss im Partner Center reserviert sein"
         required: true
@@ -35,6 +35,7 @@ jobs:
     timeout-minutes: 30
     env:
       ORT_VERSION: "1.20.1"
+      ORT_WIN_SHA256: "78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +46,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 2.0.1.0, die letzte Zahl 0"; exit 1 }
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 2.0.2.0, die letzte Zahl 0"; exit 1 }
           $toml = Get-Content Cargo.toml -Raw -Encoding UTF8
           if ($toml -notmatch '(?ms)\[workspace\.package\][^\[]*?version\s*=\s*"([^"]+)"') {
             Write-Error "Konnte [workspace.package] version in Cargo.toml nicht lesen"
@@ -90,6 +91,11 @@ jobs:
           $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$($env:ORT_VERSION)/onnxruntime-win-x64-$($env:ORT_VERSION).zip"
           New-Item -ItemType Directory -Force ort-tmp, pkg/ocr | Out-Null
           Invoke-WebRequest -Uri $ortUrl -OutFile ort-tmp/ort.zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath ort-tmp/ort.zip).Hash.ToLowerInvariant()
+          if ($gotHash -ne $env:ORT_WIN_SHA256.ToLowerInvariant()) {
+            Write-Error "ONNX Runtime SHA-256 Mismatch: erwartet $($env:ORT_WIN_SHA256), erhalten $gotHash"
+            exit 1
+          }
           Expand-Archive -Path ort-tmp/ort.zip -DestinationPath ort-tmp/ext -Force
           $ortDll = Get-ChildItem ort-tmp/ext -Recurse -File -Filter 'onnxruntime.dll' | Select-Object -First 1
           if (-not $ortDll) { Write-Error "onnxruntime.dll nicht im ONNX-Runtime-Archiv gefunden"; exit 1 }

@@ -515,6 +515,34 @@ pub fn poll_pressed_numpad_or_iso_vk() -> Option<u32> {
     }
 }
 
+pub fn poll_pressed_clipboard_or_edit_vk() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows::poll_pressed_clipboard_or_edit_vk()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn is_vk_currently_down(vk: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_vk_currently_down(vk)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        false
+    }
+}
+
+pub fn harden_windows_dll_search() {
+    #[cfg(windows)]
+    windows::harden_windows_dll_search();
+}
+
 pub fn vk_char_label(vk: u32) -> Option<String> {
     #[cfg(windows)]
     {

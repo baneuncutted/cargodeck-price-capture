@@ -14,6 +14,7 @@ permissions:
 
 env:
   ORT_VERSION: "1.20.1"
+  ORT_WIN_SHA256: "78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581"
 
 jobs:
   verify:
@@ -46,25 +47,58 @@ jobs:
           $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$($env:ORT_VERSION)/onnxruntime-win-x64-$($env:ORT_VERSION).zip"
           New-Item -ItemType Directory -Force ort-tmp, crates/cd-ocr/vendor | Out-Null
           Invoke-WebRequest -Uri $ortUrl -OutFile ort-tmp/ort.zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath ort-tmp/ort.zip).Hash.ToLowerInvariant()
+          if ($gotHash -ne $env:ORT_WIN_SHA256.ToLowerInvariant()) {
+            Write-Error "ONNX Runtime SHA-256 Mismatch: erwartet $($env:ORT_WIN_SHA256), erhalten $gotHash"
+            exit 1
+          }
           Expand-Archive -Path ort-tmp/ort.zip -DestinationPath ort-tmp/ext -Force
           $ortDll = Get-ChildItem ort-tmp/ext -Recurse -File -Filter 'onnxruntime.dll' | Select-Object -First 1
           if (-not $ortDll) { Write-Error "onnxruntime.dll nicht im ONNX-Runtime-Archiv gefunden"; exit 1 }
           Copy-Item $ortDll.FullName crates/cd-ocr/vendor/onnxruntime.dll -Force
           Copy-Item $ortDll.FullName ort-tmp/onnxruntime.dll -Force
-      - name: Clippy prüfen
+      - name: Clippy prüfen (Embedded-ORT)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cargo clippy --workspace --all-targets --features cd-ocr/embed-win-ort -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Tests ausführen (Live-ORT)
+      - name: Clippy prüfen (Store-Modus)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Tests ausführen (Workspace + Live-ORT)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $env:CARGODECK_REQUIRE_LIVE_ORT = '1'
           $env:ORT_DYLIB_PATH = (Resolve-Path 'ort-tmp/onnxruntime.dll').Path
-          cargo test --workspace --features cd-ocr/embed-win-ort
+          cargo test --workspace --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Tests ausführen (Embedded-ORT ohne ORT_DYLIB_PATH)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $verifyLocal = Join-Path $env:RUNNER_TEMP 'cd-ort-verify-local'
+          Remove-Item -Recurse -Force $verifyLocal -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $verifyLocal | Out-Null
+          try {
+            Remove-Item Env:ORT_DYLIB_PATH -ErrorAction SilentlyContinue
+            $env:LOCALAPPDATA = $verifyLocal
+            $env:CARGODECK_REQUIRE_LIVE_ORT = '1'
+            cargo test -p cd-ocr --no-fail-fast --features cd-ocr/embed-win-ort
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $rtDir = Join-Path $verifyLocal 'CargoDeck\rt\v2'
+            $extractedDll = Get-ChildItem -Path $rtDir -File -Filter 'onnxruntime*.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $extractedDll) {
+              throw "Eingebettete onnxruntime*.dll wurde im Verify-Lauf nicht nach $rtDir extrahiert"
+            }
+            Write-Host "Verify Embedded-ORT OK: $($extractedDll.FullName) ($($extractedDll.Length) Bytes)"
+          } finally {
+            Remove-Item -Recurse -Force $verifyLocal -ErrorAction SilentlyContinue
+          }
       - name: Temporäre ORT-Dateien aufräumen
         if: always()
         shell: pwsh
@@ -120,6 +154,11 @@ jobs:
           $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v$($env:ORT_VERSION)/onnxruntime-win-x64-$($env:ORT_VERSION).zip"
           New-Item -ItemType Directory -Force ort-tmp, crates/cd-ocr/vendor | Out-Null
           Invoke-WebRequest -Uri $ortUrl -OutFile ort-tmp/ort.zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath ort-tmp/ort.zip).Hash.ToLowerInvariant()
+          if ($gotHash -ne $env:ORT_WIN_SHA256.ToLowerInvariant()) {
+            Write-Error "ONNX Runtime SHA-256 Mismatch: erwartet $($env:ORT_WIN_SHA256), erhalten $gotHash"
+            exit 1
+          }
           Expand-Archive -Path ort-tmp/ort.zip -DestinationPath ort-tmp/ext -Force
           $ortDll = Get-ChildItem ort-tmp/ext -Recurse -File -Filter 'onnxruntime.dll' | Select-Object -First 1
           if (-not $ortDll) { Write-Error "onnxruntime.dll nicht im ONNX-Runtime-Archiv gefunden"; exit 1 }

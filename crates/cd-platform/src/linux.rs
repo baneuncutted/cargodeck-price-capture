@@ -777,6 +777,7 @@ struct WaylandDragState {
     pending_origin: (i32, i32),
     commit_pending: bool,
     commit_at: Option<Instant>,
+    commit_gen: u64,
 }
 
 impl WaylandDragState {
@@ -785,6 +786,20 @@ impl WaylandDragState {
         self.dragging = false;
         self.commit_pending = false;
         self.commit_at = None;
+    }
+
+    /// Advances the monotonic drag frame generation so stale background redraws or KWin
+    /// pre-configure callbacks can never prematurely ack a later drag commit.
+    fn next_frame_gen(&mut self) -> u64 {
+        self.commit_gen = self.commit_gen.wrapping_add(1);
+        if self.commit_gen == 0 {
+            self.commit_gen = 1;
+        }
+        self.commit_gen
+    }
+
+    fn active_frame_gen(&self) -> u64 {
+        self.commit_gen
     }
 
     fn live_origin(&self, last_origin: (i32, i32)) -> (i32, i32) {
@@ -852,17 +867,23 @@ impl WaylandDragState {
         self.pending_origin = target;
         self.commit_pending = true;
         self.commit_at = Some(now);
+        self.next_frame_gen();
         Some((target.0 - mon_rect.0, target.1 - mon_rect.1))
     }
 
-    fn on_commit_acked(&mut self, last_origin: &mut (i32, i32)) -> bool {
-        if !self.commit_pending {
+    fn on_commit_acked_gen(&mut self, gen: u64, last_origin: &mut (i32, i32)) -> bool {
+        if !self.commit_pending || gen != self.commit_gen {
             return false;
         }
         *last_origin = self.pending_origin;
         self.commit_pending = false;
         self.commit_at = None;
         true
+    }
+
+    #[cfg(test)]
+    fn on_commit_acked(&mut self, last_origin: &mut (i32, i32)) -> bool {
+        self.on_commit_acked_gen(self.commit_gen, last_origin)
     }
 
     fn on_release(&mut self, last_origin: &mut (i32, i32)) -> DragReleaseOutcome {
@@ -1064,6 +1085,7 @@ fn should_commit_on_configure(
 }
 
 struct ResizeSyncTag(u64);
+struct DragFrameTag(u64);
 
 fn output_rect_from_info(
     info: &smithay_client_toolkit::output::OutputInfo,
@@ -1691,6 +1713,28 @@ impl Dispatch<wl_callback::WlCallback, ResizeSyncTag> for WaylandOverlayState {
     }
 }
 
+impl Dispatch<wl_callback::WlCallback, DragFrameTag> for WaylandOverlayState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        data: &DragFrameTag,
+        _conn: &WlConnection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. })
+            && state.layer.is_some()
+            && state.drag.on_commit_acked_gen(data.0, &mut state.last_origin)
+        {
+            if let Some((lw, lh)) = state.current_logical_size() {
+                if let Ok(mut b) = state.bounds_shared.lock() {
+                    *b = Some((state.last_origin.0, state.last_origin.1, lw, lh));
+                }
+            }
+        }
+    }
+}
+
 impl CompositorHandler for WaylandOverlayState {
     fn scale_factor_changed(
         &mut self,
@@ -1735,13 +1779,6 @@ impl CompositorHandler for WaylandOverlayState {
         }
         self.frame_pending = false;
         self.frame_requested_at = None;
-        if self.drag.on_commit_acked(&mut self.last_origin) {
-            if let Some((lw, lh)) = self.current_logical_size() {
-                if let Ok(mut b) = self.bounds_shared.lock() {
-                    *b = Some((self.last_origin.0, self.last_origin.1, lw, lh));
-                }
-            }
-        }
         if self.pending_alpha_redraw
             && self.configured
             && !self.awaiting_resize_configure
@@ -1935,8 +1972,11 @@ impl LayerShellHandler for WaylandOverlayState {
         if is_move_only_drag {
             // Do NOT ack drag commits in configure() (KWin sends configure before moving the
             // surface, causing drag oscillation) and skip the redundant SHM buffer copy.
+            // Advance DragFrameTag so any pre-configure frame callback is ignored once KWin
+            // asks us to ack and re-commit the move.
+            let gen = self.drag.next_frame_gen();
             let surf = layer.wl_surface();
-            surf.frame(&self.qh, surf.clone());
+            surf.frame(&self.qh, DragFrameTag(gen));
             layer.commit();
             return;
         }
@@ -2155,8 +2195,9 @@ impl PointerHandler for WaylandOverlayState {
                             self.current_cfg.custom_x = Some(live.0);
                             self.current_cfg.custom_y = Some(live.1);
                             if let Some(ref layer) = self.layer {
+                                let gen = self.drag.active_frame_gen();
                                 let surf = layer.wl_surface();
-                                surf.frame(&self.qh, surf.clone());
+                                surf.frame(&self.qh, DragFrameTag(gen));
                                 layer.set_anchor(Anchor::TOP | Anchor::LEFT);
                                 layer.set_margin(rel_y, 0, 0, rel_x);
                                 layer.commit();
@@ -4775,7 +4816,9 @@ fn keycode_to_keysym_levels(
         return (0, 0);
     };
     let group = ((u16::from(state) >> 13) & 0x3) as usize;
-    let g_col = group * 2;
+    // Core X11 GetKeyboardMapping only exposes groups 0..=1 in columns 0..4; columns 4..6 carry
+    // AltGr (ISO Level 3/4) symbols, so group >= 2 falls back to row[0..2].
+    let g_col = if group == 1 { 2 } else { 0 };
     let g_unshifted = row.get(g_col).copied().unwrap_or(0);
     let g_shifted = row.get(g_col + 1).copied().unwrap_or(0);
     if g_unshifted != 0 || g_shifted != 0 {
@@ -6865,13 +6908,15 @@ fn escape_desktop_exec_arg(raw: &str) -> Result<String, String> {
     if raw.contains(['\n', '\r', '\0']) {
         return Err("autostart executable path contains forbidden control characters".to_string());
     }
+    // Freedesktop Desktop Entry two-pass escaping: general string-value unescaping runs before
+    // quoted Exec= unescaping, so each escaped character needs a double backslash prefix.
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '$' => out.push_str("\\$"),
-            '`' => out.push_str("\\`"),
+            '\\' => out.push_str(r"\\\\"),
+            '"' => out.push_str(r#"\\""#),
+            '$' => out.push_str(r"\\$"),
+            '`' => out.push_str(r"\\`"),
             '%' => out.push_str("%%"),
             _ => out.push(ch),
         }
@@ -7147,6 +7192,13 @@ fn is_german_umlaut_layout_code(layout: &str) -> bool {
     matches!(layout, "de" | "at" | "ch")
 }
 
+fn keymap_has_base_odiaeresis(per_kc: u8, keysyms: &[u32]) -> bool {
+    per_kc > 0
+        && keysyms
+            .chunks_exact(per_kc as usize)
+            .any(|row| row[0] == 0x00f6)
+}
+
 fn x11_keymap_has_odiaeresis() -> bool {
     let has_display = std::env::var("DISPLAY")
         .map(|v| !v.trim().is_empty())
@@ -7158,7 +7210,7 @@ fn x11_keymap_has_odiaeresis() -> bool {
         return false;
     };
     let (_min_kc, per_kc, keysyms) = build_x11_keymap(&conn);
-    per_kc > 0 && keysyms.contains(&0x00f6)
+    keymap_has_base_odiaeresis(per_kc, &keysyms)
 }
 
 pub fn has_german_umlaut_layout() -> bool {
@@ -8530,14 +8582,69 @@ Output: 4 DP-4
 
     #[test]
     fn desktop_exec_escaping_backend_gating_cursor_offset_and_small_zone_clamping() {
-        // Desktop Exec= escaping rejects control chars and escapes \, ", $, `, %.
+        // Desktop Exec= two-pass escaping rejects control chars and escapes \, ", $, `, %.
         assert!(escape_desktop_exec_arg("/bin/app\nExec=evil").is_err());
         assert!(escape_desktop_exec_arg("/bin/app\rfoo").is_err());
         assert!(escape_desktop_exec_arg("/bin/app\0foo").is_err());
         assert_eq!(
             escape_desktop_exec_arg(r#"/opt/a\b"c$d`e%f"#).expect("escaped"),
-            r#"/opt/a\\b\"c\$d\`e%%f"#
+            r#"/opt/a\\\\b\\"c\\$d\\`e%%f"#
         );
+
+        // X11 base-column ö detection ignores AltGr / secondary-group ö keysyms.
+        assert!(!keymap_has_base_odiaeresis(0, &[0x00f6]));
+        assert!(!keymap_has_base_odiaeresis(
+            6,
+            &[0x003b, 0x003a, 0x00f6, 0x00d6, 0x00f6, 0x00d6]
+        ));
+        assert!(keymap_has_base_odiaeresis(
+            6,
+            &[0x0061, 0x0041, 0, 0, 0, 0, 0x00f6, 0x00d6, 0, 0, 0, 0]
+        ));
+
+        // Core X11 keymap group >= 2 falls back to row[0..2] instead of AltGr columns 4..5.
+        let syms_6: Vec<u32> = vec![
+            0x0071, 0x0051, // col 0..2: group 0 ('q', 'Q')
+            0x0061, 0x0041, // col 2..4: group 1 ('a', 'A')
+            0x0040, 0x20ac, // col 4..6: AltGr ('@', '€')
+        ];
+        assert_eq!(
+            keycode_to_keysym_levels(10, 6, &syms_6, 10, KeyButMask::from(0u16)),
+            (0x0071, 0x0051)
+        );
+        assert_eq!(
+            keycode_to_keysym_levels(10, 6, &syms_6, 10, KeyButMask::from(1u16 << 13)),
+            (0x0061, 0x0041)
+        );
+        assert_eq!(
+            keycode_to_keysym_levels(10, 6, &syms_6, 10, KeyButMask::from(2u16 << 13)),
+            (0x0071, 0x0051)
+        );
+        assert_eq!(
+            keycode_to_keysym_levels(10, 6, &syms_6, 10, KeyButMask::from(3u16 << 13)),
+            (0x0071, 0x0051)
+        );
+
+        // Monotonic DragFrameTag generation rejects stale pre-configure / prior-frame acks.
+        let mon: BoundsRect = (0, 0, 1920, 1080);
+        let win = (300, 200);
+        let t0 = Instant::now();
+        let mut origin = (100, 100);
+        let mut drag = WaylandDragState::default();
+        drag.on_press((50.0, 50.0), origin);
+        assert_eq!(drag.on_motion((70.0, 60.0), &mut origin, win, mon, t0), Some((120, 110)));
+        let pre_cfg_gen = drag.active_frame_gen();
+        // KWin configure() advances the frame generation before acking the move.
+        let post_cfg_gen = drag.next_frame_gen();
+        assert_ne!(pre_cfg_gen, post_cfg_gen);
+        // Stale pre-configure frame callback (or old background redraw) must NOT ack the commit!
+        assert!(!drag.on_commit_acked_gen(pre_cfg_gen, &mut origin));
+        assert_eq!(origin, (100, 100));
+        assert!(drag.commit_pending);
+        // Matching post-configure DragFrameTag acks cleanly and advances origin.
+        assert!(drag.on_commit_acked_gen(post_cfg_gen, &mut origin));
+        assert_eq!(origin, (120, 110));
+        assert!(!drag.commit_pending);
 
         // Unified capture backend gating.
         assert!(backend_available_with("grim", true, false, false, |_| true));

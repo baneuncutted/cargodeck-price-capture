@@ -197,7 +197,7 @@ Exec="$STARTER_EXEC"
 Icon=$ICON_ENTRY
 Terminal=false
 Categories=Game;Utility;
-StartupWMClass=cargodeck-scanner-bin
+StartupWMClass=$APPID
 EOF
 chmod 0644 "$APPS_DIR/$APPID.desktop"
 

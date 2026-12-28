@@ -49,7 +49,9 @@ use tokio::sync::{mpsc as tokio_mpsc, watch, Mutex as AsyncMutex, Notify};
 const MAX_LOG_LINES: usize = 160;
 const MAX_MANUAL_SCAN_BACKLOG: usize = 6;
 const MAX_LEDGER_EVENTS: usize = 20;
-const AUTOSTEP_COOLDOWN: Duration = Duration::from_secs(8);
+const AUTOSTEP_COOLDOWN: Duration = Duration::from_secs(12);
+const TRADE_DEDUP_WINDOW: Duration = Duration::from_secs(15);
+const MAX_RECENT_TRADE_DELTAS: usize = 32;
 const TELEMETRY_RELAY_MIN_INTERVAL: Duration = Duration::from_millis(1500);
 const TELEMETRY_RELAY_HEARTBEAT: Duration = Duration::from_secs(10);
 const OLED_IDLE_SECS: u64 = 60;
@@ -356,6 +358,27 @@ struct LedgerEvent {
     loc: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TradeSource {
+    Telemetry,
+    GameLog,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecentTradeDelta {
+    source: TradeSource,
+    delta: i64,
+    at: Instant,
+}
+
+fn trade_deltas_match(a: i64, b: i64) -> bool {
+    if (a > 0) != (b > 0) || a == 0 || b == 0 {
+        return false;
+    }
+    let tol = (a.abs().max(b.abs()) / 500).max(5);
+    (a - b).abs() <= tol
+}
+
 struct DeckRuntime {
     session_start: Instant,
     runs: u32,
@@ -364,6 +387,7 @@ struct DeckRuntime {
     trade_delta: i64,
     // Strictly in-memory baseline for delta computation; never serialized or logged.
     last_uec: Option<i64>,
+    recent_deltas: VecDeque<RecentTradeDelta>,
     events: VecDeque<LedgerEvent>,
     crash_warn: bool,
     crash_ship: String,
@@ -403,6 +427,7 @@ impl Default for DeckRuntime {
             loss_uec: 0,
             trade_delta: 0,
             last_uec: None,
+            recent_deltas: VecDeque::new(),
             events: VecDeque::new(),
             crash_warn: false,
             crash_ship: String::new(),
@@ -422,11 +447,54 @@ impl DeckRuntime {
         }
     }
 
+    fn prune_recent_deltas(&mut self, now: Instant) {
+        while let Some(front) = self.recent_deltas.front() {
+            if now.saturating_duration_since(front.at) > TRADE_DEDUP_WINDOW {
+                self.recent_deltas.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take_matching_delta(&mut self, other_source: TradeSource, delta: i64, now: Instant) -> bool {
+        self.prune_recent_deltas(now);
+        if let Some(pos) = self
+            .recent_deltas
+            .iter()
+            .position(|e| e.source == other_source && trade_deltas_match(e.delta, delta))
+        {
+            self.recent_deltas.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn note_recent_delta(&mut self, source: TradeSource, delta: i64, now: Instant) {
+        self.prune_recent_deltas(now);
+        self.recent_deltas.push_back(RecentTradeDelta { source, delta, at: now });
+        while self.recent_deltas.len() > MAX_RECENT_TRADE_DELTAS {
+            self.recent_deltas.pop_front();
+        }
+    }
+
     fn record_telemetry_uec(&mut self, uec: Option<i64>, loc: &str, sys: &str, time_hm: &str) {
+        self.record_telemetry_uec_at(uec, loc, sys, time_hm, Instant::now());
+    }
+
+    fn record_telemetry_uec_at(
+        &mut self,
+        uec: Option<i64>,
+        loc: &str,
+        sys: &str,
+        time_hm: &str,
+        now: Instant,
+    ) {
         let Some(u) = uec else { return };
         if let Some(prev) = self.last_uec {
             let delta = u.saturating_sub(prev);
-            if delta.abs() >= 500 {
+            if delta.abs() >= 500 && !self.take_matching_delta(TradeSource::GameLog, delta, now) {
                 if delta > 0 {
                     self.runs = self.runs.saturating_add(1);
                 }
@@ -443,9 +511,61 @@ impl DeckRuntime {
                     time: time_hm.to_string(),
                     loc: sys.trim().to_string(),
                 });
+                self.note_recent_delta(TradeSource::Telemetry, delta, now);
             }
         }
         self.last_uec = Some(u);
+    }
+
+    fn record_gamelog_trade(
+        &mut self,
+        kind: &str,
+        shop: &str,
+        loc: &str,
+        delta: i64,
+        time_hm: &str,
+    ) {
+        self.record_gamelog_trade_at(kind, shop, loc, delta, time_hm, Instant::now());
+    }
+
+    fn record_gamelog_trade_at(
+        &mut self,
+        kind: &str,
+        shop: &str,
+        loc: &str,
+        delta: i64,
+        time_hm: &str,
+        now: Instant,
+    ) {
+        if delta.abs() >= 500 && self.take_matching_delta(TradeSource::Telemetry, delta, now) {
+            // Enrich the already-recorded telemetry ledger entry in-place without double-counting.
+            if let Some(ev) = self.events.iter_mut().find(|ev| {
+                (ev.kind == "trade" || ev.kind == "cost") && trade_deltas_match(ev.delta, delta)
+            }) {
+                ev.kind = kind.to_string();
+                if !shop.trim().is_empty() {
+                    ev.label = shop.to_string();
+                }
+                if !loc.trim().is_empty() {
+                    ev.loc = loc.to_string();
+                }
+            }
+            return;
+        }
+        if kind.eq_ignore_ascii_case("sell") {
+            self.runs = self.runs.saturating_add(1);
+        }
+        self.trade_delta = self.trade_delta.saturating_add(delta);
+        self.push_event(LedgerEvent {
+            kind: kind.to_string(),
+            label: shop.to_string(),
+            delta,
+            time: time_hm.to_string(),
+            loc: loc.to_string(),
+        });
+        if delta.abs() >= 500 {
+            self.note_recent_delta(TradeSource::GameLog, delta, now);
+        }
     }
 }
 
@@ -691,6 +811,7 @@ struct OverlayRuntime {
     note: Option<String>,
     note_until: Option<Instant>,
     replan_waiting: bool,
+    replan_ack_rev: Option<i64>,
     offline_noted: bool,
     ghost_mul: f64,
     oled_dim: bool,
@@ -707,6 +828,7 @@ struct OverlayRuntime {
     last_auto_step_at: Option<Instant>,
     last_auto_step_key: String,
     autostep_done: HashSet<(String, usize)>,
+    autostep_in_flight: Option<(String, usize)>,
 }
 
 impl Default for OverlayRuntime {
@@ -730,6 +852,7 @@ impl Default for OverlayRuntime {
             note: None,
             note_until: None,
             replan_waiting: false,
+            replan_ack_rev: None,
             offline_noted: false,
             ghost_mul: 1.0,
             oled_dim: false,
@@ -746,6 +869,7 @@ impl Default for OverlayRuntime {
             last_auto_step_at: None,
             last_auto_step_key: String::new(),
             autostep_done: HashSet::new(),
+            autostep_in_flight: None,
         }
     }
 }
@@ -786,6 +910,7 @@ impl OverlayRuntime {
     }
 
     fn set_note(&mut self, text: impl Into<String>, secs: u64, notify: &Notify) {
+        self.offline_noted = false;
         self.note = Some(text.into());
         self.note_until = Some(Instant::now() + Duration::from_secs(secs));
         self.mark_activity(notify);
@@ -794,6 +919,7 @@ impl OverlayRuntime {
     fn clear_note(&mut self, notify: &Notify) {
         if self.note.take().is_some() || self.note_until.take().is_some() {
             self.replan_waiting = false;
+            self.replan_ack_rev = None;
             self.offline_noted = false;
             self.mark_dirty(notify);
         }
@@ -805,6 +931,7 @@ impl OverlayRuntime {
                 self.note = None;
                 self.note_until = None;
                 self.replan_waiting = false;
+                self.replan_ack_rev = None;
                 self.offline_noted = false;
                 self.mark_dirty_local();
             }
@@ -835,11 +962,15 @@ impl OverlayRuntime {
         }
 
         let mut cleared_replan = false;
-        if self.replan_waiting && ((new_rev > 0 && new_rev > self.last_rev) || route_changed) {
-            self.replan_waiting = false;
-            self.note = None;
-            self.note_until = None;
-            cleared_replan = true;
+        if self.replan_waiting {
+            let threshold = self.replan_ack_rev.unwrap_or(self.last_rev);
+            if route_changed || (new_rev > 0 && new_rev > threshold) {
+                self.replan_waiting = false;
+                self.replan_ack_rev = None;
+                self.note = None;
+                self.note_until = None;
+                cleared_replan = true;
+            }
         }
         if route_changed || new_rev > self.last_rev {
             self.last_rev = new_rev;
@@ -859,6 +990,7 @@ impl OverlayRuntime {
             self.grid_override = None;
             self.grid_manual = false;
             self.autostep_done.clear();
+            self.autostep_in_flight = None;
             self.last_auto_step_key.clear();
             self.last_auto_step_at = None;
             self.route_gen = self.route_gen.wrapping_add(1);
@@ -873,6 +1005,13 @@ impl OverlayRuntime {
                 self.last_auto_step_at = None;
                 self.autostep_done
                     .retain(|(aid, st)| !(aid == &new_aid && *st >= new_step));
+                if self
+                    .autostep_in_flight
+                    .as_ref()
+                    .is_some_and(|(aid, st)| aid == &new_aid && *st >= new_step)
+                {
+                    self.autostep_in_flight = None;
+                }
                 outcome = LiveDataUpdate::StepRewound {
                     aid: new_aid,
                     new_step,
@@ -1412,11 +1551,20 @@ impl AppContext {
         cvar.notify_all();
     }
 
-    fn mark_pair_stale_if_gen(&self, expected_gen: u64, lang: Lang, log_msg: bool) {
-        if self.pair_gen.load(Ordering::Acquire) != expected_gen {
-            return;
-        }
+    /// Advances `pair_gen` and clears `sync`'s pair-stale/backoff state atomically while caller
+    /// holds `shared` (preserving `shared -> sync.state` lock order).
+    fn bump_pair_gen_locked(&self, _st: &mut SharedState) -> u64 {
+        self.sync.clear_pair_stale();
+        let next = self.sync.sync_pair_gen();
+        self.pair_gen.store(next, Ordering::Release);
+        next
+    }
+
+    fn mark_pair_stale_if_gen(&self, expected_gen: u64, lang: Lang, log_msg: bool) -> bool {
         let mut st = self.lock_shared();
+        if self.pair_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         let was_stale = st.pair_stale;
         st.pair_stale = true;
         if log_msg && !was_stale {
@@ -1425,6 +1573,7 @@ impl AppContext {
         st.refresh_status_texts();
         drop(st);
         self.request_ui_repaint();
+        true
     }
 
     fn sync_platform_handles(&self) {
@@ -1468,30 +1617,33 @@ impl AppContext {
             let ovl = self.lock_ovl();
             extract_active_stop(&ovl.live_data)
         };
-        if let Some((aid, step, stop_name)) = active_info {
+        if let Some((aid, step, stop_name, stop_sys)) = active_info {
             let mut vt = self.lock_visit();
-            vt.mark_trade_step(&aid, &stop_name, step, shop_or_loc);
+            vt.mark_trade_step_with_sys(&aid, step, &stop_name, &stop_sys, shop_or_loc);
         }
     }
 
-    fn clear_pair_stale_if_set(&self) {
-        let transitioned = {
+    fn clear_pair_stale_if_gen(&self, expected_gen: u64) -> bool {
+        let (matched, transitioned) = {
             let mut st = self.lock_shared();
-            if st.pair_stale {
+            if self.pair_gen.load(Ordering::Acquire) != expected_gen {
+                (false, false)
+            } else if st.pair_stale {
                 st.pair_stale = false;
                 st.refresh_status_texts();
-                true
+                (true, true)
             } else {
-                false
+                (true, false)
             }
         };
         if transitioned {
             self.request_ui_repaint();
         }
+        matched
     }
 
-    fn wake_flush_if_alive(&self, web: bool) {
-        if self.sync.note_web_alive(web) {
+    fn wake_flush_if_alive(&self, expected_gen: u64, web: bool) {
+        if self.sync.note_web_alive_if_gen(expected_gen, web) {
             self.flush_notify.notify_one();
         }
     }
@@ -1738,7 +1890,39 @@ impl AppController {
             // Kick off startup tasks cleanly without blocking UI boot or `--run`.
             let boot_ctx = ctx.clone();
             let boot_cfg = initial_cfg;
+            let boot_shutdown = shutdown_rx.clone();
             rt.spawn(async move {
+                // Spawn PaddleOCR warm-up immediately (before deck/autostart awaits) so broken ORT
+                // surfaces fast at boot, while checking shutdown and reconciling against newer scans.
+                {
+                    let warm_ctx = boot_ctx.clone();
+                    let warm_shutdown = boot_shutdown.clone();
+                    tokio::spawn(async move {
+                        if *warm_shutdown.borrow() {
+                            return;
+                        }
+                        let paddle = Arc::clone(&warm_ctx.paddle);
+                        let res = tokio::task::spawn_blocking(move || paddle.warm_up()).await;
+                        if *warm_shutdown.borrow() {
+                            return;
+                        }
+                        let Ok(warm_outcome) = res else { return };
+                        let loaded_now = warm_ctx.paddle.is_loaded();
+                        let live_err = warm_ctx.paddle.load_error();
+                        let changed = {
+                            let mut st = warm_ctx.lock_shared();
+                            reconcile_ocr_warmup_state(
+                                &mut st,
+                                warm_outcome.map_err(|e| e.to_string()),
+                                loaded_now,
+                                live_err,
+                            )
+                        };
+                        if changed {
+                            warm_ctx.request_ui_repaint();
+                        }
+                    });
+                }
                 if boot_cfg.gamelog {
                     boot_ctx.glog_rescan_notify.notify_one();
                 }
@@ -1749,36 +1933,8 @@ impl AppController {
                     sync_deck_server(&boot_ctx).await;
                 }
                 #[cfg(windows)]
-                if from_updater && boot_cfg.autostart && !is_msix_packaged() {
+                if boot_cfg.autostart && !is_msix_packaged() {
                     let _ = tokio::task::spawn_blocking(|| set_autostart(true)).await;
-                }
-                // Warm up PaddleOCR in background so broken ORT / missing DLL surfaces at boot.
-                {
-                    let warm_ctx = boot_ctx.clone();
-                    tokio::spawn(async move {
-                        let paddle = Arc::clone(&warm_ctx.paddle);
-                        let res = tokio::task::spawn_blocking(move || paddle.warm_up()).await;
-                        match res {
-                            Ok(Ok(())) => {
-                                let mut st = warm_ctx.lock_shared();
-                                st.ocr_ready = true;
-                                st.ocr_error = None;
-                                drop(st);
-                                warm_ctx.request_ui_repaint();
-                            }
-                            Ok(Err(e)) => {
-                                let err_str = e.to_string();
-                                let mut st = warm_ctx.lock_shared();
-                                let lang = st.cfg.effective_lang();
-                                st.ocr_ready = false;
-                                st.ocr_error = Some(err_str.clone());
-                                st.push_log(tf(lang, "ocr_err", &[&err_str]));
-                                drop(st);
-                                warm_ctx.request_ui_repaint();
-                            }
-                            Err(_) => {}
-                        }
-                    });
                 }
                 {
                     let al_ctx = boot_ctx.clone();
@@ -1788,6 +1944,9 @@ impl AppController {
                 }
                 if !is_msix_packaged() {
                     tokio::time::sleep(Duration::from_secs(3)).await;
+                    if *boot_shutdown.borrow() {
+                        return;
+                    }
                     let should_check = {
                         let st = boot_ctx.lock_shared();
                         st.available_update.is_none()
@@ -1875,7 +2034,6 @@ impl AppController {
         let _ = self.ctx.shutdown_tx.send(true);
         self.ctx.tel_client.stop();
         self.ctx.overlay_win.hide();
-        self.ctx.paddle.unload();
         {
             let mut st = self.ctx.lock_shared();
             st.quit_requested = true;
@@ -1896,6 +2054,7 @@ impl AppController {
         if let Some(rt) = rt_opt {
             rt.shutdown_timeout(Duration::from_millis(500));
         }
+        let _ = self.ctx.paddle.try_unload();
         self.ctx.tray.close();
         self.ctx.hotkeys.stop();
         self.ctx.overlay_win.shutdown();
@@ -1976,7 +2135,7 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
         }
         UiCommand::SaveConfig(new_cfg) => apply_saved_config(ctx, new_cfg).await,
         UiCommand::PatchUrl(raw) => {
-            let (changed, valid, url, code, lang) = {
+            let (changed, valid, url, code, lang, req_gen) = {
                 let mut st = ctx.lock_shared();
                 let next = normalize_site_url(&raw);
                 if next != st.cfg.url {
@@ -1985,20 +2144,27 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
                     st.last_print = None;
                     st.save_cfg();
                     st.refresh_status_texts();
+                    let req_gen = ctx.bump_pair_gen_locked(&mut st);
                     (
                         true,
                         st.cfg.is_valid_code(),
                         st.cfg.url.clone(),
                         st.cfg.code.clone(),
                         st.cfg.effective_lang(),
+                        req_gen,
                     )
                 } else {
-                    (false, false, String::new(), String::new(), st.cfg.effective_lang())
+                    (
+                        false,
+                        false,
+                        String::new(),
+                        String::new(),
+                        st.cfg.effective_lang(),
+                        0,
+                    )
                 }
             };
             if changed {
-                let req_gen = ctx.pair_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                ctx.sync.clear_pair_stale();
                 ctx.paddle.clear_roi_cache();
                 reset_account_overlay_state(ctx);
                 ctx.ovl_poll_notify.notify_one();
@@ -2013,10 +2179,11 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
             }
         }
         UiCommand::PatchCode(raw) => {
-            let (changed, valid, url, code, lang) = {
+            let (changed, was_stale, valid, url, code, lang, req_gen) = {
                 let mut st = ctx.lock_shared();
                 let next = sanitize_pair_code(&raw);
                 let changed = next != st.cfg.code;
+                let was_stale = st.pair_stale;
                 st.cfg.code = next;
                 st.pair_stale = false;
                 if !st.cfg.is_valid_code() && st.running {
@@ -2027,16 +2194,17 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
                     st.save_cfg();
                 }
                 st.refresh_status_texts();
+                let req_gen = ctx.bump_pair_gen_locked(&mut st);
                 (
                     changed,
+                    was_stale,
                     st.cfg.is_valid_code(),
                     st.cfg.url.clone(),
                     st.cfg.code.clone(),
                     st.cfg.effective_lang(),
+                    req_gen,
                 )
             };
-            let req_gen = ctx.pair_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            ctx.sync.clear_pair_stale();
             if changed {
                 ctx.paddle.clear_roi_cache();
                 reset_account_overlay_state(ctx);
@@ -2045,6 +2213,10 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
                 if valid {
                     spawn_pair_validation_ping(ctx, req_gen, url, code, lang);
                 }
+            } else if was_stale && valid {
+                ctx.ovl_poll_notify.notify_one();
+                ctx.flush_notify.notify_one();
+                spawn_pair_validation_ping(ctx, req_gen, url, code, lang);
             }
             ctx.sync_platform_handles();
         }
@@ -2460,16 +2632,16 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
             ctx.sync_platform_handles();
         }
         UiCommand::SetOverlayOn(on) => {
-            {
+            let exited_test = {
                 let mut st = ctx.lock_shared();
+                let was_test = st.ovl_test_mode;
                 st.cfg.overlay = on;
-                if !on {
-                    st.ovl_test_mode = false;
-                }
+                st.ovl_test_mode = false;
                 let lang = st.cfg.effective_lang();
                 st.push_log(t_or(lang, if on { "ov_on" } else { "ov_off" }));
                 st.save_cfg();
-            }
+                was_test
+            };
             ctx.play_if_enabled(if on { SoundKind::On } else { SoundKind::Off });
             let (should_hide, restore_lock) = {
                 let mut ovl = ctx.lock_ovl();
@@ -2483,10 +2655,18 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
                     ovl.was_locked_before_picker = false;
                     ovl.grid_override = None;
                     ovl.grid_manual = false;
+                    ovl.grid_stage = 0;
+                    ovl.grid_stage_manual = false;
+                    ovl.grid_hold_until = None;
                     if !ovl.peeking {
                         ovl.visible = false;
                         hide = true;
                     }
+                } else if exited_test {
+                    ovl.grid_override = None;
+                    ovl.grid_manual = false;
+                    ovl.grid_stage = 0;
+                    ovl.grid_stage_manual = false;
                 }
                 ovl.mark_activity(&ctx.ovl_render_notify);
                 (hide, restore)
@@ -2840,12 +3020,19 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
 async fn handle_platform_event(ctx: &AppContext, ev: PlatformEvent) {
     match ev {
         PlatformEvent::HotkeyScan | PlatformEvent::TrayScan | PlatformEvent::IpcScan => {
-            let should_autostart = {
+            let need_start = {
                 let st = ctx.lock_shared();
-                !st.running && st.cfg.is_valid_code()
+                !st.running || !st.cfg.is_valid_code() || st.pair_stale
             };
-            if should_autostart {
+            if need_start {
                 start_scanner(ctx).await;
+            }
+            let can_scan = {
+                let st = ctx.lock_shared();
+                st.cfg.is_valid_code() && !st.pair_stale
+            };
+            if !can_scan {
+                return;
             }
             trigger_scan(ctx, false);
         }
@@ -3078,8 +3265,10 @@ fn reset_account_overlay_state(ctx: &AppContext) {
         ovl.picker_sel = 0;
         ovl.was_locked_before_picker = false;
         ovl.replan_waiting = false;
+        ovl.replan_ack_rev = None;
         ovl.offline_noted = false;
         ovl.autostep_done.clear();
+        ovl.autostep_in_flight = None;
         ovl.last_auto_step_key.clear();
         ovl.last_auto_step_at = None;
         ovl.route_gen = ovl.route_gen.wrapping_add(1);
@@ -3187,13 +3376,14 @@ async fn execute_overlay_route_cmd(
     id: Option<String>,
     allow_in_test_mode: bool,
 ) -> Result<Value, String> {
-    let (test_mode, url, code, lang) = {
+    let (test_mode, url, code, lang, req_gen) = {
         let st = ctx.lock_shared();
         (
             st.ovl_test_mode,
             st.cfg.url.clone(),
             st.cfg.code.clone(),
             st.cfg.effective_lang(),
+            ctx.pair_gen.load(Ordering::Acquire),
         )
     };
     if test_mode && !allow_in_test_mode {
@@ -3202,41 +3392,61 @@ async fn execute_overlay_route_cmd(
     if !cd_core::config::is_valid_pair_code(&code) {
         return Err(t_or(lang, "bad_code").to_string());
     }
-    if cmd == "replan" {
+    let start_route_gen = if cmd == "replan" {
         let mut ovl = ctx.lock_ovl();
-        ovl.replan_waiting = true;
+        ovl.replan_waiting = false;
+        ovl.replan_ack_rev = None;
         ovl.set_note(t_or(lang, "ov_replan_wait"), 10, &ctx.ovl_render_notify);
-    }
+        ovl.route_gen
+    } else {
+        0
+    };
 
-    let req_gen = ctx.pair_gen.load(Ordering::Acquire);
     match ctx
         .sync
         .post_overlay_cmd(&url, &code, cmd, id.as_deref())
         .await
     {
         Ok(val) => {
-            if ctx.pair_gen.load(Ordering::Acquire) != req_gen {
+            if !ctx.clear_pair_stale_if_gen(req_gen) {
                 return Ok(json!({ "ok": true, "web": false }));
             }
             let web = val.get("web").and_then(Value::as_bool).unwrap_or(false);
-            ctx.wake_flush_if_alive(web);
-            ctx.clear_pair_stale_if_set();
+            ctx.wake_flush_if_alive(req_gen, web);
             let mut extra_msg: Option<String> = None;
             if cmd == "replan" && !web {
                 let note = t_or(lang, "ov_replan_web");
                 extra_msg = Some(note.to_string());
                 let mut ovl = ctx.lock_ovl();
                 ovl.replan_waiting = false;
+                ovl.replan_ack_rev = None;
                 ovl.set_note(note, 12, &ctx.ovl_render_notify);
             }
             if cmd == "replan" && web {
-                // Absorb the command ACK's `rev++` without dismissing `replan_waiting` / note;
-                // only the browser's subsequent recalculated route (`rev > ack_rev`) clears it.
-                if let Some(ack_rev) = val.get("rev").and_then(Value::as_i64) {
-                    let mut ovl = ctx.lock_ovl();
-                    if ack_rev > ovl.last_rev {
-                        ovl.last_rev = ack_rev;
+                // Arm `replan_waiting` AFTER POST ACK using `ack_rev` + `start_route_gen` so an
+                // overlapping poll cannot prematurely dismiss the note on `rev == ack_rev` OR leave
+                // the note stuck if the browser's recalculated route (`last_rev > ack_rev`) already landed.
+                let ack_rev = val.get("rev").and_then(Value::as_i64);
+                let mut ovl = ctx.lock_ovl();
+                if ovl.route_gen != start_route_gen {
+                    ovl.replan_waiting = false;
+                    ovl.replan_ack_rev = None;
+                    ovl.clear_note(&ctx.ovl_render_notify);
+                } else if let Some(ar) = ack_rev {
+                    if ovl.last_rev > ar {
+                        ovl.replan_waiting = false;
+                        ovl.replan_ack_rev = None;
+                        ovl.clear_note(&ctx.ovl_render_notify);
+                    } else {
+                        if ar > ovl.last_rev {
+                            ovl.last_rev = ar;
+                        }
+                        ovl.replan_waiting = true;
+                        ovl.replan_ack_rev = Some(ar);
                     }
+                } else {
+                    ovl.replan_waiting = true;
+                    ovl.replan_ack_rev = None;
                 }
             } else if val.get("active").is_some() || val.get("pins").is_some() {
                 apply_live_data(ctx, val);
@@ -3250,10 +3460,10 @@ async fn execute_overlay_route_cmd(
             }
         }
         Err(SyncError::PairStale) => {
-            if ctx.pair_gen.load(Ordering::Acquire) == req_gen {
-                ctx.mark_pair_stale_if_gen(req_gen, lang, false);
+            if ctx.mark_pair_stale_if_gen(req_gen, lang, false) {
                 let mut ovl = ctx.lock_ovl();
                 ovl.replan_waiting = false;
+                ovl.replan_ack_rev = None;
                 ovl.set_note(t_or(lang, "pair_stale_ovl"), 15, &ctx.ovl_render_notify);
             }
             Err(t_or(lang, "pair_stale_ovl").to_string())
@@ -3262,6 +3472,7 @@ async fn execute_overlay_route_cmd(
             if cmd == "replan" {
                 let mut ovl = ctx.lock_ovl();
                 ovl.replan_waiting = false;
+                ovl.replan_ack_rev = None;
                 ovl.clear_note(&ctx.ovl_render_notify);
             }
             let err_str = e.to_string();
@@ -3290,7 +3501,36 @@ async fn send_overlay_route_cmd(ctx: &AppContext, cmd: &str, id: Option<String>)
 }
 
 async fn start_scanner(ctx: &AppContext) {
-    let (valid, compact_cleared, url, code, lang) = {
+    // If pair was marked stale, attempt a live ping first to re-verify before rejecting
+    // so users who re-linked the pair on the website are never deadlocked.
+    let stale_probe = {
+        let st = ctx.lock_shared();
+        if st.pair_stale
+            && !st.offline_demo
+            && st.cfg.is_valid_code()
+            && !ctx.sync.is_rate_limited()
+        {
+            Some((
+                st.cfg.url.clone(),
+                st.cfg.code.clone(),
+                ctx.pair_gen.load(Ordering::Acquire),
+            ))
+        } else {
+            None
+        }
+    };
+    let mut reverified_now = false;
+    if let Some((probe_url, probe_code, probe_gen)) = stale_probe {
+        if let Ok(resp) = ctx.sync.ping(&probe_url, &probe_code).await {
+            if ctx.clear_pair_stale_if_gen(probe_gen) {
+                ctx.wake_flush_if_alive(probe_gen, resp.web);
+                ctx.ovl_poll_notify.notify_one();
+                reverified_now = true;
+            }
+        }
+    }
+
+    let (valid, compact_cleared, url, code, lang, req_gen) = {
         let mut st = ctx.lock_shared();
         let lang = st.cfg.effective_lang();
         if !st.cfg.is_valid_code() || st.pair_stale {
@@ -3309,14 +3549,21 @@ async fn start_scanner(ctx: &AppContext) {
                 st.save_cfg();
             }
             st.switch_page_req = Some(4);
-            (false, was_compact, String::new(), String::new(), lang)
+            (false, was_compact, String::new(), String::new(), lang, 0)
         } else {
             st.running = true;
             st.last_print = None;
             st.refresh_status_texts();
             let msg = format_started_log(&st.cfg, lang, cfg!(windows));
             st.push_log(msg);
-            (true, false, st.cfg.url.clone(), st.cfg.code.clone(), lang)
+            (
+                true,
+                false,
+                st.cfg.url.clone(),
+                st.cfg.code.clone(),
+                lang,
+                ctx.pair_gen.load(Ordering::Acquire),
+            )
         }
     };
     if !valid {
@@ -3329,8 +3576,9 @@ async fn start_scanner(ctx: &AppContext) {
     ctx.play_if_enabled(SoundKind::On);
     ctx.sync_platform_handles();
 
-    let req_gen = ctx.pair_gen.load(Ordering::Acquire);
-    spawn_pair_validation_ping(ctx, req_gen, url, code, lang);
+    if !reverified_now {
+        spawn_pair_validation_ping(ctx, req_gen, url, code, lang);
+    }
 }
 
 fn spawn_pair_validation_ping(
@@ -3344,15 +3592,14 @@ fn spawn_pair_validation_ping(
     tokio::spawn(async move {
         match c.sync.ping(&url, &code).await {
             Ok(resp) => {
-                if c.pair_gen.load(Ordering::Acquire) != req_gen {
+                if !c.clear_pair_stale_if_gen(req_gen) {
                     return;
                 }
-                c.clear_pair_stale_if_set();
-                c.wake_flush_if_alive(resp.web);
+                c.wake_flush_if_alive(req_gen, resp.web);
                 c.request_ui_repaint();
             }
             Err(SyncError::PairStale) => {
-                c.mark_pair_stale_if_gen(req_gen, lang, true);
+                let _ = c.mark_pair_stale_if_gen(req_gen, lang, true);
             }
             Err(_) => {}
         }
@@ -3384,6 +3631,8 @@ async fn apply_saved_config(ctx: &AppContext, mut new_cfg: Config) {
         deck_changed,
         gamelog_changed,
         ovl_changed,
+        ovl_turned_off,
+        req_gen,
     ) = {
         let mut st = ctx.lock_shared();
         let old = st.cfg.clone();
@@ -3433,13 +3682,16 @@ async fn apply_saved_config(ctx: &AppContext, mut new_cfg: Config) {
         } else if tel_changed && new_cfg.tel_on && st.tel_status == TelemetryStatus::Off {
             st.tel_status = TelemetryStatus::Waiting;
         }
-        if code_changed || url_changed {
+        let req_gen = if code_changed || url_changed {
             st.pair_stale = false;
             st.last_print = None;
             if !st.cfg.is_valid_code() && st.running {
                 st.running = false;
             }
-        }
+            ctx.bump_pair_gen_locked(&mut st)
+        } else {
+            0
+        };
         if topmost_changed && new_cfg.topmost && st.is_wayland && !st.wayland_topmost_noted {
             st.wayland_topmost_noted = true;
             let lang = st.cfg.effective_lang();
@@ -3461,12 +3713,12 @@ async fn apply_saved_config(ctx: &AppContext, mut new_cfg: Config) {
             deck_changed,
             gamelog_changed,
             ovl_changed,
+            ovl_turned_off,
+            req_gen,
         )
     };
 
     if code_changed || url_changed {
-        let req_gen = ctx.pair_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        ctx.sync.clear_pair_stale();
         ctx.paddle.clear_roi_cache();
         reset_account_overlay_state(ctx);
         ctx.ovl_poll_notify.notify_one();
@@ -3521,12 +3773,38 @@ async fn apply_saved_config(ctx: &AppContext, mut new_cfg: Config) {
         }
     }
     if ovl_changed {
-        let mut ovl = ctx.lock_ovl();
-        if !new_cfg.ovl_oled {
-            ovl.clear_oled_idle();
+        let (should_hide, restore_lock) = {
+            let mut ovl = ctx.lock_ovl();
+            let mut hide = false;
+            let mut restore = false;
+            if !new_cfg.ovl_oled {
+                ovl.clear_oled_idle();
+            }
+            if ovl_turned_off {
+                if ovl.picker && ovl.was_locked_before_picker && new_cfg.ovl_locked == old_cfg.ovl_locked {
+                    restore = true;
+                }
+                ovl.picker = false;
+                ovl.was_locked_before_picker = false;
+                ovl.grid_override = None;
+                ovl.grid_manual = false;
+                ovl.grid_stage = 0;
+                ovl.grid_stage_manual = false;
+                ovl.grid_hold_until = None;
+                if !ovl.peeking {
+                    ovl.visible = false;
+                    hide = true;
+                }
+            }
+            ovl.mark_activity(&ctx.ovl_render_notify);
+            (hide, restore)
+        };
+        if restore_lock {
+            ctx.lock_shared().ovl_locked = true;
         }
-        ovl.mark_activity(&ctx.ovl_render_notify);
-        if new_cfg.overlay {
+        if should_hide {
+            ctx.overlay_win.hide();
+        } else if new_cfg.overlay {
             ctx.ovl_poll_notify.notify_one();
         }
     }
@@ -3583,21 +3861,25 @@ async fn capture_manual_scan_reserved(
 }
 
 fn trigger_scan(ctx: &AppContext, auto: bool) {
-    let (valid, running, shot_method, screen, lang) = {
+    let (valid, running, pair_stale, shot_method, screen, lang) = {
         let st = ctx.lock_shared();
         (
             st.cfg.is_valid_code(),
             st.running,
+            st.pair_stale,
             st.cfg.shot.clone(),
             st.cfg.screen.clone(),
             st.cfg.effective_lang(),
         )
     };
 
-    if !valid {
+    if !valid || pair_stale {
         if !auto {
             let mut st = ctx.lock_shared();
-            st.push_log(t_or(lang, "bad_code"));
+            st.push_log(t_or(
+                lang,
+                if pair_stale { "pair_stale_ovl" } else { "bad_code" },
+            ));
             st.refresh_status_texts();
             drop(st);
             ctx.play_if_enabled(SoundKind::Error);
@@ -3694,13 +3976,14 @@ enum PrepOcrOutcome {
 
 async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
     let auto = job.auto;
-    let (cfg, lang, prev_print, running) = {
+    let (cfg, lang, prev_print, running, mut req_gen) = {
         let st = ctx.lock_shared();
         (
             st.cfg.clone(),
             st.cfg.effective_lang(),
             st.last_print.clone(),
             st.running,
+            ctx.pair_gen.load(Ordering::Acquire),
         )
     };
     if auto && !running {
@@ -3709,6 +3992,8 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
     if !cfg.is_valid_code() {
         return;
     }
+    let cur_url = cfg.url.clone();
+    let mut cur_code = cfg.code.clone();
 
     let (raw_img, captured_at_ms) = match job.image {
         Some(img) => {
@@ -3822,7 +4107,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
         Err(_) => return,
     };
 
-    let (body, fingerprint) = match outcome {
+    let (mut body, fingerprint) = match outcome {
         PrepOcrOutcome::SkippedSameFrame => return,
         PrepOcrOutcome::BlackFrame => {
             if !auto {
@@ -3878,6 +4163,31 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
         }
     };
 
+    // Re-check pair generation after OCR completed so account/URL changes mid-OCR never
+    // send under an obsolete pair code or pollute the new account's dedup fingerprint.
+    if ctx.pair_gen.load(Ordering::Acquire) != req_gen {
+        if auto {
+            return;
+        }
+        let (next_url, next_code, next_gen, next_valid) = {
+            let st = ctx.lock_shared();
+            (
+                st.cfg.url.clone(),
+                st.cfg.code.clone(),
+                ctx.pair_gen.load(Ordering::Acquire),
+                st.cfg.is_valid_code(),
+            )
+        };
+        if !next_valid || next_url != cur_url {
+            return;
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("pair".to_string(), Value::String(next_code.clone()));
+        }
+        cur_code = next_code;
+        req_gen = next_gen;
+    }
+
     // Rate-limit guard before hitting the network.
     if ctx.sync.is_rate_limited() {
         if !auto {
@@ -3886,12 +4196,10 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
         return;
     }
 
-    let req_gen = ctx.pair_gen.load(Ordering::Acquire);
-
     // Pre-send web-alive check when pair is stale, pending queue is non-empty, or > 30s since last web=true.
     let queue_non_empty = !ctx.pending_queue.lock().await.is_empty();
     if ctx.sync.is_pair_stale() || queue_non_empty || !ctx.sync.web_alive_within(30) {
-        match ctx.sync.ping(&cfg.url, &cfg.code).await {
+        match ctx.sync.ping(&cur_url, &cur_code).await {
             Ok(ping) if !ping.web => {
                 if !auto {
                     enqueue_manual_scan(ctx, body, lang, None, true).await;
@@ -3899,10 +4207,9 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
                 return;
             }
             Ok(ping) => {
-                if ctx.pair_gen.load(Ordering::Acquire) != req_gen {
+                if !ctx.clear_pair_stale_if_gen(req_gen) {
                     return;
                 }
-                ctx.clear_pair_stale_if_set();
                 if queue_non_empty && ping.web {
                     flush_pending_now(ctx, true).await;
                     // Preserve strict FIFO ordering if flush stopped early on rate-limit or backoff.
@@ -3943,7 +4250,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
                 }
             }
             Err(SyncError::PairStale) => {
-                ctx.mark_pair_stale_if_gen(req_gen, lang, true);
+                let _ = ctx.mark_pair_stale_if_gen(req_gen, lang, true);
                 if !auto {
                     ctx.play_if_enabled(SoundKind::Error);
                 }
@@ -3972,14 +4279,32 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
         }
     }
 
-    // Send scan to `/api/pair/scan`.
-    match ctx.sync.send_scan(&cfg.url, &body).await {
+    // Send scan to `/api/pair/scan` (retry once without optional proof JPEG on HTTP 413).
+    let mut send_body = body;
+    let mut send_res = ctx.sync.send_scan(&cur_url, &send_body).await;
+    if matches!(send_res, Err(SyncError::HttpError { status: 413, .. })) {
+        let mut stripped = send_body.clone();
+        let had_image = stripped
+            .as_object_mut()
+            .and_then(|o| o.remove("image"))
+            .is_some();
+        if had_image {
+            send_res = ctx.sync.send_scan(&cur_url, &stripped).await;
+            send_body = stripped;
+        }
+    }
+
+    match send_res {
         Ok(resp) => {
-            // Commit frame deduplication fingerprint ONLY after the server accepts the scan.
-            ctx.lock_shared().last_print = Some(fingerprint);
-            if ctx.pair_gen.load(Ordering::Acquire) == req_gen {
-                ctx.clear_pair_stale_if_set();
-                ctx.wake_flush_if_alive(resp.web);
+            // Commit frame deduplication fingerprint ONLY after server accepts AND pair_gen matches.
+            {
+                let mut st = ctx.lock_shared();
+                if ctx.pair_gen.load(Ordering::Acquire) == req_gen {
+                    st.last_print = Some(fingerprint);
+                }
+            }
+            if ctx.clear_pair_stale_if_gen(req_gen) {
+                ctx.wake_flush_if_alive(req_gen, resp.web);
             }
             if resp.rows > 0 {
                 let station_sfx = if resp.station.is_empty() {
@@ -4025,19 +4350,19 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
             }
         }
         Err(SyncError::PairStale) => {
-            ctx.mark_pair_stale_if_gen(req_gen, lang, true);
+            let _ = ctx.mark_pair_stale_if_gen(req_gen, lang, true);
             if !auto {
                 ctx.play_if_enabled(SoundKind::Error);
             }
         }
         Err(SyncError::RateLimited { .. }) => {
             if !auto {
-                enqueue_manual_scan(ctx, body, lang, Some(t_or(lang, "rate_wait")), true).await;
+                enqueue_manual_scan(ctx, send_body, lang, Some(t_or(lang, "rate_wait")), true).await;
             }
         }
         Err(SyncError::ServerError { .. }) | Err(SyncError::Network(_)) => {
             if !auto {
-                enqueue_manual_scan(ctx, body, lang, Some(t_or(lang, "unreach")), true).await;
+                enqueue_manual_scan(ctx, send_body, lang, Some(t_or(lang, "unreach")), true).await;
             }
         }
         Err(e) => {
@@ -4121,31 +4446,56 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
         }
     }
 
+    let set_backoff_if_gen = |secs: u64, expected_gen: u64| {
+        let gen_changed = {
+            let _st = ctx.lock_shared();
+            if ctx.pair_gen.load(Ordering::Acquire) == expected_gen {
+                ctx.sync.set_flush_backoff(secs);
+                false
+            } else {
+                true
+            }
+        };
+        if gen_changed {
+            ctx.flush_notify.notify_one();
+        }
+    };
+
     if ctx.sync.is_pair_stale() || !ctx.sync.web_alive_within(12) {
         match ctx.sync.ping(&init_url, &init_code).await {
             Ok(p) if p.web => {
-                if ctx.pair_gen.load(Ordering::Acquire) != init_gen {
+                if !ctx.clear_pair_stale_if_gen(init_gen) {
+                    ctx.flush_notify.notify_one();
                     return;
                 }
-                ctx.clear_pair_stale_if_set();
             }
-            Ok(_) => return,
+            Ok(_) => {
+                if ctx.pair_gen.load(Ordering::Acquire) != init_gen {
+                    ctx.flush_notify.notify_one();
+                }
+                return;
+            }
             Err(SyncError::PairStale) => {
-                ctx.sync.set_flush_backoff(60);
-                ctx.mark_pair_stale_if_gen(init_gen, init_lang, true);
+                set_backoff_if_gen(60, init_gen);
+                let _ = ctx.mark_pair_stale_if_gen(init_gen, init_lang, true);
                 return;
             }
             Err(SyncError::Forbidden(_))
             | Err(SyncError::InvalidInput(_))
             | Err(SyncError::InvalidJson(_)) => {
-                ctx.sync.set_flush_backoff(60);
+                set_backoff_if_gen(60, init_gen);
                 return;
             }
             Err(SyncError::ServerError { .. }) | Err(SyncError::Network(_)) => {
-                ctx.sync.set_flush_backoff(15);
+                set_backoff_if_gen(15, init_gen);
                 return;
             }
-            Err(_) => return,
+            Err(_) => {
+                if ctx.pair_gen.load(Ordering::Acquire) != init_gen {
+                    ctx.flush_notify.notify_one();
+                }
+                return;
+            }
         }
     }
 
@@ -4191,7 +4541,20 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
             break;
         };
 
-        match ctx.sync.send_scan(&cur_url, &body).await {
+        // Retry once without optional proof JPEG on HTTP 413 and handle the full Result cleanly.
+        let mut send_res = ctx.sync.send_scan(&cur_url, &body).await;
+        if matches!(send_res, Err(SyncError::HttpError { status: 413, .. })) {
+            let mut stripped = body.clone();
+            let had_img = stripped
+                .as_object_mut()
+                .and_then(|o| o.remove("image"))
+                .is_some();
+            if had_img {
+                send_res = ctx.sync.send_scan(&cur_url, &stripped).await;
+            }
+        }
+
+        match send_res {
             Ok(resp) => {
                 ctx.sync.clear_flush_backoff();
                 {
@@ -4208,54 +4571,36 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
                     ctx.mark_trade_on_active_route(&resp.station);
                     last_ok_scan = Some((resp.rows, resp.station));
                 }
+                if !resp.web {
+                    stop_reason = FlushStopReason::WebOffline;
+                    break;
+                }
             }
             Err(SyncError::PairStale) => {
-                ctx.sync.set_flush_backoff(60);
+                set_backoff_if_gen(60, active_gen);
                 stop_reason = FlushStopReason::PairStale;
                 break;
             }
             Err(SyncError::Forbidden(_)) => {
-                ctx.sync.set_flush_backoff(60);
+                set_backoff_if_gen(60, active_gen);
                 stop_reason = FlushStopReason::Forbidden;
                 break;
             }
             Err(SyncError::RateLimited { .. }) => {
+                if ctx.pair_gen.load(Ordering::Acquire) != active_gen {
+                    ctx.flush_notify.notify_one();
+                }
                 stop_reason = FlushStopReason::RateLimited;
                 break;
             }
             Err(SyncError::ServerError { .. }) | Err(SyncError::Network(_)) => {
-                ctx.sync.set_flush_backoff(15);
+                set_backoff_if_gen(15, active_gen);
                 stop_reason = FlushStopReason::ServerOrNetworkError;
                 break;
             }
-            Err(SyncError::HttpError { status: 413, .. }) => {
-                // Retry once without the optional proof JPEG before dropping an oversized scan.
-                let mut trimmed = body.clone();
-                let had_img = trimmed
-                    .as_object_mut()
-                    .and_then(|o| o.remove("image"))
-                    .is_some();
-                let retry_ok = if had_img {
-                    ctx.sync.send_scan(&cur_url, &trimmed).await.ok()
-                } else {
-                    None
-                };
-                {
-                    let mut q = ctx.pending_queue.lock().await;
-                    if q.peek().is_some_and(|front| front == &body) {
-                        let _ = q.try_pop_front();
-                    }
-                }
-                if let Some(resp) = retry_ok {
-                    sent += 1;
-                    if resp.rows > 0 {
-                        ctx.mark_trade_on_active_route(&resp.station);
-                        last_ok_scan = Some((resp.rows, resp.station));
-                    }
-                }
-            }
             Err(SyncError::HttpError { status, message }) => {
-                // Malformed 4xx (excluding 401/403/404/413/429 handled above): drop item so queue isn't wedged.
+                // Terminal 4xx (excluding 401/403/404/429 handled above, or still-413 without image):
+                // drop item so queue isn't permanently wedged.
                 {
                     let mut q = ctx.pending_queue.lock().await;
                     if q.peek().is_some_and(|front| front == &body) {
@@ -4269,7 +4614,7 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
                 ));
             }
             Err(SyncError::InvalidInput(_)) | Err(SyncError::InvalidJson(_)) => {
-                ctx.sync.set_flush_backoff(60);
+                set_backoff_if_gen(60, active_gen);
                 stop_reason = FlushStopReason::InvalidInput;
                 break;
             }
@@ -4346,7 +4691,7 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                 }
                 secs = secs.wrapping_add(1);
 
-                // 1s: Windows auto-scan timer (gated on `ocr_ready`)
+                // 1s: Windows auto-scan timer (gated on `ocr_ready` and `!pair_stale`)
                 if cfg!(windows) {
                     let (want_auto, interval) = {
                         let st = ctx.lock_shared();
@@ -4354,6 +4699,7 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                             st.running
                                 && !st.busy
                                 && st.ocr_ready
+                                && !st.pair_stale
                                 && st.cfg.mode == "auto"
                                 && st.cfg.is_valid_code(),
                             st.cfg.interval.max(3) as u64,
@@ -4391,13 +4737,17 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                     ctx.lock_shared().set_raw_hotkey_status(hk);
                 }
 
-                // 30s: Background heartbeat ping when running and queue is empty + LAN IP refresh
+                // 30s: Background heartbeat ping (plus 60s stale recovery ping so re-linking on the
+                // website automatically clears `pair_stale` without deadlock) + LAN IP refresh
                 if secs % 30 == 0 {
                     let (should_ping, url, code, lang, check_lan_ip, req_gen) = {
                         let st = ctx.lock_shared();
+                        let normal_heartbeat =
+                            !st.pair_stale && st.running && st.pending_count == 0;
+                        let stale_recovery =
+                            st.pair_stale && (st.running || st.cfg.gamelog) && secs % 60 == 0;
                         (
-                            st.running
-                                && st.pending_count == 0
+                            (normal_heartbeat || stale_recovery)
                                 && st.cfg.is_valid_code()
                                 && !ctx.sync.is_rate_limited(),
                             st.cfg.url.clone(),
@@ -4410,13 +4760,12 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                     if should_ping {
                         match ctx.sync.ping(&url, &code).await {
                             Ok(resp) => {
-                                if ctx.pair_gen.load(Ordering::Acquire) == req_gen {
-                                    ctx.clear_pair_stale_if_set();
-                                    ctx.wake_flush_if_alive(resp.web);
+                                if ctx.clear_pair_stale_if_gen(req_gen) {
+                                    ctx.wake_flush_if_alive(req_gen, resp.web);
                                 }
                             }
                             Err(SyncError::PairStale) => {
-                                ctx.mark_pair_stale_if_gen(req_gen, lang, true);
+                                let _ = ctx.mark_pair_stale_if_gen(req_gen, lang, true);
                             }
                             Err(_) => {}
                         }
@@ -4561,101 +4910,88 @@ async fn poll_and_send_gamelog(ctx: &AppContext) {
         return;
     }
 
-    match ctx.sync.send_trades(&url, &code, &batch).await {
-        Ok(resp) => {
-            if ctx.pair_gen.load(Ordering::Acquire) == req_gen {
-                ctx.wake_flush_if_alive(resp.web);
-                ctx.clear_pair_stale_if_set();
-            }
-            if resp.saved > 0 {
-                let unique_rows = {
-                    let mut uniq: HashSet<(&str, &str, &str)> = HashSet::new();
-                    for r in resp.results.iter().filter(|r| r.ok) {
-                        uniq.insert((r.station.as_str(), r.item.as_str(), r.action.as_str()));
-                    }
-                    if uniq.is_empty() {
-                        resp.saved
-                    } else {
-                        uniq.len()
-                    }
-                };
-                let all_auto_ingested = resp.auto_saved > 0 && resp.auto_saved >= unique_rows;
+    let (resp, sent_trades, err) = ctx.sync.send_trades_with_progress(&url, &code, &batch).await;
+    let sent_count = sent_trades.min(batch.len());
 
-                let msg = t_or(lang, "glog_sent").replace("{n}", &resp.saved.to_string());
-                ctx.lock_shared().push_log(&msg);
-                ctx.play_if_enabled(SoundKind::Success);
-                if all_auto_ingested {
-                    ctx.notify_if_enabled(&msg);
-                } else {
-                    ctx.notify_if_enabled(t_or(lang, "gl_notify"));
-                }
+    if err.is_none() && ctx.clear_pair_stale_if_gen(req_gen) {
+        ctx.wake_flush_if_alive(req_gen, resp.web);
+    }
 
-                for r in &resp.results {
-                    if r.ok {
-                        let line = format_gamelog_trade_ok(
-                            lang, &r.item, &r.action, r.price, &r.station,
-                        );
-                        ctx.lock_shared().push_log(line);
-                        ctx.mark_trade_on_active_route(&r.station);
-                    }
-                }
-                if !resp.web && !all_auto_ingested {
-                    ctx.lock_shared().push_log(t_or(lang, "gl_web"));
-                }
-                for tr in &batch {
-                    if !tr.loc.is_empty() {
-                        ctx.mark_trade_on_active_route(&tr.loc);
-                    } else if !tr.shop.is_empty() {
-                        ctx.mark_trade_on_active_route(&tr.shop);
-                    }
-                    let delta = if tr.kind.eq_ignore_ascii_case("sell") {
-                        (tr.price * tr.qty).round() as i64
-                    } else {
-                        -((tr.price * tr.qty).round() as i64)
-                    };
-                    let mut dr = ctx.lock_deck_rt();
-                    if tr.kind.eq_ignore_ascii_case("sell") {
-                        dr.runs = dr.runs.saturating_add(1);
-                    }
-                    dr.trade_delta = dr.trade_delta.saturating_add(delta);
-                    dr.push_event(LedgerEvent {
-                        kind: tr.kind.clone(),
-                        label: tr.shop.clone(),
-                        delta,
-                        time: Local::now().format("%H:%M").to_string(),
-                        loc: tr.loc.clone(),
-                    });
-                }
+    if sent_count > 0 && resp.saved > 0 {
+        let needs_review = gamelog_needs_browser_review(&resp);
+        let msg = t_or(lang, "glog_sent").replace("{n}", &resp.saved.to_string());
+        ctx.lock_shared().push_log(&msg);
+        ctx.play_if_enabled(SoundKind::Success);
+        if !needs_review {
+            ctx.notify_if_enabled(&msg);
+        } else {
+            ctx.notify_if_enabled(t_or(lang, "gl_notify"));
+        }
+
+        for r in &resp.results {
+            if r.ok {
+                let line = format_gamelog_trade_ok(lang, &r.item, &r.action, r.price, &r.station);
+                ctx.lock_shared().push_log(line);
+                ctx.mark_trade_on_active_route(&r.station);
             }
         }
-        Err(SyncError::RateLimited { .. })
-        | Err(SyncError::ServerError { .. })
-        | Err(SyncError::Network(_)) => {
-            if let Some(watcher) = ctx
-                .gamelog_watcher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-            {
-                watcher.requeue(batch);
-            }
-            ctx.lock_shared()
-                .push_log(tf(lang, "gl_fail", &["retry"]));
+        if !resp.web && needs_review {
+            ctx.lock_shared().push_log(t_or(lang, "gl_web"));
         }
-        Err(SyncError::PairStale) => {
-            if let Some(watcher) = ctx
-                .gamelog_watcher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-            {
-                watcher.requeue(batch);
+        let hm = Local::now().format("%H:%M").to_string();
+        for tr in &batch[..sent_count] {
+            if !tr.loc.is_empty() {
+                ctx.mark_trade_on_active_route(&tr.loc);
+            } else if !tr.shop.is_empty() {
+                ctx.mark_trade_on_active_route(&tr.shop);
             }
-            ctx.mark_pair_stale_if_gen(req_gen, lang, true);
+            let delta = if tr.kind.eq_ignore_ascii_case("sell") {
+                (tr.price * tr.qty).round() as i64
+            } else {
+                -((tr.price * tr.qty).round() as i64)
+            };
+            ctx.lock_deck_rt()
+                .record_gamelog_trade(&tr.kind, &tr.shop, &tr.loc, delta, &hm);
         }
-        Err(e) => {
-            ctx.lock_shared()
-                .push_log(tf(lang, "gl_fail", &[&e.to_string()]));
+    }
+
+    if let Some(err) = err {
+        let remaining = batch[sent_count..].to_vec();
+        match err {
+            SyncError::RateLimited { .. }
+            | SyncError::ServerError { .. }
+            | SyncError::Network(_)
+            | SyncError::InvalidJson(_) => {
+                if !remaining.is_empty() {
+                    if let Some(watcher) = ctx
+                        .gamelog_watcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        watcher.requeue(remaining);
+                    }
+                }
+                ctx.lock_shared()
+                    .push_log(tf(lang, "gl_fail", &["retry"]));
+            }
+            SyncError::PairStale => {
+                if !remaining.is_empty() {
+                    if let Some(watcher) = ctx
+                        .gamelog_watcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        watcher.requeue(remaining);
+                    }
+                }
+                let _ = ctx.mark_pair_stale_if_gen(req_gen, lang, true);
+            }
+            other => {
+                ctx.lock_shared()
+                    .push_log(tf(lang, "gl_fail", &[&other.to_string()]));
+            }
         }
     }
     ctx.request_ui_repaint();
@@ -4673,14 +5009,53 @@ async fn refresh_auto_load_cache(ctx: &AppContext) {
 // Telemetry Loop (SC 5.0 gRPC + StopVisit/AutoStep + Audio Co-Pilot + Relay)
 // ============================================================================
 
+struct AutoStepInFlightGuard {
+    ovl_rt: Arc<Mutex<OverlayRuntime>>,
+    key: (String, usize),
+}
+
+impl Drop for AutoStepInFlightGuard {
+    fn drop(&mut self) {
+        let mut ovl = self.ovl_rt.lock().unwrap_or_else(|e| e.into_inner());
+        if ovl.autostep_in_flight.as_ref() == Some(&self.key) {
+            ovl.autostep_in_flight = None;
+        }
+    }
+}
+
+fn eval_landed_and_doors_transition(
+    last_known_landed: &mut Option<bool>,
+    last_known_doors_open: &mut Option<bool>,
+    landed: Option<bool>,
+    doors_open: Option<bool>,
+) -> (bool, bool, bool) {
+    let landed_changed = match (*last_known_landed, landed) {
+        (Some(prev), Some(cur)) => prev != cur,
+        _ => false,
+    };
+    let ramp_opened = matches!((*last_known_doors_open, doors_open), (Some(false), Some(true)));
+    let doors_changed = match (*last_known_doors_open, doors_open) {
+        (Some(prev), Some(cur)) => prev != cur,
+        _ => false,
+    };
+    if let Some(v) = landed {
+        *last_known_landed = Some(v);
+    }
+    if let Some(v) = doors_open {
+        *last_known_doors_open = Some(v);
+    }
+    (landed_changed, ramp_opened, landed_changed || doors_changed)
+}
+
 async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bool>) {
+    // Subscribe BEFORE spawning `run_loop` so initial status/state transitions are never missed.
+    let mut status_rx = ctx.tel_client.subscribe_status();
+    let mut state_rx = ctx.tel_client.subscribe_state();
     let client = Arc::clone(&ctx.tel_client);
     let runner = tokio::spawn(async move {
         client.run_loop().await;
     });
 
-    let mut status_rx = ctx.tel_client.subscribe_status();
-    let mut state_rx = ctx.tel_client.subscribe_state();
     let mut copilot = CopilotState::default();
     let mut last_relay_at: Option<Instant> = None;
     let mut last_relay_payload: Option<Value> = None;
@@ -4688,8 +5063,8 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
     let mut prev_status = TelemetryStatus::Off;
     let mut last_vis_key: Option<TelVisKey> = None;
     let mut last_idle_key: Option<TelIdleKey> = None;
-    let mut prev_landed: Option<bool> = None;
-    let mut prev_doors_open: Option<bool> = None;
+    let mut last_known_landed: Option<bool> = None;
+    let mut last_known_doors_open: Option<bool> = None;
     let mono_epoch = Instant::now();
 
     loop {
@@ -4729,8 +5104,8 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                     copilot.reset();
                     last_vis_key = None;
                     last_idle_key = None;
-                    prev_landed = None;
-                    prev_doors_open = None;
+                    last_known_landed = None;
+                    last_known_doors_open = None;
                 }
                 prev_status = eff_status;
                 if !test_mode {
@@ -4741,7 +5116,7 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
             res = state_rx.changed() => {
                 if res.is_err() { break; }
                 let next_tel = state_rx.borrow_and_update().clone();
-                let (cfg, lang, test_mode, pair_stale) = {
+                let (cfg, lang, test_mode, pair_stale, req_gen) = {
                     let mut st = ctx.lock_shared();
                     if !st.cfg.tel_on {
                         st.tel_state = None;
@@ -4749,8 +5124,8 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                         copilot.reset();
                         last_vis_key = None;
                         last_idle_key = None;
-                        prev_landed = None;
-                        prev_doors_open = None;
+                        last_known_landed = None;
+                        last_known_doors_open = None;
                         continue;
                     }
                     st.tel_state = next_tel.clone();
@@ -4759,6 +5134,7 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                         st.cfg.effective_lang(),
                         st.ovl_test_mode,
                         st.pair_stale,
+                        ctx.pair_gen.load(Ordering::Acquire),
                     )
                 };
                 if last_ui_tel_repaint.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
@@ -4770,8 +5146,8 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                     copilot.reset();
                     let had_vis = last_vis_key.take().is_some();
                     last_idle_key = None;
-                    prev_landed = None;
-                    prev_doors_open = None;
+                    last_known_landed = None;
+                    last_known_doors_open = None;
                     if had_vis && !test_mode {
                         ctx.lock_ovl().mark_activity(&ctx.ovl_render_notify);
                     }
@@ -4782,13 +5158,15 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                 let idle_key = TelIdleKey::from_tel(&tel);
                 let vis_changed = last_vis_key.as_ref() != Some(&vis_key);
                 let idle_changed = last_idle_key.as_ref() != Some(&idle_key);
-                let landed_changed = prev_landed != tel.landed;
-                let ramp_opened = prev_doors_open != Some(true) && tel.doors_open == Some(true);
-                let door_or_land_changed = landed_changed || prev_doors_open != tel.doors_open;
+                let (landed_changed, ramp_opened, door_or_land_changed) =
+                    eval_landed_and_doors_transition(
+                        &mut last_known_landed,
+                        &mut last_known_doors_open,
+                        tel.landed,
+                        tel.doors_open,
+                    );
                 last_vis_key = Some(vis_key);
                 last_idle_key = Some(idle_key);
-                prev_landed = tel.landed;
-                prev_doors_open = tel.doors_open;
 
                 // Never dirty the overlay from live telemetry while in test mode, and only
                 // reset the OLED idle timer on meaningful state transitions (ignoring FPS/ETA jitter).
@@ -4873,7 +5251,7 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                     }
                 }
 
-                // StopVisitTracker + AutoStep (8s retry cooldown + per-(route, step) done guard)
+                // StopVisitTracker + AutoStep (12s retry cooldown + in-flight + per-(route, step) done guard)
                 let can_send_autostep =
                     !pair_stale && !ctx.sync.is_pair_stale() && !ctx.sync.is_rate_limited();
                 if let Some((aid, step, next_stop_name)) =
@@ -4882,16 +5260,19 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                     let c = ctx.clone();
                     let url = cfg.url.clone();
                     let code = cfg.code.clone();
-                    let req_gen = ctx.pair_gen.load(Ordering::Acquire);
+                    let in_flight_guard = AutoStepInFlightGuard {
+                        ovl_rt: Arc::clone(&ctx.ovl_rt),
+                        key: (aid.clone(), step),
+                    };
                     tokio::spawn(async move {
+                        let _guard = in_flight_guard;
                         match c.sync.post_overlay_cmd(&url, &code, "next", None).await {
                             Ok(val) => {
-                                if c.pair_gen.load(Ordering::Acquire) != req_gen {
+                                if !c.clear_pair_stale_if_gen(req_gen) {
                                     return;
                                 }
                                 let web = val.get("web").and_then(Value::as_bool).unwrap_or(false);
-                                c.wake_flush_if_alive(web);
-                                c.clear_pair_stale_if_set();
+                                c.wake_flush_if_alive(req_gen, web);
                                 c.lock_ovl().autostep_done.insert((aid, step));
                                 c.lock_shared()
                                     .push_log(tf(lang, "tel_autostep_log", &[&next_stop_name]));
@@ -4903,7 +5284,7 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                                 }
                             }
                             Err(SyncError::PairStale) => {
-                                c.mark_pair_stale_if_gen(req_gen, lang, true);
+                                let _ = c.mark_pair_stale_if_gen(req_gen, lang, true);
                             }
                             Err(_) => {}
                         }
@@ -4928,17 +5309,15 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                             let c = ctx.clone();
                             let url = cfg.url.clone();
                             let code = cfg.code.clone();
-                            let req_gen = ctx.pair_gen.load(Ordering::Acquire);
                             tokio::spawn(async move {
                                 match c.sync.post_telemetry(&url, &code, &payload).await {
                                     Ok(web) => {
-                                        if c.pair_gen.load(Ordering::Acquire) == req_gen {
-                                            c.clear_pair_stale_if_set();
-                                            c.wake_flush_if_alive(web);
+                                        if c.clear_pair_stale_if_gen(req_gen) {
+                                            c.wake_flush_if_alive(req_gen, web);
                                         }
                                     }
                                     Err(SyncError::PairStale) => {
-                                        c.mark_pair_stale_if_gen(req_gen, lang, false);
+                                        let _ = c.mark_pair_stale_if_gen(req_gen, lang, false);
                                     }
                                     Err(_) => {}
                                 }
@@ -4960,18 +5339,19 @@ struct NextStopMeta {
     key: String,
 }
 
-fn autostep_arrived_next_matches(tel: &TelemetryState, next: &NextStopMeta) -> bool {
-    let on_site = tel.landed == Some(true) || (!tel.in_ship && tel.landed != Some(false));
-    if tel.loc.trim().is_empty() || !on_site {
-        return false;
-    }
-    if !norm_loc_match(&tel.loc, &next.name) {
+fn autostep_at_next_loc(tel: &TelemetryState, next: &NextStopMeta) -> bool {
+    if tel.loc.trim().is_empty() || !norm_loc_match(&tel.loc, &next.name) {
         return false;
     }
     let loc_path_joined = tel.loc_path.join(" ");
     let cur_sys = resolve_astro(&tel.system, &[&tel.loc, &loc_path_joined]).0;
     let next_sys = resolve_astro(&next.sys, &[&next.name, &next.place, &next.key]).0;
     cur_sys.is_empty() || next_sys.is_empty() || cur_sys.eq_ignore_ascii_case(&next_sys)
+}
+
+fn autostep_arrived_next_matches(tel: &TelemetryState, next: &NextStopMeta) -> bool {
+    let on_site = tel.landed == Some(true) || (!tel.in_ship && tel.landed != Some(false));
+    on_site && autostep_at_next_loc(tel, next)
 }
 
 fn evaluate_and_mark_autostep(
@@ -4991,10 +5371,12 @@ fn evaluate_and_mark_autostep(
     let (departed, visited_or_away) = {
         let mut vt = ctx.lock_visit();
         let dep = vt.update_with_sys(&aid, &cur_name, step, tel, now_ms, &cur_sys);
-        let at_next_now = next_opt
-            .as_ref()
-            .is_some_and(|n| autostep_arrived_next_matches(tel, n));
-        vt.note_away_from_next(&aid, step, at_next_now);
+        if tel.in_game && !tel.in_menu && !tel.loc.trim().is_empty() {
+            if let Some(n) = next_opt.as_ref() {
+                let at_next_loc = autostep_at_next_loc(tel, n);
+                vt.note_away_from_next(&aid, step, at_next_loc);
+            }
+        }
         let ok = vt.has_visited_or_traded(&aid, step) || vt.was_away_from_next(&aid, step);
         (dep, ok)
     };
@@ -5015,11 +5397,15 @@ fn evaluate_and_mark_autostep(
     if ovl.autostep_done.contains(&(aid.clone(), step)) {
         return None;
     }
+    if ovl.autostep_in_flight.is_some() {
+        return None;
+    }
     if !autostep_cooldown_ready(&ovl.last_auto_step_key, ovl.last_auto_step_at, &key, now) {
         return None;
     }
     ovl.last_auto_step_at = Some(now);
     ovl.last_auto_step_key = key;
+    ovl.autostep_in_flight = Some((aid.clone(), step));
     Some((aid, step, next.name))
 }
 
@@ -5047,7 +5433,7 @@ async fn overlay_poll_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<boo
             break;
         }
 
-        let (url, code, ovl_on, deck_on, ovl_vis, peeking, test_mode, lang) = {
+        let (url, code, ovl_on, deck_on, ovl_vis, peeking, test_mode, lang, req_gen) = {
             let st = ctx.lock_shared();
             let ovl = ctx.lock_ovl();
             (
@@ -5059,6 +5445,7 @@ async fn overlay_poll_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<boo
                 ovl.peeking,
                 st.ovl_test_mode,
                 st.cfg.effective_lang(),
+                ctx.pair_gen.load(Ordering::Acquire),
             )
         };
 
@@ -5067,16 +5454,14 @@ async fn overlay_poll_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<boo
             && (ovl_on || deck_on || peeking);
 
         if should_poll_now && (!test_mode || deck_on) {
-            let req_gen = ctx.pair_gen.load(Ordering::Acquire);
             match ctx.sync.get_overlay(&url, &code).await {
                 Ok(val) => {
-                    if ctx.pair_gen.load(Ordering::Acquire) != req_gen {
+                    if !ctx.clear_pair_stale_if_gen(req_gen) {
                         continue;
                     }
                     consec_net_errs = 0;
                     let web = val.get("web").and_then(Value::as_bool).unwrap_or(false);
-                    ctx.wake_flush_if_alive(web);
-                    ctx.clear_pair_stale_if_set();
+                    ctx.wake_flush_if_alive(req_gen, web);
                     {
                         let mut ovl = ctx.lock_ovl();
                         if ovl.offline_noted {
@@ -5086,15 +5471,14 @@ async fn overlay_poll_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<boo
                     apply_live_data(&ctx, val);
                 }
                 Err(SyncError::PairStale) => {
-                    if ctx.pair_gen.load(Ordering::Acquire) != req_gen {
+                    if !ctx.mark_pair_stale_if_gen(req_gen, lang, false) {
                         continue;
                     }
                     consec_net_errs = 0;
-                    ctx.mark_pair_stale_if_gen(req_gen, lang, false);
                     {
                         let mut ovl = ctx.lock_ovl();
                         ovl.replan_waiting = false;
-                        ovl.offline_noted = false;
+                        ovl.replan_ack_rev = None;
                         ovl.set_note(t_or(lang, "pair_stale_ovl"), 15, &ctx.ovl_render_notify);
                     }
                 }
@@ -5106,8 +5490,9 @@ async fn overlay_poll_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<boo
                     if consec_net_errs >= 3 && ovl_vis {
                         let mut ovl = ctx.lock_ovl();
                         ovl.replan_waiting = false;
-                        ovl.offline_noted = true;
+                        ovl.replan_ack_rev = None;
                         ovl.set_note(t_or(lang, "ov_offline"), 15, &ctx.ovl_render_notify);
+                        ovl.offline_noted = true;
                     }
                 }
                 Err(_) => {}
@@ -5149,13 +5534,12 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             break;
         }
 
-        let (cfg, lang, test_mode, test_kind, ovl_locked, tel_state, monitors) = {
+        let (cfg, lang, test_mode, ovl_locked, tel_state, monitors) = {
             let st = ctx.lock_shared();
             (
                 st.cfg.clone(),
                 st.cfg.effective_lang(),
                 st.ovl_test_mode,
-                st.ovl_test_kind,
                 st.ovl_locked,
                 st.tel_state.clone(),
                 st.monitors.clone(),
@@ -5217,7 +5601,10 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
         if snap.should_auto_hide() {
             if was_visible {
                 ctx.overlay_win.hide();
-                ctx.lock_ovl().visible = false;
+                let mut ovl = ctx.lock_ovl();
+                ovl.visible = false;
+                ovl.clear_oled_idle();
+                drop(ovl);
                 ctx.sync_platform_handles();
             }
             if cfg.ovl_autohide && !test_mode && sc_focused_now == Some(false) {
@@ -5287,7 +5674,6 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             prev_alpha,
             sc_mon_opt,
             need_ghost_poll,
-            route_gen,
             note_until,
             grid_hold_until,
             last_activity,
@@ -5321,7 +5707,6 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                 ovl.last_global_alpha,
                 ovl.sc_monitor.clone(),
                 ghost_poll,
-                ovl.route_gen,
                 ovl.note_until,
                 ovl.grid_hold_until,
                 ovl.last_activity,
@@ -5348,7 +5733,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             .map(|m| m.id.as_str())
             .unwrap_or(eff_monitor.as_str());
         let wl_scale = ctx.overlay_win.render_scale(scale_target);
-        let (dpi_scale, max_h) = select_monitor_metrics(
+        let (dpi_scale, _) = select_monitor_metrics(
             &monitors,
             &cfg.ovl_zone,
             &cfg.ovl_monitor,
@@ -5371,7 +5756,11 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             snap.ghost_mul = ovl.ghost_mul;
         }
 
-        let ghost_poll_after = snap.eff_locked() && cfg.ovl_ghost && !snap.peeking;
+        let mut ghost_poll_after = snap.eff_locked() && cfg.ovl_ghost && !snap.peeking;
+        let mut sleep_ovl_oled = cfg.ovl_oled;
+        let mut sleep_note_until = note_until;
+        let mut sleep_grid_hold_until = grid_hold_until;
+        let mut sleep_last_activity = last_activity;
 
         if !need_redraw && was_visible {
             if *shutdown_rx.borrow() {
@@ -5385,24 +5774,138 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                 ctx.lock_ovl().last_global_alpha = new_alpha;
             }
         } else {
-            // Defer sample_test_data / live_data cloning strictly to the redraw branch.
-            let (render_gen, snap_data, test_tel_opt) = {
-                let ovl = ctx.lock_ovl();
-                let rg = ovl.dirty_gen;
-                if test_mode {
-                    let (demo_tel, demo_data) = sample_test_data(test_kind);
-                    (rg, demo_data, Some(demo_tel))
+            // Re-snapshot `SharedState` + `OverlayRuntime` + `dirty_gen` atomically (lock order:
+            // `shared -> ovl_rt`) right before `spawn_blocking` so mid-await mutations can never be
+            // stamped as `rendered_gen` while rendering stale config/data.
+            let atomic_snap = {
+                let st = ctx.lock_shared();
+                let mut ovl = ctx.lock_ovl();
+                let active_now = st.cfg.overlay || st.ovl_test_mode || ovl.peeking;
+                if !active_now {
+                    None
                 } else {
-                    (rg, ovl.live_data.clone(), None)
+                    let cfg_r = st.cfg.clone();
+                    let lang_r = st.cfg.effective_lang();
+                    let test_mode_r = st.ovl_test_mode;
+                    let test_kind_r = st.ovl_test_kind;
+                    let ovl_locked_r = st.ovl_locked;
+                    let tel_state_r = st.tel_state.clone();
+                    let monitors_r = st.monitors.clone();
+
+                    let mut snap_r = OverlaySnapshot::from_config(&cfg_r, lang_r);
+                    snap_r.locked = ovl_locked_r;
+                    snap_r.test_mode = test_mode_r;
+                    snap_r.peeking = ovl.peeking;
+                    snap_r.sc_focused = if test_mode_r { None } else { ovl.sc_focused };
+                    snap_r.picker = ovl.picker;
+                    snap_r.picker_sel = ovl.picker_sel;
+                    snap_r.grid_override = ovl.grid_override;
+                    snap_r.grid_manual = ovl.grid_manual;
+                    snap_r.grid_stage = ovl.grid_stage;
+                    snap_r.grid_stage_manual = ovl.grid_stage_manual;
+                    snap_r.grid_cam = ovl.grid_cam;
+                    snap_r.note = ovl.active_note();
+                    if ovl.visible {
+                        snap_r.oled_dim = ovl.oled_dim;
+                        snap_r.oled_shift = ovl.oled_shift;
+                    } else {
+                        snap_r.oled_dim = false;
+                        snap_r.oled_shift = (0, 0);
+                    }
+                    snap_r.cm_rev = ovl.cm_rev;
+                    snap_r.grid_hold_active = ovl.check_grid_hold_active();
+                    let ghost_r =
+                        ovl.visible && snap_r.eff_locked() && cfg_r.ovl_ghost && !snap_r.peeking;
+                    snap_r.ghost_mul = if ghost_r { ovl.ghost_mul } else { 1.0 };
+
+                    if test_mode_r {
+                        let (demo_tel, demo_data) = sample_test_data(test_kind_r);
+                        snap_r.tel = Some(demo_tel);
+                        snap_r.data = demo_data;
+                    } else {
+                        snap_r.tel = tel_state_r;
+                        snap_r.data = ovl.live_data.clone();
+                    }
+
+                    Some((
+                        cfg_r,
+                        test_mode_r,
+                        monitors_r,
+                        ovl.dirty_gen,
+                        ovl.route_gen,
+                        ovl.sc_monitor.clone(),
+                        ovl.note_until,
+                        ovl.grid_hold_until,
+                        ovl.last_activity,
+                        snap_r,
+                    ))
                 }
             };
-            if let Some(demo_tel) = test_tel_opt {
-                snap.tel = Some(demo_tel);
-            }
-            snap.data = snap_data;
 
-            let clear_leg_track = route_gen != last_route_gen;
-            let click_through = snap.eff_locked();
+            let Some((
+                cfg_r,
+                test_mode_r,
+                monitors_r,
+                render_gen,
+                route_gen_r,
+                sc_mon_r,
+                note_until_r,
+                grid_hold_until_r,
+                last_activity_r,
+                snap_r,
+            )) = atomic_snap
+            else {
+                continue;
+            };
+
+            if snap_r.should_auto_hide() {
+                if was_visible {
+                    ctx.overlay_win.hide();
+                    let mut ovl = ctx.lock_ovl();
+                    ovl.visible = false;
+                    ovl.clear_oled_idle();
+                    drop(ovl);
+                    ctx.sync_platform_handles();
+                }
+                continue;
+            }
+
+            let eff_monitor_r = if cfg_r.ovl_monitor == "auto" {
+                sc_mon_r.clone().unwrap_or_else(|| "auto".to_string())
+            } else {
+                cfg_r.ovl_monitor.clone()
+            };
+            let resolved_mon_r = resolve_overlay_monitor(
+                &monitors_r,
+                &cfg_r.ovl_zone,
+                &cfg_r.ovl_monitor,
+                cfg_r.ovl_x,
+                cfg_r.ovl_y,
+                sc_mon_r.as_deref(),
+            );
+            let scale_target_r = resolved_mon_r
+                .as_ref()
+                .map(|m| m.id.as_str())
+                .unwrap_or(eff_monitor_r.as_str());
+            let wl_scale_r = ctx.overlay_win.render_scale(scale_target_r);
+            let (dpi_scale_r, max_h_r) = select_monitor_metrics(
+                &monitors_r,
+                &cfg_r.ovl_zone,
+                &cfg_r.ovl_monitor,
+                cfg_r.ovl_x,
+                cfg_r.ovl_y,
+                sc_mon_r.as_deref(),
+                wl_scale_r,
+            );
+
+            let clear_leg_track = route_gen_r != last_route_gen;
+            let click_through = snap_r.eff_locked();
+            ghost_poll_after = click_through && cfg_r.ovl_ghost && !snap_r.peeking;
+            sleep_ovl_oled = cfg_r.ovl_oled;
+            sleep_note_until = note_until_r;
+            sleep_grid_hold_until = grid_hold_until_r;
+            sleep_last_activity = last_activity_r;
+
             let visit_snap = ctx.lock_visit().clone();
             let auto_load_snap = ctx.lock_auto_load().clone();
             let prev_rend = renderer_opt.take();
@@ -5412,8 +5915,8 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                     rend.leg_track.clear();
                 }
                 rend.visit_tracker = visit_snap;
-                let want_grid = rend.want_cargo_grid(&snap, &auto_load_snap);
-                let frame = rend.render(&snap, &auto_load_snap, dpi_scale, max_h);
+                let want_grid = rend.want_cargo_grid(&snap_r, &auto_load_snap);
+                let frame = rend.render(&snap_r, &auto_load_snap, dpi_scale_r, max_h_r);
                 (rend, frame, want_grid)
             })
             .await;
@@ -5421,7 +5924,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                 break;
             };
             renderer_opt = Some(rend_back);
-            last_route_gen = route_gen;
+            last_route_gen = route_gen_r;
 
             // Re-check shutdown & active state after blocking render so hide/quit never flashes back.
             if *shutdown_rx.borrow() {
@@ -5438,31 +5941,37 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             }
 
             let frame_alpha = frame.global_alpha;
-            let concrete_monitor = resolved_mon
+            let concrete_monitor = resolved_mon_r
                 .as_ref()
                 .map(|m| m.id.clone())
-                .unwrap_or(eff_monitor);
+                .unwrap_or(eff_monitor_r);
             let win_cfg = OverlayWindowConfig {
                 visible: true,
                 click_through,
-                exclude_capture: cfg.ovl_exclude_capture && !test_mode,
-                zone: cfg.ovl_zone.clone(),
+                exclude_capture: cfg_r.ovl_exclude_capture && !test_mode_r,
+                zone: cfg_r.ovl_zone.clone(),
                 monitor: concrete_monitor,
-                custom_x: cfg.ovl_x,
-                custom_y: cfg.ovl_y,
+                custom_x: cfg_r.ovl_x,
+                custom_y: cfg_r.ovl_y,
                 global_alpha: frame_alpha,
             };
             ctx.overlay_win.update_frame(frame, win_cfg);
-            {
+            let became_visible = {
                 let mut ovl = ctx.lock_ovl();
+                let was_vis_now = ovl.visible;
                 ovl.rendered_gen = render_gen;
                 ovl.visible = true;
                 ovl.last_global_alpha = frame_alpha;
                 ovl.last_want_grid = want_grid;
-            }
-            if !was_visible {
+                if !was_vis_now {
+                    ovl.record_activity();
+                    sleep_last_activity = ovl.last_activity;
+                }
+                !was_vis_now
+            };
+            if became_visible {
                 ctx.sync_platform_handles();
-                if !test_mode && cfg.overlay {
+                if !test_mode_r && cfg_r.overlay {
                     ctx.ovl_poll_notify.notify_one();
                 }
             }
@@ -5505,18 +6014,18 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                         .unwrap_or(Duration::ZERO),
                 );
             }
-            if cfg.ovl_oled {
-                let idle = last_activity.elapsed();
+            if sleep_ovl_oled {
+                let idle = sleep_last_activity.elapsed();
                 if idle < Duration::from_secs(OLED_IDLE_SECS) {
                     consider(Duration::from_secs(OLED_IDLE_SECS).saturating_sub(idle));
                 } else {
                     consider(Duration::from_secs(15).saturating_sub(last_oled_tick.elapsed()));
                 }
             }
-            if let Some(u) = note_until {
+            if let Some(u) = sleep_note_until {
                 consider(u.saturating_duration_since(now));
             }
-            if let Some(u) = grid_hold_until {
+            if let Some(u) = sleep_grid_hold_until {
                 consider(u.saturating_duration_since(now));
             }
 
@@ -5641,11 +6150,12 @@ async fn sync_deck_server(ctx: &AppContext) {
 async fn handle_deck_command_async(ctx: AppContext, deck_cmd: DeckCmd) -> Value {
     match deck_cmd.cmd.as_str() {
         "scan" => {
-            let (valid, running, shot_method, screen, lang) = {
+            let (valid, running, pair_stale, shot_method, screen, lang) = {
                 let st = ctx.lock_shared();
                 (
                     st.cfg.is_valid_code(),
                     st.running,
+                    st.pair_stale,
                     st.cfg.shot.clone(),
                     st.cfg.screen.clone(),
                     st.cfg.effective_lang(),
@@ -5655,8 +6165,23 @@ async fn handle_deck_command_async(ctx: AppContext, deck_cmd: DeckCmd) -> Value 
                 let err = t_or(lang, "bad_code").to_string();
                 return json!({ "ok": false, "error": err, "msg": err });
             }
+            if pair_stale {
+                let err = t_or(lang, "pair_stale_ovl").to_string();
+                return json!({ "ok": false, "error": err, "msg": err });
+            }
             if !running {
                 start_scanner(&ctx).await;
+            }
+            {
+                let st = ctx.lock_shared();
+                if !st.cfg.is_valid_code() {
+                    let err = t_or(lang, "bad_code").to_string();
+                    return json!({ "ok": false, "error": err, "msg": err });
+                }
+                if st.pair_stale {
+                    let err = t_or(lang, "pair_stale_ovl").to_string();
+                    return json!({ "ok": false, "error": err, "msg": err });
+                }
             }
             let was_busy = {
                 let mut bl = ctx.scan_backlog.lock().unwrap_or_else(|e| e.into_inner());
@@ -6181,10 +6706,53 @@ async fn run_install_update(ctx: &AppContext) {
 
     match install_res {
         Ok(Ok(installed_ok)) => {
+            // Stop telemetry, hide overlay, release Deck TCP port, and spawn the updated binary
+            // BEFORE signalling `quit_requested` / `shutdown_tx` so the GUI never exits before
+            // the replacement process starts and a spawn error keeps all Tokio loops alive.
+            ctx.tel_client.stop();
+            ctx.overlay_win.hide();
+            ctx.lock_ovl().visible = false;
+            if let Some(h) = ctx.deck_holder.lock().await.handle.take() {
+                h.stop_async().await;
+            }
+            #[cfg(not(windows))]
+            if let Err(e) = spawn_updated_linux_binary(&installed_ok, was_running) {
+                let (want_deck, want_ovl) = {
+                    let mut st = ctx.lock_shared();
+                    st.cfg.pending_notes = prev_notes;
+                    st.cfg.last_seen_ver = prev_ver;
+                    st.save_cfg();
+                    st.deck_active = false;
+                    st.deck_bound_port = None;
+                    st.deck_url = None;
+                    st.deck_display_url = None;
+                    st.update_downloading = false;
+                    st.update_err = true;
+                    let msg = tf(lang, "upd_fail", &[&e]);
+                    st.update_msg = msg.clone();
+                    st.push_log(msg);
+                    (st.cfg.deck_on, st.cfg.overlay || st.ovl_test_mode)
+                };
+                if want_deck {
+                    sync_deck_server(ctx).await;
+                }
+                if want_ovl {
+                    ctx.lock_ovl().mark_activity(&ctx.ovl_render_notify);
+                }
+                ctx.request_ui_repaint();
+                ctx.play_if_enabled(SoundKind::Error);
+                return;
+            }
+            #[cfg(windows)]
+            let _ = installed_ok;
             {
                 let mut st = ctx.lock_shared();
                 st.update_downloading = false;
                 st.update_err = false;
+                st.deck_active = false;
+                st.deck_bound_port = None;
+                st.deck_url = None;
+                st.deck_display_url = None;
                 let msg = tf(lang, "upd_done", &[&release.version]);
                 st.update_msg = msg.clone();
                 st.push_log(msg);
@@ -6193,28 +6761,6 @@ async fn run_install_update(ctx: &AppContext) {
             ctx.notify_headless_wake();
             ctx.request_ui_repaint();
             let _ = ctx.shutdown_tx.send(true);
-            ctx.tel_client.stop();
-            ctx.overlay_win.hide();
-            if let Some(h) = ctx.deck_holder.lock().await.handle.take() {
-                h.stop_async().await;
-            }
-            #[cfg(not(windows))]
-            if let Err(e) = spawn_updated_linux_binary(&installed_ok, was_running) {
-                let mut st = ctx.lock_shared();
-                st.cfg.pending_notes = prev_notes;
-                st.cfg.last_seen_ver = prev_ver;
-                st.save_cfg();
-                st.quit_requested = false;
-                st.update_err = true;
-                let msg = tf(lang, "upd_fail", &[&e]);
-                st.update_msg = msg.clone();
-                st.push_log(msg);
-                drop(st);
-                ctx.request_ui_repaint();
-                return;
-            }
-            #[cfg(windows)]
-            let _ = installed_ok;
             cd_platform::wake_app_window_close();
             #[cfg(not(windows))]
             spawn_linux_exit_watchdog(ctx);
@@ -6382,6 +6928,70 @@ fn apply_ocr_failed_status(st: &mut SharedState, lang: Lang, err_str: &str) {
     st.status_sub = detail;
 }
 
+fn reconcile_ocr_warmup_state(
+    st: &mut SharedState,
+    warm_res: Result<(), String>,
+    is_loaded: bool,
+    live_load_error: Option<String>,
+) -> bool {
+    if is_loaded && live_load_error.is_none() {
+        let changed = !st.ocr_ready || st.ocr_error.is_some();
+        st.ocr_ready = true;
+        st.ocr_error = None;
+        return changed;
+    }
+    if let Some(err_str) = live_load_error {
+        let same_err = st.ocr_error.as_deref() == Some(err_str.as_str());
+        let changed = st.ocr_ready || !same_err;
+        let lang = st.cfg.effective_lang();
+        st.ocr_ready = false;
+        st.ocr_error = Some(err_str.clone());
+        if !same_err {
+            st.push_log(tf(lang, "ocr_err", &[&err_str]));
+        }
+        return changed;
+    }
+    match warm_res {
+        Ok(()) => {
+            if st.ocr_error.is_none() && !st.ocr_ready {
+                st.ocr_ready = true;
+                true
+            } else {
+                false
+            }
+        }
+        Err(err_str) => {
+            let same_err = st.ocr_error.as_deref() == Some(err_str.as_str());
+            let changed = st.ocr_ready || !same_err;
+            let lang = st.cfg.effective_lang();
+            st.ocr_ready = false;
+            st.ocr_error = Some(err_str.clone());
+            if !same_err {
+                st.push_log(tf(lang, "ocr_err", &[&err_str]));
+            }
+            changed
+        }
+    }
+}
+
+fn gamelog_needs_browser_review(resp: &cd_core::sync::TradeResponse) -> bool {
+    if let Some(rq) = resp.review_queued {
+        return rq > 0;
+    }
+    let unique_rows = {
+        let mut uniq: HashSet<(&str, &str, &str)> = HashSet::new();
+        for r in resp.results.iter().filter(|r| r.ok) {
+            uniq.insert((r.station.as_str(), r.item.as_str(), r.action.as_str()));
+        }
+        if uniq.is_empty() {
+            resp.saved
+        } else {
+            uniq.len()
+        }
+    };
+    !(resp.auto_saved > 0 && resp.auto_saved >= unique_rows)
+}
+
 fn apply_check_updates_result(
     st: &mut SharedState,
     lang: Lang,
@@ -6407,7 +7017,8 @@ fn apply_check_updates_result(
         }
         Err(e) => {
             st.update_err = true;
-            st.update_msg = tf(lang, "upd_err", &[&e]);
+            st.update_msg = t_or(lang, "upd_err").to_string();
+            st.push_log(tf(lang, "upd_fail", &[&e]));
         }
     }
 }
@@ -6605,6 +7216,7 @@ fn format_key_token(token: &str, lang: Lang) -> String {
         "backspace" => "Backspace".to_string(),
         "plus" => "+".to_string(),
         "minus" => "-".to_string(),
+        "less" => "<".to_string(),
         _ => {
             if cleaned.chars().count() == 1 {
                 cleaned.to_uppercase()
@@ -6871,7 +7483,7 @@ fn cargo_map_signature(data: &Value) -> String {
     format!("{id}|{used}|{blocks}")
 }
 
-fn extract_active_stop(data: &Value) -> Option<(String, usize, String)> {
+fn extract_active_stop(data: &Value) -> Option<(String, usize, String, String)> {
     let act = data.get("active")?.as_object()?;
     let aid = act.get("id").and_then(Value::as_str)?.to_string();
     let stops = act.get("stops")?.as_array()?;
@@ -6884,7 +7496,24 @@ fn extract_active_stop(data: &Value) -> Option<(String, usize, String)> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    Some((aid, step, name))
+    let sys_raw = stops[step]
+        .get("sys")
+        .or_else(|| stops[step].get("system"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let place = stops[step]
+        .get("place")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let key = stops[step]
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let stop_sys = resolve_astro(sys_raw, &[&name, place, key]).0;
+    Some((aid, step, name, stop_sys))
 }
 
 fn should_accept_ocr_text(auto: bool, joined: &str) -> bool {
@@ -7488,10 +8117,9 @@ mod tests {
     fn temp_cfg_path(tag: &str) -> PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "cd-ctrl-test-{tag}-{}-{n}.json",
-            std::process::id()
-        ))
+        std::env::temp_dir()
+            .join(format!("cd-ctrl-test-{}-{n}", std::process::id()))
+            .join(format!("{tag}.json"))
     }
 
     fn start_isolated_controller(cfg: Config, tag: &str) -> (AppController, PathBuf) {
@@ -7545,11 +8173,11 @@ mod tests {
     }
 
     #[test]
-    fn autostep_enforces_8s_retry_cooldown_per_route_step() {
+    fn autostep_enforces_12s_retry_cooldown_per_route_step() {
         let t0 = Instant::now();
         assert!(autostep_cooldown_ready("", None, "r1:0", t0));
-        assert!(!autostep_cooldown_ready("r1:0", Some(t0), "r1:0", t0 + Duration::from_secs(7)));
-        assert!(autostep_cooldown_ready("r1:0", Some(t0), "r1:0", t0 + Duration::from_secs(8)));
+        assert!(!autostep_cooldown_ready("r1:0", Some(t0), "r1:0", t0 + Duration::from_secs(11)));
+        assert!(autostep_cooldown_ready("r1:0", Some(t0), "r1:0", t0 + Duration::from_secs(12)));
         // Advancing to a new stop key does not wait on the prior stop's retry timer.
         assert!(autostep_cooldown_ready("r1:0", Some(t0), "r1:1", t0 + Duration::from_secs(1)));
     }
@@ -8128,12 +8756,26 @@ mod tests {
         st.update_checking = true;
         st.update_msg = t_or(Lang::De, "upd_checking").to_string();
 
-        // Error sets update_err = true and formatted upd_err message.
+        // Error sets update_err = true, re-translatable upd_err banner, and logs detailed upd_fail.
         apply_check_updates_result(&mut st, Lang::De, Err("timeout".to_string()));
         assert!(!st.update_checking);
         assert!(st.update_err);
-        assert_eq!(st.update_msg, tf(Lang::De, "upd_err", &["timeout"]));
+        assert_eq!(st.update_msg, t_or(Lang::De, "upd_err"));
+        assert!(is_upd_err_msg(&st.update_msg));
+        assert!(
+            st.log_lines
+                .front()
+                .is_some_and(|l| l.contains("timeout")),
+            "error detail must be pushed to log"
+        );
         assert!(st.snapshot().update_err);
+
+        // Language switch re-translates upd_err cleanly.
+        st.cfg.lang = "en".to_string();
+        st.refresh_localized_texts();
+        assert_eq!(st.update_msg, t_or(Lang::En, "upd_err"));
+        st.cfg.lang = "de".to_string();
+        st.refresh_localized_texts();
 
         // Available update clears update_err and leaves update_msg empty for first_release_note.
         let rel = ReleaseInfo {
@@ -8825,5 +9467,313 @@ mod tests {
         let live = json!({ "cargoMap": { "ship": "C2 Hercules", "used": 416 } });
         assert_eq!(matching_cargo_used_for_ship(&live, "c2 hercules"), 416);
         assert_eq!(matching_cargo_used_for_ship(&live, "Drake Caterpillar"), 0);
+    }
+
+    #[test]
+    fn deck_runtime_deduplicates_gamelog_and_telemetry_uec_both_orders() {
+        let t0 = Instant::now();
+
+        // Order 1: Telemetry fires first (+250k), then Game.log arrives 2s later (+250k).
+        let mut dr = DeckRuntime::default();
+        dr.record_telemetry_uec_at(Some(1_000_000), "Everus Harbor", "Stanton", "14:00", t0);
+        dr.record_telemetry_uec_at(
+            Some(1_250_000),
+            "Everus Harbor",
+            "Stanton",
+            "14:01",
+            t0 + Duration::from_secs(1),
+        );
+        dr.record_gamelog_trade_at(
+            "sell",
+            "Admin Office",
+            "Everus Harbor",
+            250_000,
+            "14:01",
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(dr.runs, 1, "single sell must not double-count runs");
+        assert_eq!(dr.trade_delta, 250_000);
+        assert_eq!(dr.events.len(), 1);
+        assert_eq!(dr.events[0].label, "Admin Office");
+
+        // Second identical trade right after IS counted cleanly.
+        dr.record_telemetry_uec_at(
+            Some(1_500_000),
+            "Everus Harbor",
+            "Stanton",
+            "14:02",
+            t0 + Duration::from_secs(5),
+        );
+        dr.record_gamelog_trade_at(
+            "sell",
+            "Admin Office",
+            "Everus Harbor",
+            250_000,
+            "14:02",
+            t0 + Duration::from_secs(6),
+        );
+        assert_eq!(dr.runs, 2);
+        assert_eq!(dr.trade_delta, 500_000);
+        assert_eq!(dr.events.len(), 2);
+
+        // Order 2: Game.log arrives first (-80k), then Telemetry arrives 1s later (-80k).
+        dr.record_gamelog_trade_at(
+            "buy",
+            "TDD",
+            "Area18",
+            -80_000,
+            "14:05",
+            t0 + Duration::from_secs(10),
+        );
+        dr.record_telemetry_uec_at(
+            Some(1_420_000),
+            "Area18",
+            "Stanton",
+            "14:05",
+            t0 + Duration::from_secs(11),
+        );
+        assert_eq!(dr.runs, 2);
+        assert_eq!(dr.trade_delta, 420_000);
+        assert_eq!(dr.events.len(), 3);
+    }
+
+    #[test]
+    fn reconcile_ocr_warmup_preserves_newer_scan_and_deduplicates_log() {
+        let mut st = make_shared_state(Config {
+            lang: "en".to_string(),
+            ..Config::default()
+        });
+        st.ocr_ready = false;
+        st.ocr_error = None;
+
+        // Newer scan succeeded (`is_loaded == true`) even if warm_up returned stale error.
+        assert!(reconcile_ocr_warmup_state(
+            &mut st,
+            Err("stale err".into()),
+            true,
+            None
+        ));
+        assert!(st.ocr_ready);
+        assert!(st.ocr_error.is_none());
+        assert!(st.log_lines.is_empty());
+
+        // Live load error logs once and deduplicates repeat error strings.
+        assert!(reconcile_ocr_warmup_state(
+            &mut st,
+            Err("ONNX Runtime library not found".into()),
+            false,
+            Some("ONNX Runtime library not found".into())
+        ));
+        assert!(!st.ocr_ready);
+        assert_eq!(st.log_lines.len(), 1);
+
+        assert!(!reconcile_ocr_warmup_state(
+            &mut st,
+            Err("ONNX Runtime library not found".into()),
+            false,
+            Some("ONNX Runtime library not found".into())
+        ));
+        assert_eq!(st.log_lines.len(), 1, "duplicate ocr_err must not re-log");
+    }
+
+    #[test]
+    fn landed_and_doors_transition_ignores_on_foot_none_excursions() {
+        let mut last_landed: Option<bool> = None;
+        let mut last_doors: Option<bool> = None;
+
+        // First ship sample establishes baseline without triggering transition.
+        assert_eq!(
+            eval_landed_and_doors_transition(&mut last_landed, &mut last_doors, Some(true), Some(false)),
+            (false, false, false)
+        );
+        // Opening ramp triggers ramp_opened.
+        assert_eq!(
+            eval_landed_and_doors_transition(&mut last_landed, &mut last_doors, Some(true), Some(true)),
+            (false, true, true)
+        );
+        // Stepping out on foot (`None, None`) keeps last_known values and triggers NO transition.
+        assert_eq!(
+            eval_landed_and_doors_transition(&mut last_landed, &mut last_doors, None, None),
+            (false, false, false)
+        );
+        assert_eq!(last_landed, Some(true));
+        assert_eq!(last_doors, Some(true));
+
+        // Stepping back into landed ship with ramp still open triggers NO transition.
+        assert_eq!(
+            eval_landed_and_doors_transition(&mut last_landed, &mut last_doors, Some(true), Some(true)),
+            (false, false, false)
+        );
+        // Taking off (`Some(true) -> Some(false)`) triggers landed_changed.
+        assert_eq!(
+            eval_landed_and_doors_transition(&mut last_landed, &mut last_doors, Some(false), Some(false)),
+            (true, false, true)
+        );
+    }
+
+    #[test]
+    fn gamelog_review_queued_avoids_false_browser_confirm_warnings() {
+        let dup_resp = cd_core::sync::TradeResponse {
+            web: false,
+            saved: 2,
+            auto_saved: 0,
+            review_queued: Some(0),
+            results: Vec::new(),
+            raw: json!({}),
+        };
+        assert!(
+            !gamelog_needs_browser_review(&dup_resp),
+            "reviewQueued=0 must suppress confirm-in-browser warning even when auto_saved=0"
+        );
+
+        let queued_resp = cd_core::sync::TradeResponse {
+            web: false,
+            saved: 2,
+            auto_saved: 1,
+            review_queued: Some(1),
+            results: Vec::new(),
+            raw: json!({}),
+        };
+        assert!(gamelog_needs_browser_review(&queued_resp));
+
+        // Legacy server omitting reviewQueued falls back cleanly to auto_saved >= unique_rows.
+        let legacy_auto = cd_core::sync::TradeResponse {
+            web: false,
+            saved: 1,
+            auto_saved: 1,
+            review_queued: None,
+            results: Vec::new(),
+            raw: json!({}),
+        };
+        assert!(!gamelog_needs_browser_review(&legacy_auto));
+    }
+
+    #[test]
+    fn replan_ack_rev_and_offline_note_isolation_and_less_token_format() {
+        let notify = Notify::new();
+        let mut ovl = OverlayRuntime::default();
+        let r1_rev5 = json!({ "rev": 5, "active": { "id": "r1", "step": 0 } });
+        ovl.update_live_data(r1_rev5, &notify);
+
+        // Armed replan with ack_rev=6 must NOT clear on rev=6, MUST clear on rev=7.
+        ovl.replan_waiting = true;
+        ovl.replan_ack_rev = Some(6);
+        ovl.set_note("recalculating", 10, &notify);
+        ovl.update_live_data(json!({ "rev": 6, "active": { "id": "r1", "step": 0 } }), &notify);
+        assert!(ovl.replan_waiting, "rev == ack_rev must not clear replan note");
+        assert!(ovl.note.is_some());
+
+        ovl.update_live_data(json!({ "rev": 7, "active": { "id": "r1", "step": 0 } }), &notify);
+        assert!(!ovl.replan_waiting, "rev > ack_rev must clear replan note");
+        assert!(ovl.replan_ack_rev.is_none());
+        assert!(ovl.note.is_none());
+
+        // `set_note` resets `offline_noted` so replacing an offline note does not leak the flag.
+        ovl.set_note("offline", 15, &notify);
+        ovl.offline_noted = true;
+        ovl.set_note("other note", 10, &notify);
+        assert!(!ovl.offline_noted);
+
+        // `format_key_token("less")` renders `<`.
+        assert_eq!(format_key_token("<less>", Lang::De), "<");
+        assert_eq!(format_key_token("less", Lang::En), "<");
+    }
+
+    #[test]
+    fn extract_active_stop_includes_system_and_autostep_in_flight_blocks_duplicates() {
+        let data = json!({
+            "active": {
+                "id": "r1",
+                "step": 0,
+                "stops": [
+                    { "name": "Pyro Gateway", "sys": "Stanton" },
+                    { "name": "Everus Harbor", "sys": "Stanton" }
+                ]
+            }
+        });
+        let (aid, step, name, sys) = extract_active_stop(&data).expect("active stop");
+        assert_eq!(aid, "r1");
+        assert_eq!(step, 0);
+        assert_eq!(name, "Pyro Gateway");
+        assert_eq!(sys, "Stanton");
+
+        // Verify `autostep_at_next_loc` matches location+system without requiring `landed == Some(true)`.
+        let next = NextStopMeta {
+            name: "Everus Harbor".to_string(),
+            sys: "Stanton".to_string(),
+            place: "Hurston".to_string(),
+            key: String::new(),
+        };
+        let flying_above_next = TelemetryState {
+            in_game: true,
+            in_ship: true,
+            landed: Some(false),
+            system: "Stanton".to_string(),
+            loc: "Everus Harbor".to_string(),
+            ..TelemetryState::default()
+        };
+        assert!(autostep_at_next_loc(&flying_above_next, &next));
+        assert!(!autostep_arrived_next_matches(&flying_above_next, &next));
+    }
+
+    #[test]
+    fn pair_gen_bump_syncs_with_sync_client_and_deck_scan_blocks_when_pair_stale() {
+        let mut cfg = Config {
+            lang: "en".to_string(),
+            code: "CARGODECK234".to_string(),
+            overlay: true,
+            sounds: false,
+            ..Config::default()
+        };
+        cfg.normalize();
+        let (ctrl, path) = start_isolated_controller(cfg, "pair-gen-and-stale-deck");
+
+        // Bump pair_gen inside lock_shared and confirm strict lockstep with sync_pair_gen().
+        let gen1 = {
+            let mut st = ctrl.ctx.lock_shared();
+            ctrl.ctx.bump_pair_gen_locked(&mut st)
+        };
+        assert_eq!(gen1, ctrl.ctx.sync.sync_pair_gen());
+        assert_eq!(gen1, ctrl.ctx.pair_gen.load(Ordering::Acquire));
+
+        // Stale gen (0) cannot mark pair_stale; matching gen (gen1) marks it.
+        assert!(!ctrl.ctx.mark_pair_stale_if_gen(0, Lang::En, false));
+        assert!(!ctrl.snapshot().pair_stale);
+        assert!(ctrl.ctx.mark_pair_stale_if_gen(gen1, Lang::En, false));
+        assert!(ctrl.snapshot().pair_stale);
+        assert!(!ctrl.ctx.clear_pair_stale_if_gen(0));
+        assert!(ctrl.snapshot().pair_stale);
+
+        // Flight-Deck `"scan"` command rejects cleanly with `pair_stale_ovl` when pair is stale.
+        let deck_res = {
+            let rt_guard = ctrl.rt.lock().unwrap();
+            let rt = rt_guard.as_ref().expect("runtime active");
+            rt.block_on(handle_deck_command_async(
+                ctrl.ctx.clone(),
+                DeckCmd {
+                    cmd: "scan".to_string(),
+                    reason: String::new(),
+                },
+            ))
+        };
+        assert_eq!(deck_res["ok"], false);
+        assert_eq!(deck_res["error"], t_or(Lang::En, "pair_stale_ovl"));
+
+        // SetOverlayOn(false) resets grid_stage and grid_stage_manual.
+        {
+            let mut ovl = ctrl.ctx.lock_ovl();
+            ovl.grid_stage = 2;
+            ovl.grid_stage_manual = true;
+        }
+        ctrl.send(UiCommand::SetOverlayOn(false));
+        wait_for(Duration::from_secs(2), || !ctrl.snapshot().cfg.overlay);
+        {
+            let ovl = ctrl.ctx.lock_ovl();
+            assert_eq!(ovl.grid_stage, 0);
+            assert!(!ovl.grid_stage_manual);
+        }
+
+        ctrl.shutdown();
+        let _ = std::fs::remove_file(&path);
     }
 }

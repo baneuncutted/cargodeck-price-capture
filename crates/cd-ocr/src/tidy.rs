@@ -62,6 +62,23 @@ fn strip_leading_zeros_before_digit(s: &str) -> &str {
     &s[i..]
 }
 
+/// Formats an ASCII digit string with canonical `,` thousands separators (`"1500"` -> `"1,500"`).
+fn format_thousands_commas(digits: &str) -> String {
+    if digits.len() <= 3 {
+        return digits.to_string();
+    }
+    let mut out = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
+    let rem = digits.len() % 3;
+    let mut idx = if rem == 0 { 3 } else { rem };
+    out.push_str(&digits[..idx]);
+    while idx < digits.len() {
+        out.push(',');
+        out.push_str(&digits[idx..idx + 3]);
+        idx += 3;
+    }
+    out
+}
+
 /// Normalizes a recognized OCR text line: strips spurious CJK glyphs and repairs commodity
 /// price prefixes, numeric formatting, and `/ SCU` or `/ UNIT` suffixes.
 pub fn tidy_line(raw: &str) -> String {
@@ -100,9 +117,11 @@ pub fn tidy_line(raw: &str) -> String {
                 .collect();
             let int_trimmed = strip_leading_zeros_before_digit(&int_digits);
             let int_part = if int_trimmed.is_empty() {
-                "0"
+                "0".to_string()
+            } else if !had_cur {
+                format_thousands_commas(int_trimmed)
             } else {
-                int_trimmed
+                int_trimmed.to_string()
             };
             format!("{int_part}.{}", &raw_n[sep + 1..])
         } else if THOU_RE.is_match(raw_n) {
@@ -110,7 +129,14 @@ pub fn tidy_line(raw: &str) -> String {
                 .chars()
                 .filter(|c| !matches!(c, '.' | ',' | '\'' | ' '))
                 .collect();
-            stripped.trim_start_matches('0').to_string()
+            let trimmed = stripped.trim_start_matches('0');
+            if trimmed.is_empty() {
+                String::new()
+            } else if !had_cur {
+                format_thousands_commas(trimmed)
+            } else {
+                trimmed.to_string()
+            }
         } else if DEC_RE.is_match(raw_n) {
             let dotted = raw_n.replace(',', ".");
             strip_leading_zeros_before_digit(&dotted).to_string()
@@ -123,23 +149,31 @@ pub fn tidy_line(raw: &str) -> String {
         if !n.is_empty() {
             let suf = if let Some(sc) = SUFFIX_RE.captures(suffix_raw) {
                 let full = sc.get(0).expect("full match");
-                let lead = sc.get(1).map_or("", |m| m.as_str());
-                let mut replace_end = full.end();
-                if let Some(g2) = sc.get(2) {
-                    if matches!(g2.as_str(), "0" | "1")
-                        && suffix_raw
-                            .as_bytes()
-                            .get(full.end())
-                            .is_some_and(|b| b.is_ascii_digit())
-                    {
-                        replace_end = g2.start();
+                let lead_match = sc.get(1).expect("lead match");
+                let token = &suffix_raw[lead_match.end()..full.end()];
+                if token.bytes().all(|b| b.is_ascii_digit()) {
+                    None
+                } else {
+                    let lead = lead_match.as_str();
+                    let mut replace_end = full.end();
+                    if let Some(g2) = sc.get(2) {
+                        if matches!(g2.as_str(), "0" | "1")
+                            && suffix_raw
+                                .as_bytes()
+                                .get(full.end())
+                                .is_some_and(|b| b.is_ascii_digit())
+                        {
+                            replace_end = g2.start();
+                        }
                     }
+                    Some(format!("{lead}SCU{}", &suffix_raw[replace_end..]))
                 }
-                format!("{lead}SCU{}", &suffix_raw[replace_end..])
             } else {
-                UNIT_SUFFIX_RE.replace(suffix_raw, "${1}UNIT").into_owned()
+                Some(UNIT_SUFFIX_RE.replace(suffix_raw, "${1}UNIT").into_owned())
             };
-            t = format!("{}{}{}", if had_cur { "¤" } else { "" }, n, suf);
+            if let Some(suf) = suf {
+                t = format!("{}{}{}", if had_cur { "¤" } else { "" }, n, suf);
+            }
         }
     }
 
@@ -193,7 +227,7 @@ mod tests {
         assert_eq!(tidy_line("¤1,25k / 5GU"), "¤1.25k / SCU");
         assert_eq!(tidy_line("¤00.5M / $cV"), "¤0.5M / SCU");
         assert_eq!(tidy_line("$420 / UM1T"), "¤420/ UNIT");
-        assert_eq!(tidy_line("* 2 500 / SCU"), "2500/ SCU");
+        assert_eq!(tidy_line("* 2 500 / SCU"), "2,500/ SCU");
     }
 
     #[test]
@@ -237,6 +271,34 @@ mod tests {
         assert_eq!(tidy_line("¤1,250 / SCU120"), "¤1250/ SCU120");
         assert_eq!(tidy_line("¤1,250 / SC120"), "¤1250/ SCU120");
         assert_eq!(tidy_line("¤1,250 / SCUHIGH"), "¤1250/ SCUHIGH");
+    }
+
+    #[test]
+    fn tidy_rejects_pure_digit_scu_tokens_so_ratios_never_become_fake_prices() {
+        assert_eq!(tidy_line("120 / 500"), "120 / 500");
+        assert_eq!(tidy_line("32 / 50 SCU"), "32 / 50 SCU");
+        assert_eq!(tidy_line("120 / 5000"), "120 / 5000");
+        assert_eq!(tidy_line("120 / 501"), "120 / 501");
+        assert_eq!(tidy_line("1,200 / 500"), "1,200 / 500");
+        // Non-digit OCR misreads containing letters/symbols still normalize cleanly.
+        assert_eq!(tidy_line("¤1,250 / 5C0"), "¤1250/ SCU");
+        assert_eq!(tidy_line("¤1,250 / 50U"), "¤1250/ SCU");
+    }
+
+    #[test]
+    fn tidy_preserves_canonical_thousands_commas_when_currency_missing() {
+        assert_eq!(tidy_line("1,500 / SCU"), "1,500/ SCU");
+        assert_eq!(tidy_line("1.500 / SCU"), "1,500/ SCU");
+        assert_eq!(tidy_line("1'500 / SCU"), "1,500/ SCU");
+        assert_eq!(tidy_line("1 500 / SCU"), "1,500/ SCU");
+        assert_eq!(tidy_line("1,234.50 / SCU"), "1,234.50/ SCU");
+        assert_eq!(tidy_line("1.234,50 / SCU"), "1,234.50/ SCU");
+        assert_eq!(tidy_line("1,234,567 / SCU"), "1,234,567/ SCU");
+        // Plain digits without a thousands separator stay ungrouped.
+        assert_eq!(tidy_line("1500 / SCU"), "1500/ SCU");
+        // With currency symbol present, existing compact format is kept.
+        assert_eq!(tidy_line("¤1,500 / SCU"), "¤1500/ SCU");
+        assert_eq!(tidy_line("¤1,234.50 / SCU"), "¤1234.50/ SCU");
     }
 
     #[test]

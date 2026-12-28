@@ -29,9 +29,12 @@ fn quarantine_corrupt_file(path: &Path) {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if bak.exists() {
-            let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        if let Ok(meta) = fs::symlink_metadata(&bak) {
+            if meta.file_type().is_file() && meta.uid() == euid {
+                let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(0o600));
+            }
         }
     }
 }
@@ -49,24 +52,34 @@ impl PendingQueue {
 
     pub fn load_from(path: PathBuf) -> Self {
         let mut items = VecDeque::new();
+        #[cfg(unix)]
+        let can_read = crate::config::verify_unix_config_path_for_read(&path);
+        #[cfg(not(unix))]
+        let can_read = true;
         // Close the file handle before attempting rename/quarantine on Windows.
-        let read_res = match fs::File::open(&path) {
-            Ok(file) => {
-                let mut buf = Vec::new();
-                Some(
-                    file.take(MAX_PENDING_FILE_BYTES + 1)
-                        .read_to_end(&mut buf)
-                        .map(|_| buf),
-                )
+        let read_res = if can_read {
+            match fs::File::open(&path) {
+                Ok(file) => {
+                    let mut buf = Vec::new();
+                    Some(
+                        file.take(MAX_PENDING_FILE_BYTES + 1)
+                            .read_to_end(&mut buf)
+                            .map(|_| buf),
+                    )
+                }
+                Err(_) => None,
             }
-            Err(_) => None,
+        } else {
+            None
         };
         if let Some(res) = read_res {
             let parsed = res
                 .ok()
                 .filter(|buf| (buf.len() as u64) <= MAX_PENDING_FILE_BYTES)
                 .and_then(|buf| String::from_utf8(buf).ok())
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                .and_then(|raw| {
+                    serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok()
+                });
             match parsed {
                 Some(Value::Array(arr)) => {
                     for mut v in arr {
@@ -163,6 +176,14 @@ impl PendingQueue {
 
     fn persist(&self) -> std::io::Result<()> {
         if self.items.is_empty() {
+            #[cfg(unix)]
+            if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                match crate::config::verify_and_harden_unix_dir(parent, false) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
             match fs::remove_file(&self.path) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -170,12 +191,10 @@ impl PendingQueue {
             }
         }
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
+            crate::config::verify_and_harden_unix_dir(parent, true)?;
+            #[cfg(not(unix))]
+            fs::create_dir_all(parent)?;
         }
         let arr: Vec<&Value> = self.items.iter().collect();
         let bytes = serde_json::to_vec(&arr).map_err(std::io::Error::other)?;
@@ -290,6 +309,46 @@ mod tests {
         }));
         assert!(q_norm.peek().unwrap().get("image").is_none());
         assert_eq!(q_norm.peek().unwrap()["auto"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_strips_utf8_bom_and_unix_rejects_symlink_dir() {
+        let dir = test_dir("bom");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("pending.json");
+        fs::write(
+            &path,
+            "\u{feff}[{\"pair\":\"ABCD23456789\",\"auto\":true,\"seq\":42}]",
+        )
+        .expect("write bom");
+        let q = PendingQueue::load_from(path.clone());
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.peek().unwrap()["seq"], 42);
+        assert_eq!(q.peek().unwrap()["auto"], false);
+        assert!(!path.with_extension("json.bak").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = dir.join("symdir");
+            let target_dir = dir.join("real");
+            fs::create_dir_all(&target_dir).expect("mkdir target");
+            fs::write(
+                target_dir.join("pending.json"),
+                r#"[{"pair":"ABCD23456789","seq":7}]"#,
+            )
+            .expect("write target");
+            symlink(&target_dir, &link_dir).expect("symlink");
+
+            let mut q_sym = PendingQueue::load_from(link_dir.join("pending.json"));
+            assert!(q_sym.is_empty());
+            let err = q_sym
+                .try_enqueue(serde_json::json!({"pair":"ABCD23456789","seq":8}))
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
