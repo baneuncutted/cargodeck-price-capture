@@ -46,9 +46,13 @@ static SHOP_SFX_RE: Lazy<Regex> = Lazy::new(|| {
         .expect("static regex")
 });
 static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").expect("static regex"));
+static RR_JP_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\brr[\s_]+jp[\s_]+(stanton|pyro|nyx|terra)[\s_-]*(stanton|pyro|nyx|terra)\b")
+        .expect("static regex")
+});
 static SYS_GW_STRIP_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)\b(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?\s*(?:gateway|jump\s*point)\b",
+        r"(?i)\b(?:(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?[\s-]*(?:gateway|jump[\s-]*point)|(?:gateway|jump[\s-]*point)\s*[-:/]\s*(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?)\b",
     )
     .expect("static regex")
 });
@@ -823,6 +827,18 @@ pub fn resolve_astro(explicit_sys: &str, parts: &[&str]) -> (String, String, Str
     let mut planet = String::new();
     let mut moon = String::new();
 
+    // SC internal jump-point rest stop IDs encode `<host>_<dest>`; resolve host system first.
+    if sys_n.is_empty() {
+        if let Some(caps) = RR_JP_RE.captures(&blob) {
+            match caps.get(1).map(|m| m.as_str()) {
+                Some("stanton") => sys_n = "Stanton".to_string(),
+                Some("pyro") => sys_n = "Pyro".to_string(),
+                Some("nyx") => sys_n = "Nyx".to_string(),
+                _ => {}
+            }
+        }
+    }
+
     if let Some(mm) = SC_MOON_RE.captures(&blob) {
         if let Some(&(msys, mplan, mdisp)) = SC_MOONS.get(&mm[1]) {
             moon = mdisp.to_string();
@@ -846,7 +862,8 @@ pub fn resolve_astro(explicit_sys: &str, parts: &[&str]) -> (String, String, Str
         }
     }
     if sys_n.is_empty() {
-        let cleaned = SYS_GW_STRIP_RE.replace_all(&blob, " ");
+        let no_rr_jp = RR_JP_RE.replace_all(&blob, " ");
+        let cleaned = SYS_GW_STRIP_RE.replace_all(&no_rr_jp, " ");
         if SYS_STANTON_RE.is_match(&cleaned) {
             sys_n = "Stanton".to_string();
         } else if SYS_PYRO_RE.is_match(&cleaned) {
@@ -2566,5 +2583,66 @@ mod tests {
         assert!(nav.cross_sys);
         assert!(nav.dst_auto_load);
         assert!(!nav.step1_auto_load);
+    }
+
+    #[test]
+    fn resolve_astro_handles_rr_jp_hyphenated_and_reversed_gateways() {
+        assert_eq!(
+            resolve_astro("", &["RR_JP_Stanton_Pyro"]),
+            ("Stanton".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["RR_JP_Pyro_Stanton"]),
+            ("Pyro".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["RR_JP_Nyx_Pyro"]),
+            ("Nyx".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["RR_JP_StantonPyro"]),
+            ("Stanton".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["RR_JP_Stanton_Terra"]),
+            ("Stanton".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["RR_JP_Terra_Stanton"]),
+            ("".into(), "".into(), "".into())
+        );
+
+        // Hyphenated and reversed gateway labels must not leak destination system.
+        assert_eq!(
+            resolve_astro("", &["Pyro-Gateway"]),
+            ("".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["Stanton-Pyro Jump-Point"]),
+            ("".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["Gateway - Pyro"]),
+            ("".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["Jump Point: Stanton"]),
+            ("".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["Gateway - Pyro (Stanton)"]),
+            ("Stanton".into(), "".into(), "".into())
+        );
+        assert_eq!(
+            resolve_astro("", &["Jump-Point/Stanton-Pyro (Nyx)"]),
+            ("Nyx".into(), "".into(), "".into())
+        );
+
+        // Extended bare body tokens prevent substring false positives.
+        assert!(!norm_loc_match("Gateway", "Pyro Gateway"));
+        assert!(!norm_loc_match("Outpost", "Shubin Outpost"));
+        assert!(!norm_loc_match("Hangar", "Lorville Hangar"));
+        assert!(!norm_loc_match("Pyro1", "Pyro1 Outpost"));
+        assert!(!norm_loc_match("Nyx3", "Nyx3 Station"));
     }
 }

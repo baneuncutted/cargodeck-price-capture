@@ -2,7 +2,8 @@
 //! with 1:1 pixel, hex, vector-icon, layout, and functional parity with CargoDeck Capture v1.14.1.
 
 use crate::controller::{
-    format_hotkey_label, AppController, HotkeySlot, ScannerStatus, UiCommand, UiSnapshot,
+    build_diagnostics_text, format_hotkey_label, AppController, HotkeySlot, ScannerStatus,
+    UiCommand, UiSnapshot,
 };
 use crate::icons::{draw_icon, IconKind};
 use crate::theme::{self, AppPalette, BtnStyle};
@@ -27,9 +28,10 @@ pub const COMPACT_SIZE: [f32; 2] = [336.0, 178.0];
 
 const HEADER_H: f32 = 56.0;
 const SIDEBAR_W: f32 = 216.0;
-const IDLE_REPAINT_MS: u64 = 250;
 const MAX_LOG_LINES: usize = 160;
 const COPY_FEEDBACK_MS: u64 = 1600;
+const DIAG_COPY_FEEDBACK_MS: u64 = 2500;
+const COPY_ERR_FEEDBACK_MS: u64 = 3500;
 const HOTKEY_FEEDBACK_SECS: u64 = 4;
 
 /// Reserved Win32 VKs for overlay route navigation (`Ctrl+Alt+R/N/Arrows/Enter`).
@@ -304,6 +306,11 @@ pub(crate) fn tr(lang: Lang, key: &'static str) -> &'static str {
             "Le Scan Check s'ouvre sur Cargo Deck et regroupe toutes tes captures. Vérifie, valide, terminé.",
         ),
         "shot_testing" => pick("Teste…", "Testing…", "Test…"),
+        "copy_err" => pick(
+            "Zwischenablage nicht erreichbar",
+            "Clipboard unavailable",
+            "Presse-papiers indisponible",
+        ),
         _ => t_or(lang, key),
     };
     strip_ui_arrows(raw)
@@ -444,6 +451,59 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     find_app_hwnd()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyTarget {
+    Diag,
+    Deck,
+    Cli,
+}
+
+fn has_linux_display() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+            || std::env::var_os("DISPLAY")
+                .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn copy_text_with_fallback_impl<F>(
+    ctx: &egui::Context,
+    text: &str,
+    platform_copy: F,
+    linux_display_available: bool,
+) -> Result<(), String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    match platform_copy(text) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if linux_display_available {
+                // Linux desktops without wl-copy/xclip/xsel still work via eframe's native clipboard.
+                ctx.copy_text(text.to_string());
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn copy_text_with_fallback(ctx: &egui::Context, text: &str) -> Result<(), String> {
+    copy_text_with_fallback_impl(
+        ctx,
+        text,
+        cd_platform::set_clipboard_text,
+        has_linux_display(),
+    )
+}
+
 pub struct CargoDeckApp {
     controller: AppController,
     instance_guard: Option<cd_platform::SingleInstanceGuard>,
@@ -462,6 +522,8 @@ pub struct CargoDeckApp {
     tel_pass_shown: bool,
     copied_deck_until: Option<Instant>,
     copied_cli_until: Option<Instant>,
+    copied_diag_until: Option<Instant>,
+    copy_err: Option<(CopyTarget, Instant)>,
     recording_slot: Option<HotkeySlot>,
     recording_started_frame: bool,
     recording_ended_frame: bool,
@@ -542,6 +604,8 @@ impl CargoDeckApp {
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
+            copied_diag_until: None,
+            copy_err: None,
             recording_slot: None,
             recording_started_frame: false,
             recording_ended_frame: false,
@@ -571,6 +635,69 @@ impl CargoDeckApp {
         if self.page != clamped {
             self.stop_recording();
             self.page = clamped;
+        }
+    }
+
+    fn try_copy_text(&mut self, ctx: &egui::Context, target: CopyTarget, text: &str) {
+        match copy_text_with_fallback(ctx, text) {
+            Ok(()) => {
+                let now = Instant::now();
+                match target {
+                    CopyTarget::Diag => {
+                        self.copied_diag_until =
+                            Some(now + Duration::from_millis(DIAG_COPY_FEEDBACK_MS));
+                    }
+                    CopyTarget::Deck => {
+                        self.copied_deck_until =
+                            Some(now + Duration::from_millis(COPY_FEEDBACK_MS));
+                    }
+                    CopyTarget::Cli => {
+                        self.copied_cli_until =
+                            Some(now + Duration::from_millis(COPY_FEEDBACK_MS));
+                    }
+                }
+                if self.copy_err.is_some_and(|(t, _)| t == target) {
+                    self.copy_err = None;
+                }
+            }
+            Err(err) => {
+                let kind = match target {
+                    CopyTarget::Diag => {
+                        self.copied_diag_until = None;
+                        "diagnostics"
+                    }
+                    CopyTarget::Deck => {
+                        self.copied_deck_until = None;
+                        "deck url"
+                    }
+                    CopyTarget::Cli => {
+                        self.copied_cli_until = None;
+                        "cli command"
+                    }
+                };
+                tracing::warn!(error = %err, target = kind, "clipboard copy failed");
+                self.copy_err = Some((
+                    target,
+                    Instant::now() + Duration::from_millis(COPY_ERR_FEEDBACK_MS),
+                ));
+            }
+        }
+    }
+
+    fn render_copy_error(&mut self, ui: &mut Ui, pal: &AppPalette, lang: Lang, target: CopyTarget) {
+        let now = Instant::now();
+        if self.copy_err.is_some_and(|(_, until)| now >= until) {
+            self.copy_err = None;
+        }
+        if self.copy_err.is_some_and(|(t, _)| t == target) {
+            ui.add(
+                Label::new(
+                    RichText::new(tr(lang, "copy_err"))
+                        .font(ui_semibold(ui, 12.0))
+                        .color(pal.bad),
+                )
+                .wrap(),
+            );
         }
     }
 
@@ -2513,22 +2640,98 @@ impl CargoDeckApp {
                         ui.spacing_mut().item_spacing.y = 8.0;
 
                         let card_top = ui.cursor().top();
-                        ui.horizontal(|ui| {
-                            card_title_inline(ui, pal, tr(lang, "log"));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (eng_txt, eng_col) = if snap.ocr_ready {
-                                    (tr(lang, "engine_paddle_short"), pal.good)
-                                } else if snap.ocr_error.as_non_empty().is_some() {
-                                    (tr(lang, "badge_err"), pal.bad)
-                                } else {
-                                    (tr(lang, "engine_load"), pal.muted)
-                                };
+                        let title_txt = tr(lang, "log");
+                        let (eng_txt, eng_col) = if snap.ocr_ready {
+                            (tr(lang, "engine_paddle_short"), pal.good)
+                        } else if snap.ocr_error.as_non_empty().is_some() {
+                            (tr(lang, "badge_err"), pal.bad)
+                        } else {
+                            (tr(lang, "engine_load"), pal.muted)
+                        };
+                        let diag_copied = self
+                            .copied_diag_until
+                            .is_some_and(|until| Instant::now() < until);
+                        let diag_lbl = if diag_copied {
+                            tr(lang, "diag_copied")
+                        } else {
+                            tr(lang, "copy_diag")
+                        };
+                        let title_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                title_txt.to_owned(),
+                                ui_semibold(ui, 12.0),
+                                pal.muted,
+                            )
+                            .size()
+                            .x
+                            .ceil();
+                        let pill_w = (ui
+                            .painter()
+                            .layout_no_wrap(eng_txt.to_owned(), ui_semibold(ui, 12.0), eng_col)
+                            .size()
+                            .x
+                            + 22.0)
+                            .ceil();
+                        let diag_btn_w =
+                            measure_vec_btn_w(ui, BtnStyle::Small, false, diag_lbl, 0.0);
+                        // Stack controls onto row 2 when DE/FR labels exceed narrow 840px card width.
+                        let stack_header = title_w + diag_btn_w + pill_w + 16.0 > iw;
+                        let mut copy_diag_clicked = false;
+
+                        if stack_header {
+                            card_title_inline(ui, pal, title_txt);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                 let pill = theme::pill_badge(ui, pal, eng_txt, eng_col);
                                 if let Some(err) = snap.ocr_error.as_non_empty() {
                                     pill.on_hover_text(err);
                                 }
+                                if theme::vec_button(
+                                    ui,
+                                    pal,
+                                    BtnStyle::Small,
+                                    None,
+                                    false,
+                                    diag_lbl,
+                                    Vec2::new(0.0, 24.0),
+                                )
+                                .clicked()
+                                {
+                                    copy_diag_clicked = true;
+                                }
                             });
-                        });
+                        } else {
+                            ui.horizontal(|ui| {
+                                card_title_inline(ui, pal, title_txt);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let pill = theme::pill_badge(ui, pal, eng_txt, eng_col);
+                                    if let Some(err) = snap.ocr_error.as_non_empty() {
+                                        pill.on_hover_text(err);
+                                    }
+                                    if theme::vec_button(
+                                        ui,
+                                        pal,
+                                        BtnStyle::Small,
+                                        None,
+                                        false,
+                                        diag_lbl,
+                                        Vec2::new(0.0, 24.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        copy_diag_clicked = true;
+                                    }
+                                });
+                            });
+                        }
+
+                        if copy_diag_clicked {
+                            let diag_text = build_diagnostics_text(snap);
+                            self.try_copy_text(ui.ctx(), CopyTarget::Diag, &diag_text);
+                        }
+                        self.render_copy_error(ui, pal, lang, CopyTarget::Diag);
 
                         let used_h = ui.cursor().top() - card_top;
                         let inset_outer_h = (bot_inner_h - used_h).max(110.0);
@@ -3931,11 +4134,7 @@ impl CargoDeckApp {
                                 .clicked()
                                 {
                                     if let Some(url) = deck_url_opt {
-                                        ui.ctx().copy_text(url.to_string());
-                                        self.copied_deck_until = Some(
-                                            Instant::now()
-                                                + Duration::from_millis(COPY_FEEDBACK_MS),
-                                        );
+                                        self.try_copy_text(ui.ctx(), CopyTarget::Deck, url);
                                     }
                                 }
                             });
@@ -3972,16 +4171,13 @@ impl CargoDeckApp {
                                 .clicked()
                                 {
                                     if let Some(url) = deck_url_opt {
-                                        ui.ctx().copy_text(url.to_string());
-                                        self.copied_deck_until = Some(
-                                            Instant::now()
-                                                + Duration::from_millis(COPY_FEEDBACK_MS),
-                                        );
+                                        self.try_copy_text(ui.ctx(), CopyTarget::Deck, url);
                                     }
                                 }
                             });
                         }
                     });
+                    self.render_copy_error(ui, pal, lang, CopyTarget::Deck);
                 });
             },
             |ui| {
@@ -4558,11 +4754,7 @@ impl CargoDeckApp {
                                     )
                                     .clicked()
                                     {
-                                        ui.ctx().copy_text(cmd_str.to_string());
-                                        self.copied_cli_until = Some(
-                                            Instant::now()
-                                                + Duration::from_millis(COPY_FEEDBACK_MS),
-                                        );
+                                        self.try_copy_text(ui.ctx(), CopyTarget::Cli, cmd_str);
                                     }
 
                                     let box_w = ui.available_width().max(120.0);
@@ -4582,6 +4774,7 @@ impl CargoDeckApp {
                                     );
                                 });
                             });
+                            self.render_copy_error(ui, pal, lang, CopyTarget::Cli);
 
                             ui.add(
                                 Label::new(
@@ -5264,7 +5457,20 @@ impl eframe::App for CargoDeckApp {
         }
 
         self.advance_ui_shot_trigger(ctx);
-        ctx.request_repaint_after(Duration::from_millis(IDLE_REPAINT_MS));
+        // Only wake the idle GUI when a transient feedback banner or copy confirmation is pending.
+        let now = Instant::now();
+        if let Some(wait) = next_ui_deadline(
+            now,
+            [
+                self.copied_deck_until,
+                self.copied_cli_until,
+                self.copied_diag_until,
+                self.copy_err.map(|(_, until)| until),
+                self.hotkey_feedback.as_ref().map(|(_, _, _, until)| *until),
+            ],
+        ) {
+            ctx.request_repaint_after(wait);
+        }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -5548,11 +5754,76 @@ fn gamelog_status_badge(snap: &UiSnapshot, pal: &AppPalette, lang: Lang) -> (Str
     (tr(lang, "glog_none").to_string(), pal.warn)
 }
 
-fn shorten_home_path(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() && path.starts_with(&home) {
-            return format!("~{}", &path[home.len()..]);
+fn next_ui_deadline(
+    now: Instant,
+    deadlines: impl IntoIterator<Item = Option<Instant>>,
+) -> Option<Duration> {
+    let mut earliest: Option<Instant> = None;
+    for d in deadlines.into_iter().flatten() {
+        if d > now {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
         }
+    }
+    earliest.map(|t| t.saturating_duration_since(now) + Duration::from_millis(16))
+}
+
+fn is_windows_drive_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn shorten_home_path_with(path: &str, home: &str) -> String {
+    let trimmed_home = home.trim_end_matches(['/', '\\']);
+    if trimmed_home.is_empty() {
+        return path.to_string();
+    }
+    let win_ci = is_windows_drive_path(trimmed_home) && trimmed_home.is_ascii();
+    if path == trimmed_home
+        || (win_ci && path.is_ascii() && path.eq_ignore_ascii_case(trimmed_home))
+    {
+        return "~".to_string();
+    }
+    let rest_opt = path.strip_prefix(trimmed_home).or_else(|| {
+        if win_ci
+            && path.len() >= trimmed_home.len()
+            && path.is_char_boundary(trimmed_home.len())
+            && path.as_bytes()[..trimmed_home.len()]
+                .eq_ignore_ascii_case(trimmed_home.as_bytes())
+        {
+            Some(&path[trimmed_home.len()..])
+        } else {
+            None
+        }
+    });
+    if let Some(rest) = rest_opt {
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
+        }
+    }
+    path.to_string()
+}
+
+fn shorten_home_path(path: &str) -> String {
+    let home = if cfg!(windows) {
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("HOME").ok().filter(|v| !v.trim().is_empty()))
+    } else {
+        std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+    };
+    if let Some(home) = home {
+        return shorten_home_path_with(path, &home);
     }
     path.to_string()
 }
@@ -5636,22 +5907,22 @@ pub(crate) fn format_live_tel_summary(ts: &TelemetryState) -> Option<String> {
 pub(crate) fn default_whats_new(lang: Lang) -> Vec<String> {
     match lang {
         Lang::De => vec![
-            "Kompletter Rust v2.0 Neubau mit lokalem PaddleOCR (ONNX) und extrem niedrigem Speicherverbrauch".into(),
-            "Natives Ingame Overlay auf Windows und Linux Wayland mit 3D SCU Ladeplan und getrenntem Text Alpha".into(),
-            "Star Citizen 5.0 Live Telemetrie (20 Hz), Server Health Risiko, Audio Co Pilot und 3 Stufen Doktor".into(),
-            "Handy, iPad und Zweitmonitor Flight Deck per QR Code ohne Overlay Pixel".into(),
+            "Live Telemetrie direkt an Scans und Game.log Trades angehängt, mit voller Pyro und Nyx Systemerkennung".into(),
+            "Schutz vor veralteten Game.log Orten, präzises Auto Step und sauberer Session Gewinn ohne Null Ausreißer".into(),
+            "1 Klick Diagnose kopieren im Verlauf mit automatischer Bereinigung und sofortige Paar Wiederherstellung".into(),
+            "Geparkte Schiffe aktualisieren SCU, Update Neustarts öffnen zuverlässig und Game.log teilt bei 30 Trades".into(),
         ],
         Lang::Fr => vec![
-            "Réécriture complète en Rust v2.0 avec PaddleOCR local (ONNX) et empreinte mémoire minimale".into(),
-            "Overlay natif Windows et Linux Wayland avec plan de chargement 3D SCU et texte net".into(),
-            "Télémétrie Star Citizen 5.0 (20 Hz), santé serveur, co pilote audio discret et docteur".into(),
-            "Flight Deck mobile, iPad et 2e écran par QR code avec zéro pixel d'overlay".into(),
+            "Télémétrie en direct jointe aux scans et aux échanges Game.log avec reconnaissance complète Pyro et Nyx".into(),
+            "Protection contre les lieux Game.log obsolètes, Auto Step vérifié et profit de session sans pics à zéro".into(),
+            "Bouton Copier le diagnostic en un clic avec masquage auto des secrets et reprise d'appairage expiré".into(),
+            "Vaisseaux garés avec SCU à jour, réouverture fiable après mise à jour et envois Game.log par lots de 30".into(),
         ],
         Lang::En => vec![
-            "Native Rust v2.0 rewrite with local PaddleOCR (ONNX) and ultra low idle footprint".into(),
-            "Native Windows and Linux Wayland ingame overlay with 3D SCU load plan and crisp alpha".into(),
-            "Star Citizen 5.0 live telemetry (20 Hz), server health, audio co pilot and 3 step doctor".into(),
-            "Phone, iPad and 2nd monitor QR Flight Deck with zero overlay pixels".into(),
+            "Live telemetry attached directly to terminal scans and Game.log trades with full Pyro and Nyx support".into(),
+            "Stale Game.log location guard, step checked Auto Step, and clean session profit without zero glitches".into(),
+            "One click Copy diagnostics in Activity with automatic redaction plus automatic stale pair recovery".into(),
+            "Parked ships refresh SCU counts, update restarts show the window reliably, and trades split cleanly at 30".into(),
         ],
     }
 }
@@ -6474,6 +6745,9 @@ mod tests {
             "tel_unit",
             "deck_open",
             "deck_copy",
+            "copy_diag",
+            "diag_copied",
+            "copy_err",
             "upd_check",
             "news_btn",
             "upd_title",
@@ -6505,7 +6779,9 @@ mod tests {
         for lang in [Lang::De, Lang::En, Lang::Fr] {
             let notes = default_whats_new(lang);
             assert_eq!(notes.len(), 4);
-            assert!(notes.iter().all(|n| !n.trim().is_empty()));
+            assert!(notes
+                .iter()
+                .all(|n| !n.trim().is_empty() && n.chars().count() <= 136));
         }
     }
 
@@ -6964,6 +7240,8 @@ mod tests {
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
+            copied_diag_until: None,
+            copy_err: None,
             recording_slot: None,
             recording_started_frame: false,
             recording_ended_frame: false,
@@ -7041,6 +7319,8 @@ mod tests {
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
+            copied_diag_until: None,
+            copy_err: None,
             recording_slot: Some(HotkeySlot::Scan),
             recording_started_frame: false,
             recording_ended_frame: false,
@@ -7224,6 +7504,8 @@ mod tests {
             tel_pass_shown: false,
             copied_deck_until: None,
             copied_cli_until: None,
+            copied_diag_until: None,
+            copy_err: None,
             recording_slot: None,
             recording_started_frame: false,
             recording_ended_frame: false,
@@ -7885,5 +8167,173 @@ mod tests {
         assert!(!tips_collapsible_subtitle(Lang::En, true).contains("Wayland"));
         assert!(!tips_collapsible_subtitle(Lang::Fr, true).contains("Wayland"));
         assert!(tips_collapsible_subtitle(Lang::De, false).contains("Wayland"));
+    }
+
+    #[test]
+    fn shorten_home_path_enforces_separator_boundaries() {
+        assert_eq!(shorten_home_path_with("/home/marc", "/home/marc"), "~");
+        assert_eq!(shorten_home_path_with("/home/marc", "/home/marc/"), "~");
+        assert_eq!(
+            shorten_home_path_with("/home/marc/Games/Game.log", "/home/marc"),
+            "~/Games/Game.log"
+        );
+        assert_eq!(
+            shorten_home_path_with("/home/marc/Games/Game.log", "/home/marc/"),
+            "~/Games/Game.log"
+        );
+        // Sibling home prefix without separator must NOT be mangled into `~bane/...`.
+        assert_eq!(
+            shorten_home_path_with("/home/marcbane/Games/Game.log", "/home/marc"),
+            "/home/marcbane/Games/Game.log"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"C:\Users\Marc\Games\Game.log", r"C:\Users\Marc\"),
+            r"~\Games\Game.log"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"c:\users\marc\Games\Game.log", r"C:\Users\Marc\"),
+            r"~\Games\Game.log"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"c:\users\marc", r"C:\Users\Marc"),
+            "~"
+        );
+        assert_eq!(
+            shorten_home_path_with(r"C:\Users\Marcus\Games\Game.log", r"C:\Users\Marc"),
+            r"C:\Users\Marcus\Games\Game.log"
+        );
+        assert_eq!(shorten_home_path_with("/etc/hosts", "/"), "/etc/hosts");
+        assert_eq!(shorten_home_path_with("/tmp/x", ""), "/tmp/x");
+
+        let now = Instant::now();
+        assert_eq!(next_ui_deadline(now, [None, None]), None);
+        let past = now.checked_sub(Duration::from_secs(1));
+        assert_eq!(next_ui_deadline(now, [past]), None);
+        let soon = now + Duration::from_millis(200);
+        let later = now + Duration::from_millis(900);
+        assert_eq!(
+            next_ui_deadline(now, [Some(later), Some(soon), None]),
+            Some(Duration::from_millis(216))
+        );
+    }
+
+    #[test]
+    fn overview_renders_copy_diagnostics_button_in_idle_and_copied_states() {
+        let mut cfg = Config {
+            code: "CARGODECK234".to_string(),
+            ..Config::default()
+        };
+        cfg.normalize();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctrl = AppController::start_with_mode(cfg.clone(), false, false, tx, rx, true);
+        let mut app = CargoDeckApp {
+            controller: ctrl,
+            instance_guard: None,
+            app_hwnd: 0,
+            page: 0,
+            draft_url: cfg.url.clone(),
+            draft_code: cfg.code.clone(),
+            draft_tel_pass: String::new(),
+            synced_url: cfg.url.clone(),
+            synced_code: cfg.code.clone(),
+            synced_tel_pass: String::new(),
+            pending_url: PendingDraftField::default(),
+            pending_code: PendingDraftField::default(),
+            pending_tel_pass: PendingDraftField::default(),
+            tel_pass_shown: false,
+            copied_deck_until: None,
+            copied_cli_until: None,
+            copied_diag_until: None,
+            copy_err: None,
+            recording_slot: None,
+            recording_started_frame: false,
+            recording_ended_frame: false,
+            recording_row_rect: None,
+            pre_held_vks: HashSet::new(),
+            hotkey_feedback: None,
+            ovl_phase: 0,
+            ovl_ship: 0,
+            last_synced_test: (false, 0),
+            boot_time: "12:00:00".to_string(),
+            pending_initial_hide: false,
+            dwm_theme_applied: None,
+            last_applied_theme: cfg.app_theme.clone(),
+            last_topmost: Some(cfg.topmost),
+            last_compact: Some(cfg.compact),
+            compact_unmax_wait_frames: 0,
+            ui_shot: None,
+            ui_shot_frames: 0,
+            ui_shot_requested: false,
+            ui_shot_saved: false,
+        };
+        let snap = app.controller.snapshot();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let pal = AppPalette::dark();
+        theme::apply_egui_style(&ctx, &pal);
+
+        for lang in [Lang::De, Lang::En, Lang::Fr] {
+            for copied in [false, true] {
+                app.copied_diag_until = if copied {
+                    Some(Instant::now() + Duration::from_secs(5))
+                } else {
+                    None
+                };
+                for size in [FULL_SIZE, MIN_FULL_SIZE] {
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::from(size),
+                            )),
+                            ..egui::RawInput::default()
+                        },
+                        |ctx| app.render_full(ctx, &snap, &pal, lang),
+                    );
+                    assert!(!out.shapes.is_empty());
+                }
+            }
+        }
+        app.controller.shutdown();
+    }
+
+    #[test]
+    fn copy_text_with_fallback_uses_egui_only_when_linux_display_present() {
+        let ctx = egui::Context::default();
+
+        // Direct platform clipboard success leaves egui fallback untouched.
+        let mut res_ok = Err(String::new());
+        let out_ok = ctx.run(egui::RawInput::default(), |ctx| {
+            res_ok = copy_text_with_fallback_impl(ctx, "diag-text", |_| Ok(()), true);
+        });
+        assert!(res_ok.is_ok());
+        assert!(out_ok.platform_output.copied_text.is_empty());
+
+        // Platform failure with active Linux display falls back to egui native copy_text.
+        let mut res_fb = Err(String::new());
+        let out_fb = ctx.run(egui::RawInput::default(), |ctx| {
+            res_fb = copy_text_with_fallback_impl(
+                ctx,
+                "fallback-text",
+                |_| Err("no clipboard utility".to_string()),
+                true,
+            );
+        });
+        assert!(res_fb.is_ok());
+        assert_eq!(out_fb.platform_output.copied_text, "fallback-text");
+
+        // Platform failure without Linux display returns Err and leaves copied_text empty.
+        let mut res_err = Ok(());
+        let out_err = ctx.run(egui::RawInput::default(), |ctx| {
+            res_err = copy_text_with_fallback_impl(
+                ctx,
+                "blocked-text",
+                |_| Err("clipboard locked".to_string()),
+                false,
+            );
+        });
+        assert_eq!(res_err.as_ref().map_err(String::as_str), Err("clipboard locked"));
+        assert!(out_err.platform_output.copied_text.is_empty());
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -220,7 +221,7 @@ struct EngineState {
     loaded: Option<LoadedModels>,
     last_used: Instant,
     last_roi: Option<CachedRoi>,
-    load_error: Option<String>,
+    roi_gen: u64,
 }
 
 /// Thread-safe local PaddleOCR engine (PP-OCRv6 DB detector + 112-class CTC recognizer)
@@ -229,6 +230,9 @@ pub struct PaddleEngine {
     ocr_dir: Option<PathBuf>,
     ort_dylib: Option<PathBuf>,
     state: Mutex<EngineState>,
+    roi_gen: AtomicU64,
+    loaded: AtomicBool,
+    last_error: Mutex<Option<String>>,
 }
 
 impl Default for PaddleEngine {
@@ -250,8 +254,11 @@ impl PaddleEngine {
                 loaded: None,
                 last_used: Instant::now(),
                 last_roi: None,
-                load_error: None,
+                roi_gen: 0,
             }),
+            roi_gen: AtomicU64::new(0),
+            loaded: AtomicBool::new(false),
+            last_error: Mutex::new(None),
         }
     }
 
@@ -262,17 +269,13 @@ impl PaddleEngine {
 
     /// Returns `None` when OCR is ready, or a concise reason why models or ONNX Runtime are unavailable.
     pub fn availability_error(&self) -> Option<String> {
-        let guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(_) => return Some("OCR engine lock poisoned".to_string()),
-        };
-        if let Some(err) = &guard.load_error {
-            return Some(err.clone());
+        // Read mirrored atomics/tiny error lock so status probes never stall behind ONNX work.
+        if let Some(err) = self.load_error() {
+            return Some(err);
         }
-        if guard.loaded.is_some() {
+        if self.is_loaded() {
             return None;
         }
-        drop(guard);
 
         let has_models =
             cfg!(feature = "embed-models") || find_ocr_dir(self.ocr_dir.as_deref()).is_some();
@@ -292,17 +295,11 @@ impl PaddleEngine {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.state
-            .lock()
-            .map(|g| g.loaded.is_some())
-            .unwrap_or(false)
+        self.loaded.load(Ordering::Acquire)
     }
 
     pub fn load_error(&self) -> Option<String> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|g| g.load_error.clone())
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 
     /// Eagerly loads ONNX Runtime and the `det.onnx` / `rec.onnx` / `dict.txt` assets.
@@ -329,6 +326,8 @@ impl PaddleEngine {
             tracing::debug!("unloading idle PaddleOCR sessions");
             guard.loaded = None;
             guard.last_roi = None;
+            guard.roi_gen = self.roi_gen.load(Ordering::Acquire);
+            self.loaded.store(false, Ordering::Release);
             return true;
         }
         false
@@ -339,6 +338,8 @@ impl PaddleEngine {
         if let Ok(mut guard) = self.state.lock() {
             guard.loaded = None;
             guard.last_roi = None;
+            guard.roi_gen = self.roi_gen.load(Ordering::Acquire);
+            self.loaded.store(false, Ordering::Release);
         }
     }
 
@@ -350,14 +351,14 @@ impl PaddleEngine {
         };
         guard.loaded = None;
         guard.last_roi = None;
+        guard.roi_gen = self.roi_gen.load(Ordering::Acquire);
+        self.loaded.store(false, Ordering::Release);
         true
     }
 
-    /// Clears the 25s scroll-ROI cache (e.g. when changing station or monitor).
+    /// Clears the 25s scroll-ROI cache without blocking on an in-flight ONNX scan.
     pub fn clear_roi_cache(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.last_roi = None;
-        }
+        self.roi_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Runs the full progressive PaddleOCR pipeline (`paddle`, `paddle-t`, `paddle-p`, `paddle-geo`)
@@ -379,17 +380,29 @@ impl PaddleEngine {
         self.ensure_loaded(&mut guard)?;
         guard.last_used = Instant::now();
 
+        let gen_before = self.roi_gen.load(Ordering::Acquire);
+        if guard.roi_gen != gen_before {
+            guard.last_roi = None;
+            guard.roi_gen = gen_before;
+        }
+
         let EngineState {
             loaded,
             last_roi,
             last_used,
-            ..
+            roi_gen,
         } = &mut *guard;
         let models = loaded
             .as_mut()
             .ok_or_else(|| OcrError::OrtInit("models not loaded".to_string()))?;
 
         let result = read_core(models, last_roi, img);
+        // Drop any newly cached ROI if clear_roi_cache() ran concurrently during inference.
+        let gen_after = self.roi_gen.load(Ordering::Acquire);
+        if gen_after != gen_before {
+            *last_roi = None;
+            *roi_gen = gen_after;
+        }
         *last_used = Instant::now();
         result
     }
@@ -402,11 +415,17 @@ impl PaddleEngine {
         match res {
             Ok(models) => {
                 state.loaded = Some(models);
-                state.load_error = None;
+                self.loaded.store(true, Ordering::Release);
+                if let Ok(mut err_slot) = self.last_error.lock() {
+                    *err_slot = None;
+                }
                 Ok(())
             }
             Err(err) => {
-                state.load_error = Some(err.to_string());
+                self.loaded.store(false, Ordering::Release);
+                if let Ok(mut err_slot) = self.last_error.lock() {
+                    *err_slot = Some(err.to_string());
+                }
                 Err(err)
             }
         }
@@ -440,7 +459,7 @@ impl PaddleEngine {
 
         if let Some(dir) = ocr_dir {
             tracing::debug!(
-                ocr_dir = %dir.display(),
+                ocr_dir = %redact_user_path(&dir),
                 "loading PaddleOCR ONNX sessions from disk"
             );
             match load_models_from_dir(&env, &dir) {
@@ -449,7 +468,7 @@ impl PaddleEngine {
                     #[cfg(feature = "embed-models")]
                     {
                         tracing::warn!(
-                            ocr_dir = %dir.display(),
+                            ocr_dir = %redact_user_path(&dir),
                             error = %err,
                             "disk OCR model load failed; falling back to embedded models"
                         );
@@ -511,6 +530,128 @@ fn load_models_from_embedded(env: &Environment) -> Result<LoadedModels, OcrError
     })
 }
 
+fn strip_path_prefix<'a>(s: &'a str, prefix: &str, case_insensitive: bool) -> Option<&'a str> {
+    let trimmed = prefix.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+        return None;
+    }
+    if trimmed.len() <= 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let rest = if let Some(r) = s.strip_prefix(trimmed) {
+        r
+    } else if case_insensitive
+        && trimmed.is_ascii()
+        && s.len() >= trimmed.len()
+        && s.is_char_boundary(trimmed.len())
+        && s.as_bytes()[..trimmed.len()].eq_ignore_ascii_case(trimmed.as_bytes())
+    {
+        &s[trimmed.len()..]
+    } else {
+        return None;
+    };
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn redact_user_path_str(raw: &str, env_prefixes: &[(&str, &str, bool)]) -> String {
+    let (unc_prefix, body) = match raw.strip_prefix(r"\\?\") {
+        Some(rest) => (r"\\?\", rest),
+        None => ("", raw),
+    };
+
+    // Match longest configured user-scoped directory first so %LOCALAPPDATA% / %TEMP% beat %USERPROFILE%.
+    let mut best: Option<(usize, String)> = None;
+    for &(prefix, placeholder, ci) in env_prefixes {
+        let p_len = prefix.trim_end_matches(['/', '\\']).len();
+        if let Some(rest) = strip_path_prefix(body, prefix, ci) {
+            if best.as_ref().is_none_or(|(prev_len, _)| p_len > *prev_len) {
+                best = Some((p_len, format!("{placeholder}{rest}")));
+            }
+        }
+    }
+    if let Some((_, redacted)) = best {
+        return redacted;
+    }
+
+    // Fallback for static or foreign Windows user paths (`C:\Users\<user>\...`).
+    let bytes = body.as_bytes();
+    if bytes.len() >= 9
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let mut pos = 2;
+        while pos < bytes.len() && (bytes[pos] == b'\\' || bytes[pos] == b'/') {
+            pos += 1;
+        }
+        if bytes.len() >= pos + 6
+            && body.is_char_boundary(pos)
+            && body.is_char_boundary(pos + 5)
+            && bytes[pos..pos + 5].eq_ignore_ascii_case(b"users")
+            && (bytes[pos + 5] == b'\\' || bytes[pos + 5] == b'/')
+        {
+            let mut user_start = pos + 5;
+            while user_start < bytes.len()
+                && (bytes[user_start] == b'\\' || bytes[user_start] == b'/')
+            {
+                user_start += 1;
+            }
+            if body.is_char_boundary(user_start) {
+                let user_end = body[user_start..]
+                    .find(['\\', '/'])
+                    .map_or(body.len(), |i| user_start + i);
+                if user_end > user_start {
+                    return format!(
+                        "{unc_prefix}{}<user>{}",
+                        &body[..user_start],
+                        &body[user_end..]
+                    );
+                }
+            }
+        }
+    }
+
+    for root_prefix in ["/home/", "/Users/"] {
+        if let Some(after) = raw.strip_prefix(root_prefix) {
+            let user_end = after.find('/').unwrap_or(after.len());
+            if user_end > 0 {
+                return format!("{root_prefix}<user>{}", &after[user_end..]);
+            }
+        }
+    }
+
+    raw.to_string()
+}
+
+fn redact_user_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let local_app = std::env::var("LOCALAPPDATA").ok();
+    let temp = std::env::var("TEMP")
+        .ok()
+        .or_else(|| std::env::var("TMP").ok());
+    let user_profile = std::env::var("USERPROFILE").ok();
+    let home = std::env::var("HOME").ok();
+
+    let mut env_prefixes: Vec<(&str, &str, bool)> = Vec::with_capacity(4);
+    if let Some(ref v) = local_app {
+        env_prefixes.push((v.as_str(), "%LOCALAPPDATA%", true));
+    }
+    if let Some(ref v) = temp {
+        env_prefixes.push((v.as_str(), "%TEMP%", true));
+    }
+    if let Some(ref v) = user_profile {
+        env_prefixes.push((v.as_str(), "%USERPROFILE%", true));
+    }
+    if let Some(ref v) = home {
+        env_prefixes.push((v.as_str(), "$HOME", cfg!(windows)));
+    }
+    redact_user_path_str(&raw, &env_prefixes)
+}
+
 #[cfg(any(windows, test))]
 const WIN_DLOPEN_BACKOFF_MS: &[u64] = &[100, 200, 400, 800];
 
@@ -539,7 +680,14 @@ fn is_win32_error_126(msg: &str) -> bool {
 
 #[cfg(any(windows, test))]
 fn format_win_ort_init_error(dylib_path: &Path, err_msg: &str) -> String {
-    let base = format!("{}: {err_msg}", dylib_path.display());
+    let raw_path = dylib_path.to_string_lossy();
+    let safe_path = redact_user_path(dylib_path);
+    let safe_err = if !raw_path.is_empty() && raw_path.as_ref() != safe_path.as_str() {
+        err_msg.replace(raw_path.as_ref(), &safe_path)
+    } else {
+        err_msg.to_string()
+    };
+    let base = format!("{safe_path}: {safe_err}");
     if is_win32_error_126(err_msg) {
         format!(
             "{base} (hint: a required runtime dependency is missing; install Microsoft Visual C++ 2015-2022 Redistributable (x64) and restart)"
@@ -605,8 +753,8 @@ fn try_init_ort_from_path(dylib_path: &Path) -> Result<Environment, OcrError> {
             tracing::debug!(
                 attempt,
                 delay_ms,
-                ort_dylib = %dylib_path.display(),
-                error = %load_dynamic_error_detail(err),
+                ort_dylib = %redact_user_path(dylib_path),
+                error = %format_win_ort_init_error(dylib_path, &load_dynamic_error_detail(err)),
                 "retrying ONNX Runtime dlopen after transient Windows load error"
             );
             std::thread::sleep(Duration::from_millis(delay_ms));
@@ -626,12 +774,21 @@ fn try_init_ort_from_path(dylib_path: &Path) -> Result<Environment, OcrError> {
 
 #[cfg(not(windows))]
 fn try_init_ort_from_path(dylib_path: &Path) -> Result<Environment, OcrError> {
+    let safe_path = redact_user_path(dylib_path);
+    let raw_path = dylib_path.to_string_lossy();
+    let scrub_err = |msg: String| {
+        if !raw_path.is_empty() && raw_path.as_ref() != safe_path.as_str() {
+            msg.replace(raw_path.as_ref(), &safe_path)
+        } else {
+            msg
+        }
+    };
     let builder = ort::init_from(dylib_path)
-        .map_err(|e| OcrError::OrtInit(format!("{}: {e}", dylib_path.display())))?;
+        .map_err(|e| OcrError::OrtInit(format!("{safe_path}: {}", scrub_err(e.to_string()))))?;
     builder
         .with_telemetry(false)
         .build()
-        .map_err(|e| OcrError::OrtInit(format!("{}: {e}", dylib_path.display())))
+        .map_err(|e| OcrError::OrtInit(format!("{safe_path}: {}", scrub_err(e.to_string()))))
 }
 
 // Kept for unit tests and direct single-path initialization.
@@ -676,7 +833,7 @@ fn get_or_init_ort_env(explicit: Option<&Path>) -> Result<Environment, OcrError>
             match try_init_ort_from_path(&dylib_path) {
                 Ok(env) => {
                     tracing::debug!(
-                        ort_dylib = %dylib_path.display(),
+                        ort_dylib = %redact_user_path(&dylib_path),
                         "initialized ONNX Runtime environment"
                     );
                     *guard = Some(env.clone());
@@ -684,7 +841,7 @@ fn get_or_init_ort_env(explicit: Option<&Path>) -> Result<Environment, OcrError>
                 }
                 Err(err) => {
                     tracing::warn!(
-                        ort_dylib = %dylib_path.display(),
+                        ort_dylib = %redact_user_path(&dylib_path),
                         error = %err,
                         "ONNX Runtime override candidate failed to initialize; falling back to embedded DLL"
                     );
@@ -705,7 +862,7 @@ fn get_or_init_ort_env(explicit: Option<&Path>) -> Result<Environment, OcrError>
             try_init_ort_from_path,
         )?;
         tracing::debug!(
-            ort_dylib = %dylib_path.display(),
+            ort_dylib = %redact_user_path(&dylib_path),
             "initialized ONNX Runtime environment"
         );
         *guard = Some(env.clone());
@@ -737,7 +894,7 @@ fn get_or_init_ort_env(explicit: Option<&Path>) -> Result<Environment, OcrError>
             match try_init_ort_from_path(&dylib_path) {
                 Ok(env) => {
                     tracing::debug!(
-                        ort_dylib = %dylib_path.display(),
+                        ort_dylib = %redact_user_path(&dylib_path),
                         "initialized ONNX Runtime environment"
                     );
                     *guard = Some(env.clone());
@@ -745,7 +902,7 @@ fn get_or_init_ort_env(explicit: Option<&Path>) -> Result<Environment, OcrError>
                 }
                 Err(err) => {
                     tracing::warn!(
-                        ort_dylib = %dylib_path.display(),
+                        ort_dylib = %redact_user_path(&dylib_path),
                         error = %err,
                         "ONNX Runtime candidate failed to initialize; trying next candidate"
                     );
@@ -792,9 +949,17 @@ fn configure_session_builder(env: &Environment) -> Result<SessionBuilder, OcrErr
 
 fn build_session_from_file(env: &Environment, model_path: &Path) -> Result<Session, OcrError> {
     let mut builder = configure_session_builder(env)?;
-    builder
-        .commit_from_file(model_path)
-        .map_err(|e| OcrError::OrtInit(format!("{}: {e}", model_path.display())))
+    let safe_path = redact_user_path(model_path);
+    let raw_path = model_path.to_string_lossy();
+    builder.commit_from_file(model_path).map_err(|e| {
+        let msg = e.to_string();
+        let safe_msg = if !raw_path.is_empty() && raw_path.as_ref() != safe_path.as_str() {
+            msg.replace(raw_path.as_ref(), &safe_path)
+        } else {
+            msg
+        };
+        OcrError::OrtInit(format!("{safe_path}: {safe_msg}"))
+    })
 }
 
 #[cfg(feature = "embed-models")]
@@ -1037,7 +1202,7 @@ fn extract_embedded_ort_to(
             }
         }
         tracing::warn!(
-            path = %target_path.display(),
+            path = %redact_user_path(&target_path),
             "cached onnxruntime DLL failed SHA-256 verification; re-extracting"
         );
     }
@@ -1128,7 +1293,7 @@ fn rename_ort_with_retry(
                         attempt = retries,
                         delay_ms,
                         error = %err,
-                        path = %target_path.display(),
+                        path = %redact_user_path(target_path),
                         "retrying onnxruntime DLL rename after transient Windows lock"
                     );
                     std::thread::sleep(Duration::from_millis(delay_ms));
@@ -1177,8 +1342,8 @@ fn extract_embedded_ort_with_fallback(
                     return Err(err);
                 }
                 tracing::warn!(
-                    primary = %primary_dir.display(),
-                    fallback = %fallback.display(),
+                    primary = %redact_user_path(&primary_dir),
+                    fallback = %redact_user_path(&fallback),
                     error = %err,
                     "failed to extract embedded onnxruntime.dll to primary directory; falling back to temp dir"
                 );
@@ -1217,8 +1382,8 @@ where
                 Err(err) => {
                     if has_next {
                         tracing::warn!(
-                            ort_dylib = %path.display(),
-                            fallback_dir = %dirs[idx + 1].display(),
+                            ort_dylib = %redact_user_path(&path),
+                            fallback_dir = %redact_user_path(&dirs[idx + 1]),
                             error = %err,
                             "embedded onnxruntime.dll failed to load from primary directory; trying fallback directory"
                         );
@@ -1229,8 +1394,8 @@ where
             Err(err) => {
                 if has_next {
                     tracing::warn!(
-                        dir = %dir.display(),
-                        fallback_dir = %dirs[idx + 1].display(),
+                        dir = %redact_user_path(dir),
+                        fallback_dir = %redact_user_path(&dirs[idx + 1]),
                         error = %err,
                         "failed to extract embedded onnxruntime.dll to primary directory; falling back to temp dir"
                     );
@@ -2186,11 +2351,15 @@ fn find_missing_geo(bs: &[DetBox], ls: &[InternalLine], med_ang: f64) -> Vec<Int
         let gx = b.cx + su * ca - dy * sa;
         let gy = b.cy + su * sa + dy * ca;
         let ok = ls.iter().any(|o| {
-            o.idx != l.idx
-                && o.c >= 0.90
-                && CLEAN_PRICE_RE.is_match(o.t.trim())
-                && ((o.x as f64 + o.w as f64 * 0.5) - gx).abs() < pw * 0.75
-                && ((o.y as f64 + o.h as f64 * 0.5) - gy).abs() < b.h
+            if o.idx == l.idx || o.c < 0.90 || !CLEAN_PRICE_RE.is_match(o.t.trim()) {
+                return false;
+            }
+            // Project center offset into the rotated text frame to match paddle-geo dedup.
+            let dx = (o.x as f64 + o.w as f64 * 0.5) - gx;
+            let dy = (o.y as f64 + o.h as f64 * 0.5) - gy;
+            let du = (dx * ca + dy * sa).abs();
+            let dv = (-dx * sa + dy * ca).abs();
+            du < pw * 0.75 && dv < b.h
         });
         if !ok {
             out.push(l.clone());
@@ -2253,12 +2422,15 @@ fn read_core(
                 DET_ROI_MAX,
             )?;
             let clipped = b_try.iter().any(|b| {
-                (cr.x > 8.0 && b.cx - b.w * 0.5 < cr.x + 6.0)
-                    || (cr.y > 8.0 && b.cy - b.h * 0.5 < cr.y + 6.0)
+                let (sa, ca) = b.a.sin_cos();
+                let hx = 0.5 * (b.w * ca.abs() + b.h * sa.abs());
+                let hy = 0.5 * (b.w * sa.abs() + b.h * ca.abs());
+                (cr.x > 8.0 && b.cx - hx < cr.x + 6.0)
+                    || (cr.y > 8.0 && b.cy - hy < cr.y + 6.0)
                     || (cr.x + cr.w < orig_img.width() as f64 - 8.0
-                        && b.cx + b.w * 0.5 > cr.x + cr.w - 6.0)
+                        && b.cx + hx > cr.x + cr.w - 6.0)
                     || (cr.y + cr.h < orig_img.height() as f64 - 8.0
-                        && b.cy + b.h * 0.5 > cr.y + cr.h - 6.0)
+                        && b.cy + hy > cr.y + cr.h - 6.0)
             });
             if !clipped && b_try.len() >= 6 {
                 let rec_try = recognize(models, orig_img, &b_try)?;
@@ -2542,6 +2714,8 @@ fn read_core(
                     base_l = l2;
                     base_is_orig = true;
                     used_paddle_t = true;
+                } else {
+                    pending_roi = None;
                 }
             }
         }
@@ -3328,14 +3502,128 @@ mod tests {
     fn availability_error_surfaces_load_error() {
         let engine = PaddleEngine::new();
         {
-            let mut guard = engine.state.lock().expect("lock state");
-            guard.load_error = Some("synthetic init failure".to_string());
+            let mut guard = engine.last_error.lock().expect("lock last_error");
+            *guard = Some("synthetic init failure".to_string());
         }
         assert!(!engine.is_available());
         assert_eq!(
             engine.availability_error().as_deref(),
             Some("synthetic init failure")
         );
+    }
+
+    #[test]
+    fn status_and_roi_clear_do_not_block_while_engine_state_is_locked() {
+        let engine = PaddleEngine::new();
+        let _state_guard = engine.state.lock().expect("lock state");
+        // All of these must return immediately without trying to lock `self.state`.
+        assert!(!engine.is_loaded());
+        assert!(engine.load_error().is_none());
+        engine.clear_roi_cache();
+        assert_eq!(engine.roi_gen.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn redact_user_path_scrubs_env_and_fallback_user_directories() {
+        let envs = [
+            (r"C:\Users\Alice\AppData\Local", "%LOCALAPPDATA%", true),
+            (r"C:\Users\Alice\AppData\Local\Temp", "%TEMP%", true),
+            (r"C:\Users\Alice", "%USERPROFILE%", true),
+            ("/home/alice", "$HOME", false),
+        ];
+        assert_eq!(
+            redact_user_path_str(
+                r"c:\users\alice\AppData\Local\CargoDeck\rt\v2\onnxruntime.dll",
+                &envs
+            ),
+            r"%LOCALAPPDATA%\CargoDeck\rt\v2\onnxruntime.dll"
+        );
+        assert_eq!(
+            redact_user_path_str(
+                r"\\?\C:\Users\Alice\AppData\Local\Temp\CargoDeck\rt\v2\onnxruntime.dll",
+                &envs
+            ),
+            r"%TEMP%\CargoDeck\rt\v2\onnxruntime.dll"
+        );
+        assert_eq!(
+            redact_user_path_str(r"C:\Users\Alice\ocr\det.onnx", &envs),
+            r"%USERPROFILE%\ocr\det.onnx"
+        );
+        assert_eq!(
+            redact_user_path_str(r"C:\Users\Bob\ocr\det.onnx", &envs),
+            r"C:\Users\<user>\ocr\det.onnx"
+        );
+        assert_eq!(
+            redact_user_path_str("/home/alice/.local/share/cargodeck/det.onnx", &envs),
+            "$HOME/.local/share/cargodeck/det.onnx"
+        );
+        assert_eq!(
+            redact_user_path_str("/home/bob/ocr/det.onnx", &envs),
+            "/home/<user>/ocr/det.onnx"
+        );
+        assert_eq!(
+            redact_user_path_str("/Users/carol/ocr/det.onnx", &envs),
+            "/Users/<user>/ocr/det.onnx"
+        );
+        assert_eq!(
+            redact_user_path_str("onnxruntime-1.20.1.dll", &envs),
+            "onnxruntime-1.20.1.dll"
+        );
+    }
+
+    #[test]
+    fn find_missing_geo_matches_tilted_price_in_rotated_frame() {
+        let ang: f64 = 0.35;
+        let (sa, ca) = ang.sin_cos();
+        let qty_box = DetBox {
+            cx: 400.0,
+            cy: 300.0,
+            w: 80.0,
+            h: 22.0,
+            a: ang,
+            score: 0.95,
+        };
+        let dy = qty_box.h * 0.88;
+        let pw = (qty_box.w * 1.45).max(qty_box.h * 5.2);
+        let su = (qty_box.w - pw) * 0.5;
+        let gx = qty_box.cx + su * ca - dy * sa;
+        let gy = qty_box.cy + su * sa + dy * ca;
+        // Shift along the rotated text axis by 0.65 * pw (inside rotated pw * 0.75, but dv = 0;
+        // axis-aligned dy would be 0.65 * pw * sin(0.35) > qty_box.h, failing the old check).
+        let px = gx + (pw * 0.65) * ca;
+        let py = gy + (pw * 0.65) * sa;
+        let price_box = DetBox {
+            cx: px,
+            cy: py,
+            w: 110.0,
+            h: 22.0,
+            a: ang,
+            score: 0.95,
+        };
+        let boxes = vec![qty_box, price_box];
+        let lines = vec![
+            InternalLine {
+                t: "120 SCU".to_string(),
+                x: (qty_box.cx - qty_box.w * 0.5).round() as i32,
+                y: (qty_box.cy - qty_box.h * 0.5).round() as i32,
+                w: qty_box.w.round() as i32,
+                h: qty_box.h.round() as i32,
+                c: 0.96,
+                idx: 0,
+                a: ang,
+            },
+            InternalLine {
+                t: "¤1250 / SCU".to_string(),
+                x: (price_box.cx - price_box.w * 0.5).round() as i32,
+                y: (price_box.cy - price_box.h * 0.5).round() as i32,
+                w: price_box.w.round() as i32,
+                h: price_box.h.round() as i32,
+                c: 0.96,
+                idx: 1,
+                a: ang,
+            },
+        ];
+        assert!(find_missing_geo(&boxes, &lines, ang).is_empty());
     }
 
     #[test]

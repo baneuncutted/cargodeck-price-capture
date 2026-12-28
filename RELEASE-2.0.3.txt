@@ -1,0 +1,17 @@
+## Deutsch
+- Live Telemetrie hängt jetzt direkt an Terminal Scans und Game.log Trades inklusive voller Pyro und Nyx Systemerkennung
+- Schutz vor alten Game.log Orten, präzises Auto Step mit Schrittschutz und stabiler Session Gewinn bei Neustart oder PTU Wechsel
+- 1 Klick Diagnose kopieren im Verlauf mit bereinigten Daten sowie sofortige Wiederherstellung abgelaufener Flight Deck Kopplungen
+- Geparkte Schiffe aktualisieren den SCU Stand, Update Neustarts öffnen das Fenster sauber und Game.log teilt auf maximal 30 Trades
+
+## English
+- Live telemetry is now attached directly to terminal scans and Game.log trades alongside full Pyro and Nyx system recognition
+- Stale Game.log location guard, step checked Auto Step, and clean session profit without zero glitches on restart or PTU switches
+- One click Copy diagnostics in Activity with automatic sensitive data redaction plus stale pair recovery in Flight Deck scans
+- Parked ship markers update SCU changes, update restarts reliably show the window, and Game.log uploads split at 30 trades max
+
+## Français
+- Télémétrie en direct jointe aux scans de terminaux et transactions Game.log avec reconnaissance complète de Pyro et Nyx
+- Protection contre les lieux Game.log obsolètes, Auto Step sécurisé et profit de session sans pic à zéro au redémarrage ou en PTU
+- Bouton Copier le diagnostic en un clic avec masquage des données sensibles et reprise auto d'appairage expiré sur Flight Deck
+- Les vaisseaux garés actualisent leur SCU, les redémarrages après mise à jour rouvrent la fenêtre et Game.log envoie par lots de 30

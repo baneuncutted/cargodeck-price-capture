@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 2.0.2.0"
+        description: "Version, vier Zahlen, die letzte immer 0, zum Beispiel 2.0.3.0"
         required: true
-        default: "2.0.2.0"
+        default: "2.0.3.0"
       name:
         description: "Name im Store, muss im Partner Center reserviert sein"
         required: true
@@ -46,7 +46,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 2.0.2.0, die letzte Zahl 0"; exit 1 }
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+\.0$') { Write-Error "Version muss so aussehen 2.0.3.0, die letzte Zahl 0"; exit 1 }
           $toml = Get-Content Cargo.toml -Raw -Encoding UTF8
           if ($toml -notmatch '(?ms)\[workspace\.package\][^\[]*?version\s*=\s*"([^"]+)"') {
             Write-Error "Konnte [workspace.package] version in Cargo.toml nicht lesen"
@@ -250,6 +250,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $mk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter makeappx.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $mk) { Write-Error "makeappx nicht gefunden"; exit 1 }
+          $mp = Join-Path $mk.DirectoryName 'makepri.exe'
+          if (Test-Path $mp) {
+            # Keep priconfig.xml outside pkg/ so makeappx does not bundle it into the MSIX.
+            $priCfg = Join-Path $env:RUNNER_TEMP 'priconfig.xml'
+            & $mp createconfig /cf $priCfg /dq en-US /o
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $mp new /pr pkg /cf $priCfg /mn pkg\AppxManifest.xml /of pkg\resources.pri /o
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Force $priCfg -ErrorAction SilentlyContinue
+          }
           & $mk.FullName pack /d pkg /p "CargoDeckPriceCapture_$($env:VERSION)_x64.msix" /o
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

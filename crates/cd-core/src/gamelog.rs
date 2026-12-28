@@ -17,7 +17,8 @@ const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REST_BYTES: usize = 1_048_576;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_INV_SHOPS: usize = 64;
-const MAX_INV_COMMODITIES: usize = 40;
+// Major hubs buy 69 to 93 commodities; 128 preserves full shop inventories without truncation.
+const MAX_INV_COMMODITIES: usize = 128;
 const MAX_WAIT_BUY: usize = 60;
 const MAX_READY_TRADES: usize = 200;
 const MAX_TAKE_BATCH: usize = 30;
@@ -69,6 +70,10 @@ static RE_STEAM_VDF: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#""path"\s+"([^"]+)""#).expect("valid RE_STEAM_VDF regex")
 });
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Completed Star Citizen terminal trade extracted from `Game.log`.
 /// Never carries player names or player IDs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +86,10 @@ pub struct TradeEvent {
     pub price: f64,
     pub qty: f64,
     pub time: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub loc_stale: bool,
+    #[serde(skip)]
+    pub tel: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -604,7 +613,9 @@ fn find_platform_game_log() -> Option<PathBuf> {
 pub struct GameLogWatcher {
     path: PathBuf,
     pos: Option<u64>,
-    first_line_sig: Vec<u8>,
+    first_line_sig: [u8; FIRST_LINE_SIG_BYTES],
+    first_line_sig_len: usize,
+    last_mtime: Option<SystemTime>,
     #[cfg(unix)]
     file_id: Option<(u64, u64)>,
     #[cfg(windows)]
@@ -612,6 +623,10 @@ pub struct GameLogWatcher {
     // Raw incomplete line bytes after last '\n' so multi-byte UTF-8 chars never tear across chunk boundaries.
     rest: Vec<u8>,
     loc: Option<String>,
+    // Immutable first `(shop_id, shop_name)` seen under the current `loc` to detect station drift without `<RequestLocationInventory>`.
+    loc_trade_shop: Option<(String, String)>,
+    // Set on departure/death/jump or external telemetry departure until next `<RequestLocationInventory>`.
+    loc_dirty: bool,
     inv: HashMap<String, Vec<String>>,
     inv_order: VecDeque<String>,
     wait_buy: Vec<PendingBuy>,
@@ -626,13 +641,17 @@ impl GameLogWatcher {
         Self {
             path,
             pos: None,
-            first_line_sig: Vec::new(),
+            first_line_sig: [0u8; FIRST_LINE_SIG_BYTES],
+            first_line_sig_len: 0,
+            last_mtime: None,
             #[cfg(unix)]
             file_id: None,
             #[cfg(windows)]
             created: None,
             rest: Vec::new(),
             loc: None,
+            loc_trade_shop: None,
+            loc_dirty: false,
             inv: HashMap::new(),
             inv_order: VecDeque::new(),
             wait_buy: Vec::new(),
@@ -653,7 +672,8 @@ impl GameLogWatcher {
         }
         self.path = path;
         self.pos = None;
-        self.first_line_sig.clear();
+        self.first_line_sig_len = 0;
+        self.last_mtime = None;
         #[cfg(unix)]
         {
             self.file_id = None;
@@ -663,7 +683,18 @@ impl GameLogWatcher {
             self.created = None;
         }
         self.rest.clear();
+        self.clear_session_state();
+    }
+
+    pub fn mark_loc_departed(&mut self) {
+        self.loc_dirty = true;
+        self.loc_trade_shop = None;
+    }
+
+    fn clear_session_state(&mut self) {
         self.loc = None;
+        self.loc_trade_shop = None;
+        self.loc_dirty = false;
         self.inv.clear();
         self.inv_order.clear();
         self.wait_buy.clear();
@@ -733,6 +764,43 @@ impl GameLogWatcher {
     }
 
     fn poll_file(&mut self, now_ms: u64) {
+        // Fast idle skip via stat when size, file identity, and settled mtime (>2s old) are unchanged.
+        if let Some(cur_pos) = self.pos {
+            let Ok(meta) = fs::metadata(&self.path) else {
+                return;
+            };
+            let meta_len = meta.len();
+            let meta_mtime = meta.modified().ok();
+            #[cfg(unix)]
+            let id_same = {
+                use std::os::unix::fs::MetadataExt;
+                self.file_id == Some((meta.dev(), meta.ino()))
+            };
+            #[cfg(windows)]
+            let id_same = match (self.created, meta.created().ok()) {
+                (Some(prev), Some(cur)) => {
+                    let diff = cur
+                        .duration_since(prev)
+                        .or_else(|_| prev.duration_since(cur))
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    diff <= 2.0
+                }
+                _ => false,
+            };
+            #[cfg(not(any(unix, windows)))]
+            let id_same = true;
+
+            let mtime_settled = self.last_mtime.is_some()
+                && meta_mtime == self.last_mtime
+                && meta_mtime
+                    .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(2));
+            if meta_len == cur_pos && id_same && mtime_settled {
+                return;
+            }
+        }
+
         let Ok(mut file) = open_shared(&self.path) else {
             return;
         };
@@ -740,6 +808,7 @@ impl GameLogWatcher {
             return;
         };
         let len = meta.len();
+        let cur_mtime = meta.modified().ok();
         #[cfg(unix)]
         let cur_file_id = {
             use std::os::unix::fs::MetadataExt;
@@ -749,22 +818,39 @@ impl GameLogWatcher {
         let cur_created = meta.created().ok();
 
         let Some(mut cur_pos) = self.pos else {
-            // Startup tail: recover location & shop inventory without emitting historical trades.
+            // Startup tail: recover location, shop inventory, and shop anchor without queuing historical trades.
+            let mut final_pos = len;
             for win_sz in [STARTUP_TAIL_SMALL, STARTUP_TAIL_WIDE] {
+                self.loc = None;
+                self.loc_trade_shop = None;
+                self.loc_dirty = false;
                 self.inv.clear();
                 self.inv_order.clear();
+                self.rest.clear();
                 let start = len.saturating_sub(win_sz);
                 let want = (len - start) as usize;
-                if want > 0 && file.seek(SeekFrom::Start(start)).is_ok() {
+                if want == 0 {
+                    final_pos = len;
+                } else if file.seek(SeekFrom::Start(start)).is_ok() {
                     let mut tail = vec![0u8; want];
                     if let Ok(n) = read_all(&mut file, &mut tail) {
-                        for raw_line in tail[..n].split(|&b| b == b'\n') {
-                            let trimmed = strip_cr(raw_line);
-                            if trimmed.len() > MAX_LINE_BYTES {
-                                continue;
+                        final_pos = start + n as u64;
+                        let slice = &tail[..n];
+                        if let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') {
+                            for raw_line in slice[..last_nl].split(|&b| b == b'\n') {
+                                let trimmed = strip_cr(raw_line);
+                                if trimmed.len() > MAX_LINE_BYTES {
+                                    continue;
+                                }
+                                let line = String::from_utf8_lossy(trimmed);
+                                self.process_startup_line(&line);
                             }
-                            let line = String::from_utf8_lossy(trimmed);
-                            self.process_startup_line(&line);
+                            let trailing = &slice[last_nl + 1..];
+                            if trailing.len() <= MAX_REST_BYTES {
+                                self.rest.extend_from_slice(trailing);
+                            }
+                        } else if slice.len() <= MAX_REST_BYTES {
+                            self.rest.extend_from_slice(slice);
                         }
                     }
                 }
@@ -772,8 +858,11 @@ impl GameLogWatcher {
                     break;
                 }
             }
-            self.first_line_sig = read_sig(&mut file, len);
-            self.pos = Some(len);
+            let (sig_buf, sig_len) = read_sig(&mut file, len);
+            self.first_line_sig = sig_buf;
+            self.first_line_sig_len = sig_len;
+            self.pos = Some(final_pos);
+            self.last_mtime = cur_mtime;
             #[cfg(unix)]
             {
                 self.file_id = Some(cur_file_id);
@@ -785,7 +874,7 @@ impl GameLogWatcher {
             return;
         };
 
-        let cur_sig = read_sig(&mut file, len);
+        let (cur_sig_buf, cur_sig_len) = read_sig(&mut file, len);
         #[cfg(unix)]
         let id_changed = self.file_id.is_some_and(|prev| prev != cur_file_id);
         #[cfg(not(unix))]
@@ -809,11 +898,16 @@ impl GameLogWatcher {
         let rotated = len < cur_pos
             || id_changed
             || created_changed
-            || sig_changed(&self.first_line_sig, &cur_sig);
+            || sig_changed(
+                &self.first_line_sig[..self.first_line_sig_len],
+                &cur_sig_buf[..cur_sig_len],
+            );
         if rotated {
             cur_pos = 0;
             self.pos = Some(0);
-            self.first_line_sig = cur_sig;
+            self.first_line_sig = cur_sig_buf;
+            self.first_line_sig_len = cur_sig_len;
+            self.last_mtime = cur_mtime;
             #[cfg(unix)]
             {
                 self.file_id = Some(cur_file_id);
@@ -823,15 +917,14 @@ impl GameLogWatcher {
                 self.created = cur_created;
             }
             self.rest.clear();
-            self.loc = None;
-            self.inv.clear();
-            self.inv_order.clear();
-            self.wait_buy.clear();
-        } else if cur_sig.len() > self.first_line_sig.len() {
-            self.first_line_sig = cur_sig;
+            self.clear_session_state();
+        } else if cur_sig_len > self.first_line_sig_len {
+            self.first_line_sig = cur_sig_buf;
+            self.first_line_sig_len = cur_sig_len;
         }
 
         if len <= cur_pos {
+            self.last_mtime = cur_mtime;
             return;
         }
 
@@ -847,6 +940,7 @@ impl GameLogWatcher {
             return;
         }
         self.pos = Some(cur_pos + n as u64);
+        self.last_mtime = cur_mtime;
         self.ingest_chunk(&buf[..n], now_ms);
     }
 
@@ -902,6 +996,14 @@ impl GameLogWatcher {
     }
 
     fn process_startup_line(&mut self, line: &str) {
+        if is_session_reset_line(line) {
+            self.clear_session_state();
+            return;
+        }
+        if is_loc_departure_line(line) {
+            self.mark_loc_departed();
+            return;
+        }
         if line.contains("<RequestLocationInventory>") {
             if let Some(caps) = RE_LOC.captures(line) {
                 self.update_location(&caps[1]);
@@ -910,10 +1012,38 @@ impl GameLogWatcher {
             if let Some(caps) = RE_INV.captures(line) {
                 self.add_inv(&caps[1], &caps[2]);
             }
+        } else if self.loc.is_some() && line.contains("SendCommodityBuyRequest") {
+            if let Some(caps) = RE_BUY.captures(line) {
+                if let (Some(pc), Some(qc)) = (parse_pos_f64(&caps[3]), parse_pos_f64(&caps[5])) {
+                    let price = (pc * 100.0 * 100.0).round() / 100.0;
+                    let qty = (qc / 100.0 * 1000.0).round() / 1000.0;
+                    if price.is_finite() && qty.is_finite() && price > 0.0 && qty > 0.0 {
+                        let _ = self.check_and_record_trade_shop(&caps[1], &caps[2]);
+                    }
+                }
+            }
+        } else if self.loc.is_some() && line.contains("SendCommoditySellRequest") {
+            if let Some(caps) = RE_SELL.captures(line) {
+                if let (Some(amt), Some(q)) = (parse_pos_f64(&caps[3]), parse_pos_f64(&caps[5])) {
+                    let price = ((amt / q) * 100.0).round() / 100.0;
+                    let qty = (q * 1000.0).round() / 1000.0;
+                    if price.is_finite() && qty.is_finite() && price > 0.0 && qty > 0.0 {
+                        let _ = self.check_and_record_trade_shop(&caps[1], &caps[2]);
+                    }
+                }
+            }
         }
     }
 
     fn process_line(&mut self, line: &str, now_ms: u64) {
+        if is_session_reset_line(line) {
+            self.clear_session_state();
+            return;
+        }
+        if is_loc_departure_line(line) {
+            self.mark_loc_departed();
+            return;
+        }
         if line.contains("<RequestLocationInventory>") {
             if let Some(caps) = RE_LOC.captures(line) {
                 self.update_location(&caps[1]);
@@ -942,6 +1072,7 @@ impl GameLogWatcher {
                 return;
             }
             let shop_id = caps[1].to_string();
+            let loc_stale = self.check_and_record_trade_shop(&shop_id, &caps[2]);
             let trade = self.build_trade(
                 "buy",
                 loc,
@@ -951,6 +1082,7 @@ impl GameLogWatcher {
                 qty,
                 time_of(line),
                 &shop_id,
+                loc_stale,
             );
             self.wait_buy.push(PendingBuy {
                 trade,
@@ -1001,6 +1133,7 @@ impl GameLogWatcher {
             if !price.is_finite() || !qty.is_finite() || price <= 0.0 || qty <= 0.0 {
                 return;
             }
+            let loc_stale = self.check_and_record_trade_shop(&caps[1], &caps[2]);
             let trade = self.build_trade(
                 "sell",
                 loc,
@@ -1010,6 +1143,7 @@ impl GameLogWatcher {
                 qty,
                 time_of(line),
                 &caps[1],
+                loc_stale,
             );
             self.push_ready(trade);
             self.last_event = now_ms;
@@ -1017,11 +1151,26 @@ impl GameLogWatcher {
     }
 
     fn update_location(&mut self, next_loc: &str) {
+        // Every `<RequestLocationInventory>` proves a fresh station visit; clear shop anchor & dirty flag.
+        self.loc_trade_shop = None;
+        self.loc_dirty = false;
         if self.loc.as_deref() != Some(next_loc) {
             self.loc = Some(next_loc.to_string());
             self.inv.clear();
             self.inv_order.clear();
         }
+    }
+
+    fn check_and_record_trade_shop(&mut self, shop_id: &str, shop_name: &str) -> bool {
+        if self.loc_dirty {
+            return true;
+        }
+        if let Some((ref prev_id, ref prev_name)) = self.loc_trade_shop {
+            // Keep first shop anchor immutable so multi-hop drift cannot overwrite it.
+            return prev_id != shop_id || !prev_name.eq_ignore_ascii_case(shop_name);
+        }
+        self.loc_trade_shop = Some((shop_id.to_string(), shop_name.to_string()));
+        false
     }
 
     fn add_inv(&mut self, shop_id: &str, commodity: &str) {
@@ -1056,6 +1205,7 @@ impl GameLogWatcher {
         qty: f64,
         time: i64,
         shop_id: &str,
+        loc_stale: bool,
     ) -> TradeEvent {
         let inv = self.inv.get(shop_id).cloned().unwrap_or_default();
         TradeEvent {
@@ -1067,6 +1217,8 @@ impl GameLogWatcher {
             price,
             qty,
             time,
+            loc_stale,
+            tel: None,
         }
     }
 
@@ -1125,18 +1277,32 @@ fn read_tail_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn read_sig(file: &mut File, len: u64) -> Vec<u8> {
+fn is_session_reset_line(line: &str) -> bool {
+    // `<EndMission>` fires on every completed, failed, or abandoned PU contract, so it must not
+    // clear session location or shop inventory.
+    line.contains("Loading screen for Frontend")
+        || line.contains("SC_Frontend")
+        || line.contains("Channel Disconnected")
+        || line.contains("OnClientDisconnected")
+        || line.contains("<SystemQuit>")
+        || line.contains("<AccountLoginCharacterStatus>")
+}
+
+fn is_loc_departure_line(line: &str) -> bool {
+    line.contains("<Jump Drive Request State Change>")
+        || line.contains("<Actor Death>")
+        || line.contains("<Spawn Flow>")
+}
+
+fn read_sig(file: &mut File, len: u64) -> ([u8; FIRST_LINE_SIG_BYTES], usize) {
+    let mut buf = [0u8; FIRST_LINE_SIG_BYTES];
     if len == 0 || file.seek(SeekFrom::Start(0)).is_err() {
-        return Vec::new();
+        return (buf, 0);
     }
     let want = len.min(FIRST_LINE_SIG_BYTES as u64) as usize;
-    let mut buf = vec![0u8; want];
-    match read_all(file, &mut buf) {
-        Ok(n) => {
-            buf.truncate(n);
-            buf
-        }
-        Err(_) => Vec::new(),
+    match read_all(file, &mut buf[..want]) {
+        Ok(n) => (buf, n),
+        Err(_) => (buf, 0),
     }
 }
 
@@ -1362,7 +1528,7 @@ mod tests {
     }
 
     #[test]
-    fn inv_enforces_64_fifo_shops_and_40_commodities_cap() {
+    fn inv_enforces_64_fifo_shops_and_128_commodities_cap() {
         let dir = temp_dir("inv_caps");
         let log = dir.join("Game.log");
         fs::write(&log, "").unwrap();
@@ -1382,7 +1548,7 @@ mod tests {
                 ),
             );
         }
-        for c in 0..50 {
+        for c in 0..140 {
             append_line(
                 &log,
                 &format!(
@@ -1396,7 +1562,9 @@ mod tests {
         assert!(!watcher.inv.contains_key("1"));
         assert!(!watcher.inv.contains_key("2"));
         assert!(watcher.inv.contains_key("3"));
-        assert_eq!(watcher.inv.get("66").unwrap().len(), MAX_INV_COMMODITIES);
+        let shop66 = watcher.inv.get("66").unwrap();
+        assert_eq!(shop66.len(), MAX_INV_COMMODITIES);
+        assert!(shop66.iter().any(|c| c == "Comm_92"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1631,6 +1799,8 @@ mod tests {
             price: idx as f64,
             qty: 1.0,
             time: idx,
+            loc_stale: false,
+            tel: None,
         };
         let initial: Vec<TradeEvent> = (100..280).map(make_ev).collect(); // 180 items
         watcher.requeue_at(initial, 50_000);
@@ -2092,6 +2262,320 @@ mod tests {
         assert_eq!(
             find_game_log(dir.join("CustomParent").to_str().unwrap()),
             Some(rsi_log)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_location_guard_flags_shop_switch_without_location_update() {
+        let dir = temp_dir("loc_stale");
+        let log = dir.join("Game.log");
+        fs::write(&log, "").unwrap();
+
+        let mut watcher = GameLogWatcher::new(log.clone());
+        watcher.poll_at(1_000);
+
+        append_line(
+            &log,
+            "<2026-04-12T10:00:00.000Z> <RequestLocationInventory> Location[Stanton1_Lorville]",
+        );
+        // First trade at Lorville TDD -> loc_stale = false (anchor locked at 10 / TDD_Lorville).
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:00:01.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_Lorville] amount[1000] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        // Same shopId with case-insensitive matching shopName -> loc_stale = false.
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:00:02.000Z> SendCommoditySellRequest shopId[10] shopName[tdd_lorville] amount[1500] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        // shopId-only change (generic shopName collision across stations) -> loc_stale = true.
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:00:03.000Z> SendCommoditySellRequest shopId[11] shopName[tdd_lorville] amount[2000] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        // shopName-only change -> loc_stale = true.
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:00:04.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_Other] amount[2500] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        // Two-step drift: switching to (11, TDD_Area18) after (11, tdd_lorville) stays stale because anchor is immutable.
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:00.000Z> SendCommodityBuyRequest shopId[11] shopName[TDD_Area18] shopPricePerCentiSCU[30.0] resourceGUID[{GUID_B}] quantity[100 cSCU]"
+            ),
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:01.000Z> AddPlayerCommodityItem shopId[11] resourceGUID[{GUID_B}]"
+            ),
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:02.000Z> SendCommoditySellRequest shopId[99] shopName[TDD_Area18] amount[4000] resourceGUID[{GUID_B}] quantity[1 SCU]"
+            ),
+        );
+        // Location update clears loc_trade_shop -> next trade at shop 99 is fresh (loc_stale = false).
+        append_line(
+            &log,
+            "<2026-04-12T10:02:00.000Z> <RequestLocationInventory> Location[Stanton3_Area18]",
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:02:01.000Z> SendCommoditySellRequest shopId[99] shopName[TDD_Area18] amount[5000] resourceGUID[{GUID_B}] quantity[1 SCU]"
+            ),
+        );
+        watcher.poll_at(2_000);
+
+        let batch = watcher.take_at(4_000);
+        assert_eq!(batch.len(), 7);
+        assert!(!batch[0].loc_stale);
+        assert!(!batch[1].loc_stale);
+        assert!(batch[2].loc_stale); // shopId-only drift
+        assert!(batch[3].loc_stale); // shopName-only drift
+        assert!(batch[4].loc_stale); // two-step drift buy
+        assert_eq!(batch[4].kind, "buy");
+        assert!(batch[5].loc_stale); // switched sell
+        assert_eq!(batch[5].kind, "sell");
+        assert!(!batch[6].loc_stale);
+        assert_eq!(batch[6].loc, "Stanton3_Area18");
+
+        // Serde skips `loc_stale` when false and emits `"loc_stale":true` when true; `tel` is never serialized.
+        let mut with_tel = batch[0].clone();
+        with_tel.tel = Some(serde_json::json!({ "loc": "Lorville" }));
+        let j_fresh = serde_json::to_string(&with_tel).unwrap();
+        assert!(!j_fresh.contains("loc_stale"));
+        assert!(!j_fresh.contains("\"tel\""));
+        let j_stale = serde_json::to_string(&batch[4]).unwrap();
+        assert!(j_stale.contains("\"loc_stale\":true"));
+
+        // Rotation resets loc_trade_shop cleanly.
+        fs::write(
+            &log,
+            format!(
+                "<2026-04-12T11:00:00.000Z> <RequestLocationInventory> Location[NewLoc]\n\
+                 <2026-04-12T11:00:01.000Z> SendCommoditySellRequest shopId[5] shopName[ShopX] amount[1000] resourceGUID[{GUID_A}] quantity[1 SCU]\n"
+            ),
+        )
+        .unwrap();
+        watcher.poll_at(5_000);
+        let rotated_batch = watcher.take_at(7_000);
+        assert_eq!(rotated_batch.len(), 1);
+        assert!(!rotated_batch[0].loc_stale);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_reset_departure_and_startup_tail_anchor_and_partial_line() {
+        let dir = temp_dir("session_dep_tail");
+        let log = dir.join("Game.log");
+
+        // Startup log: loc + historical sell seeding shop anchor (10, TDD_A18) + trailing incomplete line.
+        let partial_head = "<2026-04-12T10:00:05.000Z> LoadShopInventoryData shopId[10] ";
+        {
+            let mut f = fs::File::create(&log).unwrap();
+            writeln!(
+                f,
+                "<2026-04-12T10:00:00.000Z> <RequestLocationInventory> Location[Stanton3_Area18]"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "<2026-04-12T10:00:01.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_A18] amount[1000] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            )
+            .unwrap();
+            f.write_all(partial_head.as_bytes()).unwrap();
+        }
+
+        let mut watcher = GameLogWatcher::new(log.clone());
+        watcher.poll_at(1_000);
+        assert_eq!(watcher.current_loc(), Some("Stanton3_Area18"));
+        assert_eq!(watcher.pending_count(), 0);
+
+        // Complete the trailing partial line from startup tail; inv must pick up "Titanium".
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+            f.write_all(b"commodityName[Titanium]\n").unwrap();
+        }
+        // Live trade at a DIFFERENT shop immediately after startup must be flagged stale via seeded anchor.
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:00.000Z> SendCommoditySellRequest shopId[20] shopName[Admin_Everus] amount[2000] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        // Same-location <RequestLocationInventory> resets anchor/dirty while preserving inv.
+        append_line(
+            &log,
+            "<2026-04-12T10:01:10.000Z> <RequestLocationInventory> Location[Stanton3_Area18]",
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:11.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_A18] amount[3000] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        watcher.poll_at(2_000);
+        let b1 = watcher.take_at(4_000);
+        assert_eq!(b1.len(), 2);
+        assert!(b1[0].loc_stale);
+        assert!(!b1[1].loc_stale);
+        assert_eq!(b1[1].inv, vec!["Titanium"]);
+
+        // External departure marks next trade stale until same-location <RequestLocationInventory> clears dirty.
+        watcher.mark_loc_departed();
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:02:00.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_A18] amount[3500] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        append_line(
+            &log,
+            "<2026-04-12T10:02:05.000Z> <RequestLocationInventory> Location[Stanton3_Area18]",
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:02:06.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_A18] amount[3600] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        // Log departure markers (<Jump Drive Request State Change>, <Actor Death>, <Spawn Flow>) dirty loc.
+        append_line(
+            &log,
+            "<2026-04-12T10:03:00.000Z> <Jump Drive Request State Change> initiating jump",
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:03:05.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_A18] amount[3700] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        watcher.poll_at(5_000);
+        let b2 = watcher.take_at(7_000);
+        assert_eq!(b2.len(), 3);
+        assert!(b2[0].loc_stale);
+        assert!(!b2[1].loc_stale);
+        assert_eq!(b2[1].inv, vec!["Titanium"]);
+        assert!(b2[2].loc_stale);
+
+        // Session reset marker clears loc so subsequent trade without new loc is ignored.
+        append_line(
+            &log,
+            "<2026-04-12T10:04:00.000Z> Loading screen for Frontend",
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:04:05.000Z> SendCommoditySellRequest shopId[10] shopName[TDD_A18] amount[3800] resourceGUID[{GUID_A}] quantity[1 SCU]"
+            ),
+        );
+        watcher.poll_at(8_000);
+        assert_eq!(watcher.current_loc(), None);
+        assert_eq!(watcher.pending_count(), 0);
+
+        // Session reset marker in startup tail also leaves loc as None.
+        let log2 = dir.join("Game2.log");
+        fs::write(
+            &log2,
+            "<2026-04-12T10:00:00.000Z> <RequestLocationInventory> Location[Lorville]\n\
+             <2026-04-12T10:05:00.000Z> Channel Disconnected\n",
+        )
+        .unwrap();
+        let mut w2 = GameLogWatcher::new(log2);
+        w2.poll_at(1_000);
+        assert_eq!(w2.current_loc(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_mission_preserves_loc_inv_and_emits_subsequent_trades() {
+        let dir = temp_dir("end_mission");
+        let log = dir.join("Game.log");
+        fs::write(&log, "").unwrap();
+
+        let mut watcher = GameLogWatcher::new(log.clone());
+        watcher.poll_at(1_000);
+
+        append_line(
+            &log,
+            "<2026-04-12T10:00:00.000Z> <RequestLocationInventory> Location[Stanton1_Lorville]",
+        );
+        append_line(
+            &log,
+            "<2026-04-12T10:00:01.000Z> LoadShopInventoryData shopId[42] commodityName[Gold]",
+        );
+        append_line(
+            &log,
+            "<2026-04-12T10:01:00.000Z> <EndMission> missionId[contract-123] state[Completed]",
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:05.000Z> SendCommodityBuyRequest shopId[42] shopName[TDD_Lorville] shopPricePerCentiSCU[55.0] resourceGUID[{GUID_A}] quantity[100 cSCU]"
+            ),
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:06.000Z> AddPlayerCommodityItem shopId[42] resourceGUID[{GUID_A}]"
+            ),
+        );
+        append_line(
+            &log,
+            &format!(
+                "<2026-04-12T10:01:10.000Z> SendCommoditySellRequest shopId[42] shopName[TDD_Lorville] amount[12000] resourceGUID[{GUID_B}] quantity[2 SCU]"
+            ),
+        );
+        watcher.poll_at(2_000);
+
+        assert_eq!(watcher.current_loc(), Some("Stanton1_Lorville"));
+        assert_eq!(
+            watcher.inv.get("42").map(Vec::as_slice),
+            Some(["Gold".to_string()].as_slice())
+        );
+
+        let batch = watcher.take_at(4_000);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].kind, "buy");
+        assert_eq!(batch[0].loc, "Stanton1_Lorville");
+        assert_eq!(batch[0].inv, vec!["Gold"]);
+        assert!(!batch[0].loc_stale);
+        assert_eq!(batch[1].kind, "sell");
+        assert_eq!(batch[1].loc, "Stanton1_Lorville");
+        assert_eq!(batch[1].inv, vec!["Gold"]);
+        assert!(!batch[1].loc_stale);
+
+        // Startup tail with `<EndMission>` also preserves recovered location and inventory.
+        let log2 = dir.join("Game2.log");
+        fs::write(
+            &log2,
+            "<2026-04-12T10:00:00.000Z> <RequestLocationInventory> Location[Area18]\n\
+             <2026-04-12T10:00:01.000Z> LoadShopInventoryData shopId[7] commodityName[Beryl]\n\
+             <2026-04-12T10:02:00.000Z> <EndMission> state[Abandoned]\n",
+        )
+        .unwrap();
+        let mut w2 = GameLogWatcher::new(log2);
+        w2.poll_at(1_000);
+        assert_eq!(w2.current_loc(), Some("Area18"));
+        assert_eq!(
+            w2.inv.get("7").map(Vec::as_slice),
+            Some(["Beryl".to_string()].as_slice())
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -249,7 +249,7 @@ fn run_ocr_test(input: &str, output: &str) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let prepared = hdr.image.as_ref().unwrap_or(&img);
+    let prepared = hdr.image.as_deref().unwrap_or(&img);
     let engine = PaddleEngine::new();
     match engine.read(prepared) {
         Ok(res) => {
@@ -428,6 +428,19 @@ fn cleanup_stale_windows_staged_exes() {
     }
 }
 
+fn should_start_hidden(
+    is_shot: bool,
+    opts: &LaunchOpts,
+    cfg_start_minimized: bool,
+    started_by_startup_task: bool,
+) -> bool {
+    if is_shot || opts.updated {
+        false
+    } else {
+        opts.tray || opts.minimized || cfg_start_minimized || started_by_startup_task
+    }
+}
+
 fn launch_gui(opts: LaunchOpts) -> ExitCode {
     init_logging();
 
@@ -465,11 +478,12 @@ fn launch_gui(opts: LaunchOpts) -> ExitCode {
     }
     apply_in_memory_overrides(&mut cfg, &opts, &mut show_news);
 
-    let start_hidden = if is_shot {
-        false
-    } else {
-        opts.tray || opts.minimized || cfg.start_minimized || cd_platform::started_by_startup_task()
-    };
+    let start_hidden = should_start_hidden(
+        is_shot,
+        &opts,
+        cfg.start_minimized,
+        cd_platform::started_by_startup_task(),
+    );
     let auto_start = !is_shot && (opts.run || opts.was_running || start_hidden) && cfg.is_valid_code();
 
     let controller = controller::AppController::start_with_mode(
@@ -838,5 +852,23 @@ mod tests {
                 assert!(img.height() >= 80);
             }
         }
+    }
+
+    #[test]
+    fn updated_restart_never_starts_hidden_even_with_start_minimized() {
+        let updated_opts = LaunchOpts {
+            restart: true,
+            updated: true,
+            tray: true,
+            minimized: true,
+            ..LaunchOpts::default()
+        };
+        assert!(!should_start_hidden(false, &updated_opts, true, true));
+
+        let normal_opts = LaunchOpts::default();
+        assert!(should_start_hidden(false, &normal_opts, true, false));
+        assert!(should_start_hidden(false, &normal_opts, false, true));
+        assert!(!should_start_hidden(false, &normal_opts, false, false));
+        assert!(!should_start_hidden(true, &normal_opts, true, true));
     }
 }

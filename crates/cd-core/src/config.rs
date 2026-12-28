@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DEFAULT_URL: &str = "https://sccargodeck.com";
 pub const DEFAULT_TEL_ADDR: &str = "127.0.0.1:2942";
 pub const DEFAULT_DECK_PORT: u16 = 29430;
+const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Reserved virtual keys on Windows overlay navigation that must not collide with global overlay triggers.
 const RESERVED_OVL_VKS: &[u32] = &[0x52, 0x4E, 0x25, 0x26, 0x27, 0x28, 0x0D];
@@ -391,9 +392,38 @@ impl Config {
             return cfg;
         }
 
-        let raw = match fs::read_to_string(path) {
-            Ok(s) => s,
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
             Err(_) => {
+                let mut cfg = Self::default();
+                cfg.normalize();
+                return cfg;
+            }
+        };
+
+        let mut raw_bytes = Vec::new();
+        if file
+            .take(MAX_CONFIG_FILE_BYTES + 1)
+            .read_to_end(&mut raw_bytes)
+            .is_err()
+        {
+            let mut cfg = Self::default();
+            cfg.normalize();
+            return cfg;
+        }
+
+        let bak = path.with_extension("json.bak");
+        if raw_bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+            quarantine_corrupt_config(path, &bak, None);
+            let mut cfg = Self::default();
+            cfg.normalize();
+            return cfg;
+        }
+
+        let raw = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                quarantine_corrupt_config(path, &bak, Some(e.as_bytes()));
                 let mut cfg = Self::default();
                 cfg.normalize();
                 return cfg;
@@ -404,9 +434,7 @@ impl Config {
         match serde_json::from_str::<Value>(clean) {
             Ok(Value::Object(map)) => Self::from_raw_map(&map),
             _ => {
-                // Preserve corrupt config privately (0o600 on Unix) before resetting so users can inspect it.
-                let bak = path.with_extension("json.bak");
-                let _ = atomic_write_private(&bak, raw.as_bytes());
+                quarantine_corrupt_config(path, &bak, Some(raw.as_bytes()));
                 let mut cfg = Self::default();
                 cfg.normalize();
                 cfg
@@ -996,6 +1024,8 @@ pub fn normalize_site_url(raw: &str) -> String {
     if parsed.scheme() == "http" && !is_local && parsed.set_scheme("https").is_err() {
         return DEFAULT_URL.to_string();
     }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
     let normalized = parsed.as_str().trim_end_matches('/').to_string();
     let norm_lower = normalized.to_ascii_lowercase();
     if norm_lower == "https://cargodeck.onrender.com"
@@ -1004,6 +1034,23 @@ pub fn normalize_site_url(raw: &str) -> String {
         return DEFAULT_URL.to_string();
     }
     normalized
+}
+
+fn quarantine_corrupt_config(path: &Path, bak: &Path, bytes: Option<&[u8]>) {
+    // Preserve corrupt config privately (0o600 on Unix) and unlink source on success so recovery runs once.
+    if let Some(data) = bytes {
+        if atomic_write_private(bak, data).is_ok() {
+            let _ = fs::remove_file(path);
+        }
+        return;
+    }
+    if fs::rename(path, bak).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(bak, fs::Permissions::from_mode(0o600));
+        }
+    }
 }
 
 pub fn atomic_write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -1301,6 +1348,18 @@ mod tests {
         assert_eq!(normalize_site_url("http://[::1]:8080/"), "http://[::1]:8080");
         assert_eq!(normalize_site_url("https://cargodeck.onrender.com"), "https://sccargodeck.com");
         assert_eq!(normalize_site_url("http://example.com/"), "https://example.com");
+        assert_eq!(
+            normalize_site_url("https://www.sccargodeck.com/?foo=1#bar"),
+            "https://sccargodeck.com"
+        );
+        assert_eq!(
+            normalize_site_url("https://cargodeck.onrender.com/?ref=old#sec"),
+            "https://sccargodeck.com"
+        );
+        assert_eq!(
+            normalize_site_url("http://127.0.0.1:8080/?debug=1#top"),
+            "http://127.0.0.1:8080"
+        );
     }
 
     #[test]
@@ -1529,17 +1588,77 @@ mod tests {
         let roundtrip = Config::from_raw_map(linux_json.as_object().unwrap());
         assert!(roundtrip.start_minimized);
 
-        // Corrupt config creates .json.bak with strict 0o600 permissions on Unix.
+        // Corrupt config creates .json.bak with strict 0o600 permissions on Unix and unlinks broken source.
         let corrupt_path = dir.join("corrupt.json");
         fs::write(&corrupt_path, "{broken-json").expect("write corrupt");
         let _ = Config::load_from(&corrupt_path);
         let bak = corrupt_path.with_extension("json.bak");
         assert!(bak.exists());
+        assert!(!corrupt_path.exists());
         assert_eq!(fs::read_to_string(&bak).expect("read bak"), "{broken-json");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&bak).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recovers_invalid_utf8_non_object_and_oversized_configs() {
+        let dir = std::env::temp_dir().join(format!(
+            "cd_cfg_rec_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Invalid UTF-8 bytes are quarantined to .json.bak and broken source removed.
+        let bad_utf8_path = dir.join("bad_utf8.json");
+        let raw_bad = vec![0xFFu8, 0xFE, 0x00, b'{', b'a', b'}'];
+        fs::write(&bad_utf8_path, &raw_bad).expect("write bad utf8");
+        let cfg = Config::load_from(&bad_utf8_path);
+        assert_eq!(cfg.url, DEFAULT_URL);
+        assert!(!bad_utf8_path.exists());
+        let bad_bak = bad_utf8_path.with_extension("json.bak");
+        assert_eq!(fs::read(&bad_bak).expect("read bad utf8 bak"), raw_bad);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bad_bak).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2. Non-object JSON array is quarantined and source removed.
+        let arr_path = dir.join("array.json");
+        fs::write(&arr_path, "[1, 2, 3]").expect("write array");
+        let cfg_arr = Config::load_from(&arr_path);
+        assert_eq!(cfg_arr.url, DEFAULT_URL);
+        assert!(!arr_path.exists());
+        assert_eq!(
+            fs::read_to_string(arr_path.with_extension("json.bak")).expect("read arr bak"),
+            "[1, 2, 3]"
+        );
+
+        // 3. Oversized file (> 2 MiB) is moved to .json.bak without buffering full payload.
+        let big_path = dir.join("oversized.json");
+        let big_data = vec![b' '; (MAX_CONFIG_FILE_BYTES as usize) + 64];
+        fs::write(&big_path, &big_data).expect("write big");
+        let cfg_big = Config::load_from(&big_path);
+        assert_eq!(cfg_big.url, DEFAULT_URL);
+        assert!(!big_path.exists());
+        let big_bak = big_path.with_extension("json.bak");
+        assert_eq!(
+            fs::metadata(&big_bak).expect("big bak meta").len(),
+            big_data.len() as u64
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&big_bak).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
 

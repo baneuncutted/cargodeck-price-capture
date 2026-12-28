@@ -95,8 +95,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
 };
 
-// `windows::Win32::System::Threading::CreateMutexW` requires `Win32_Security` in Cargo.toml;
-// link `kernel32!CreateMutexW` directly since we always pass null security attributes.
+// Link kernel32/user32 symbols directly when optional Win32 Cargo features are not enabled.
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(
@@ -104,6 +103,18 @@ extern "system" {
         b_initial_owner: BOOL,
         lp_name: PCWSTR,
     ) -> HANDLE;
+    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+    fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(h_mem: *mut c_void) -> BOOL;
+    fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
+    fn CloseClipboard() -> BOOL;
+    fn EmptyClipboard() -> BOOL;
+    fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
 }
 
 // `RtlGetVersion` reports the true OS build even without version-lie manifest entries.
@@ -2021,12 +2032,24 @@ fn find_monitor_by_screen_spec<'a>(monitors: &'a [MonitorInfo], spec: &str) -> O
         .or_else(|| trimmed.parse::<usize>().ok().and_then(|i| monitors.get(i)))
 }
 
+fn is_desktop_shell_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("Progman") || class_name.eq_ignore_ascii_case("WorkerW")
+}
+
 fn non_own_foreground_window() -> Option<HWND> {
-    // SAFETY: Queries foreground HWND, own PID, and overlay HWND without mutating window state.
+    // SAFETY: Queries foreground HWND, class name, own PID, and overlay HWND without mutating state.
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
             return None;
+        }
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(fg, &mut cls_buf);
+        if cls_len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..(cls_len as usize).min(cls_buf.len())]);
+            if is_desktop_shell_class(&cls) {
+                return None;
+            }
         }
         let own_pid = GetCurrentProcessId();
         let ovl_raw = OVERLAY_HWND.load(Ordering::Acquire);
@@ -3791,6 +3814,83 @@ pub fn vk_char_label(vk: u32) -> Option<String> {
     extract_mapvk_char(mapped)
 }
 
+/// Writes UTF-16 text directly to the Win32 clipboard (`CF_UNICODETEXT`), retrying briefly if
+/// another process momentarily holds the clipboard lock.
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Guard is constructed only after OpenClipboard succeeds.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalMemGuard(*mut c_void);
+    impl Drop for GlobalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Freed only while still owned by this process (before SetClipboardData succeeds).
+                unsafe {
+                    let _ = GlobalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let wide = to_wide_null(text);
+    let byte_len = wide
+        .len()
+        .checked_mul(size_of::<u16>())
+        .ok_or_else(|| "clipboard text too large".to_string())?;
+
+    // SAFETY: Standard Win32 clipboard sequence; RAII guards guarantee CloseClipboard and GlobalFree on error.
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..8 {
+            if OpenClipboard(HWND::default()).as_bool() {
+                opened = true;
+                break;
+            }
+            if attempt + 1 < 8 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if !opened {
+            return Err("OpenClipboard failed".to_string());
+        }
+        let _clip_guard = ClipboardGuard;
+
+        if !EmptyClipboard().as_bool() {
+            return Err("EmptyClipboard failed".to_string());
+        }
+
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return Err("GlobalAlloc failed".to_string());
+        }
+        let mut mem_guard = GlobalMemGuard(hmem);
+
+        let dst = GlobalLock(hmem);
+        if dst.is_null() {
+            return Err("GlobalLock failed".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            return Err("SetClipboardData failed".to_string());
+        }
+        // OS owns the global memory block after SetClipboardData succeeds.
+        mem_guard.0 = std::ptr::null_mut();
+        Ok(())
+    }
+}
+
 /// Displays a native modal Win32 error box when startup fails before the GUI window opens.
 pub fn show_startup_error_dialog(title: &str, msg: &str) {
     let title_w = to_wide_null(title);
@@ -4485,5 +4585,10 @@ mod tests {
 
         assert_eq!(compute_rect_center(100, 200, 500, 600), (300, 400));
         assert_eq!(compute_rect_center(-1920, -1080, 0, 0), (-960, -540));
+
+        assert!(is_desktop_shell_class("Progman"));
+        assert!(is_desktop_shell_class("WorkerW"));
+        assert!(is_desktop_shell_class("workerw"));
+        assert!(!is_desktop_shell_class("CryENGINE"));
     }
 }

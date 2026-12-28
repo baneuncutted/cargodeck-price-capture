@@ -116,6 +116,7 @@ static TABLE: &[(&str, (&str, &str, &str))] = &[
     ("conn_title", ("Verbindung", "Connection", "Connexion")),
     ("copied", ("Kopiert", "Copied", "Copié")),
     ("copy_cmd", ("Kopieren", "Copy", "Copier")),
+    ("copy_diag", ("Diagnose kopieren", "Copy diagnostics", "Copier le diagnostic")),
     ("crash", ("Da ist etwas schiefgelaufen, CargoDeck Capture läuft aber weiter.", "Something went wrong, but CargoDeck Capture keeps running.", "Une erreur est survenue, mais CargoDeck Capture continue.")),
     ("crash_log", ("Details stehen in %APPDATA%\\CargoDeck\\scanner-fehler.log", "Details are in %APPDATA%\\CargoDeck\\scanner-fehler.log", "Détails dans %APPDATA%\\CargoDeck\\scanner-fehler.log")),
     ("ctrl", ("Strg +", "Ctrl +", "Ctrl +")),
@@ -132,6 +133,7 @@ static TABLE: &[(&str, (&str, &str, &str))] = &[
     ("deck_qr_lan_cap", ("Mit Handy oder iPad im selben WLAN scannen.", "Scan with your phone or iPad on the same Wi-Fi.", "Scanne avec ton mobile ou iPad sur le même Wi-Fi.")),
     ("deck_qr_loc_cap", ("Läuft nur auf diesem PC (127.0.0.1). WLAN Schalter links für Handy aktivieren.", "Local PC only (127.0.0.1). Enable the Wi-Fi switch on the left for phones.", "PC local uniquement (127.0.0.1). Active le Wi-Fi à gauche pour mobile.")),
     ("deck_srv_card", ("Lokaler Flight Deck Server", "Local Flight Deck Server", "Serveur Flight Deck local")),
+    ("diag_copied", ("Diagnose kopiert", "Diagnostics copied", "Diagnostic copié")),
     ("doc_btn", ("Telemetrie-Doktor (3-Stufen-Test)", "Telemetry Doctor (3-step check)", "Docteur Télémétrie (3 étapes)")),
     ("doc_disp_hint", ("Tipp für Server-FPS: server.game.telemetry.debug.displayinfo = 1 in USER.cfg setzen.", "Tip for Server FPS: add server.game.telemetry.debug.displayinfo = 1 to USER.cfg.", "Astuce FPS serveur : ajoute server.game.telemetry.debug.displayinfo = 1 dans USER.cfg.")),
     ("eac_badge", ("EAC-Safe: 0 % Memory-Read · 0 % DLL-Injection · 0 % Tastensimulation · Offizielle SC-5.0-Telemetrie", "EAC-Safe: 0% Memory Read · 0% DLL Injection · 0% Key Injection · Official SC 5.0 Telemetry", "EAC-Safe : 0 % lecture mémoire · 0 % injection DLL · 0 % macro · Télémétrie officielle SC 5.0")),
@@ -653,5 +655,12 @@ mod tests {
         assert_eq!(t(Lang::En, "ovl_test_active"), "Test overlay active");
         assert_eq!(t(Lang::Fr, "ovl_test_active"), "Test overlay actif");
         assert!(!t(Lang::De, "ovl_test_active").contains('-'));
+
+        assert_eq!(t(Lang::De, "copy_diag"), "Diagnose kopieren");
+        assert_eq!(t(Lang::En, "copy_diag"), "Copy diagnostics");
+        assert_eq!(t(Lang::Fr, "copy_diag"), "Copier le diagnostic");
+        assert_eq!(t(Lang::De, "diag_copied"), "Diagnose kopiert");
+        assert_eq!(t(Lang::En, "diag_copied"), "Diagnostics copied");
+        assert_eq!(t(Lang::Fr, "diag_copied"), "Diagnostic copié");
     }
 }

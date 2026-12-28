@@ -199,11 +199,11 @@ pub fn zone_position(
     let wh_i = i32::try_from(wh).unwrap_or(0);
     let right = work_x.saturating_add(gw);
     let bottom = work_y.saturating_add(gh);
+    let max_x = right.saturating_sub(ww_i).max(work_x);
+    let max_y = bottom.saturating_sub(wh_i).max(work_y);
 
     if zone == "custom" {
         if let (Some(cx), Some(cy)) = (custom_x, custom_y) {
-            let max_x = right.saturating_sub(ww_i).max(work_x);
-            let max_y = bottom.saturating_sub(wh_i).max(work_y);
             return (cx.clamp(work_x, max_x), cy.clamp(work_y, max_y));
         }
     }
@@ -236,14 +236,16 @@ pub fn zone_position(
     let right_x = right.saturating_sub(ww_i).saturating_sub(mx).max(work_x);
     let uw_right_x = right.saturating_sub(ww_i).saturating_sub(uw_mx).max(work_x);
 
-    match zone {
+    let (x, y) = match zone {
         "top_left" => (work_x.saturating_add(mx), work_y.saturating_add(my)),
         "mid_left" => (work_x.saturating_add(mx), mid_left_y),
         "bot_right" => (right_x, bot_y),
         "uw_left" => (work_x.saturating_add(uw_mx), uw_y),
         "uw_right" => (uw_right_x, uw_y),
         _ => (right_x, mid_y),
-    }
+    };
+    // Clamp all named zones so tall HiDPI overlays never clip outside monitor work bounds.
+    (x.clamp(work_x, max_x), y.clamp(work_y, max_y))
 }
 
 #[cfg(test)]
@@ -312,6 +314,39 @@ mod tests {
             zone_position("top_left", 0, 0, 3840, 2160, 582, 450, None, None, 1.5),
             (102, 78)
         );
+    }
+
+    #[test]
+    fn zone_positions_clamp_tall_hidpi_overlays_inside_work_bounds() {
+        let work_x = 100;
+        let work_y = 40;
+        let work_w = 1920;
+        let work_h = 1040;
+        let ww = 580;
+        let wh = 1010;
+        let max_x = work_x + work_w as i32 - ww as i32;
+        let max_y = work_y + work_h as i32 - wh as i32;
+
+        for zone in [
+            "top_left",
+            "mid_left",
+            "mid_right",
+            "bot_right",
+            "uw_left",
+            "uw_right",
+        ] {
+            let (x, y) = zone_position(
+                zone, work_x, work_y, work_w, work_h, ww, wh, None, None, 1.5,
+            );
+            assert!(
+                x >= work_x && x <= max_x,
+                "zone {zone}: x={x} out of [{work_x}, {max_x}]"
+            );
+            assert!(
+                y >= work_y && y <= max_y,
+                "zone {zone}: y={y} out of [{work_y}, {max_y}]"
+            );
+        }
     }
 
     #[test]

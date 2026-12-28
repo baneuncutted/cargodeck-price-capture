@@ -11,10 +11,10 @@ use cd_core::flightnav::{
     build_nav_plan, norm_loc_match, parse_contract_nav, pick_nav_stop_idx, resolve_astro,
     update_leg_progress, AutoLoadCache, LegProgressTracker,
 };
-use cd_core::gamelog::{find_game_log, GameLogWatcher};
+use cd_core::gamelog::{find_game_log, GameLogWatcher, TradeEvent};
 use cd_core::i18n::{is_last_none, t_or, tf, Lang};
 use cd_core::pending::PendingQueue;
-use cd_core::sync::{FlushStopReason, SyncClient, SyncError};
+use cd_core::sync::{FlushStopReason, SyncClient, SyncError, TradeResultItem};
 use cd_core::telemetry::{
     build_sync_payload, diagnose_telemetry_with_context, StopVisitTracker, TelemetryClient,
     TelemetryContract, TelemetryDiagLine, TelemetryState, TelemetryStatus,
@@ -40,7 +40,7 @@ use image::RgbImage;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -491,7 +491,10 @@ impl DeckRuntime {
         time_hm: &str,
         now: Instant,
     ) {
-        let Some(u) = uec else { return };
+        // Ignore zero/negative transient frames so spawn or loading glitches never emit fake -wallet/+wallet deltas.
+        let Some(u) = uec.filter(|&v| v > 0) else {
+            return;
+        };
         if let Some(prev) = self.last_uec {
             let delta = u.saturating_sub(prev);
             if delta.abs() >= 500 && !self.take_matching_delta(TradeSource::GameLog, delta, now) {
@@ -956,8 +959,8 @@ impl OverlayRuntime {
         let (new_aid, new_step, new_rev) = extract_route_meta(&data);
         let route_changed = new_aid != old_aid;
 
-        // Drop out-of-order stale poll responses unless the active route switched.
-        if !route_changed && new_rev > 0 && self.last_rev > 0 && new_rev < self.last_rev {
+        // Pair-level rev is monotonic across route switches; drop stale polls even if active id differs.
+        if new_rev > 0 && self.last_rev > 0 && new_rev < self.last_rev {
             return LiveDataUpdate::DroppedStale;
         }
 
@@ -972,7 +975,7 @@ impl OverlayRuntime {
                 cleared_replan = true;
             }
         }
-        if route_changed || new_rev > self.last_rev {
+        if new_rev > self.last_rev {
             self.last_rev = new_rev;
         }
 
@@ -1154,10 +1157,14 @@ impl SharedState {
         }
     }
 
-    fn set_raw_hotkey_status(&mut self, raw: String) {
+    fn set_raw_hotkey_status(&mut self, raw: String) -> bool {
+        if self.raw_hotkey_status == raw {
+            return false;
+        }
         let lang = self.cfg.effective_lang();
         self.raw_hotkey_status = raw;
         self.hotkey_status = localize_hotkey_status(&self.raw_hotkey_status, lang);
+        true
     }
 
     fn push_log(&mut self, msg: impl AsRef<str>) {
@@ -1279,10 +1286,81 @@ impl SharedState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScanTelemetry {
+    loc: String,
+    loc_path: Vec<String>,
+    system: String,
+    in_game: bool,
+    ts: i64,
+}
+
+fn snapshot_scan_telemetry(
+    tel: Option<&TelemetryState>,
+    captured_at_ms: i64,
+) -> Option<ScanTelemetry> {
+    let t = tel?;
+    if !t.in_game || t.in_menu {
+        // Explicit inGame=false prevents server-side fallback to a stale cached telemetry location.
+        return Some(ScanTelemetry {
+            loc: String::new(),
+            loc_path: Vec::new(),
+            system: String::new(),
+            in_game: false,
+            ts: captured_at_ms,
+        });
+    }
+    let loc = t.loc.trim().to_string();
+    let system = t.system.trim().to_string();
+    if loc.is_empty() && system.is_empty() {
+        return None;
+    }
+    let loc_path: Vec<String> = t
+        .loc_path
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect();
+    Some(ScanTelemetry {
+        loc,
+        loc_path,
+        system,
+        in_game: true,
+        ts: captured_at_ms,
+    })
+}
+
+fn snapshot_trade_telemetry(tel: Option<&TelemetryState>) -> Option<Value> {
+    let t = tel?;
+    if !t.in_game || t.in_menu {
+        return Some(json!({ "inGame": false }));
+    }
+    let loc = t.loc.trim();
+    let system = t.system.trim();
+    if loc.is_empty() && system.is_empty() {
+        return None;
+    }
+    let loc_path: Vec<&str> = t
+        .loc_path
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect();
+    Some(json!({
+        "loc": loc,
+        "locPath": loc_path,
+        "system": system,
+        "inGame": true,
+    }))
+}
+
 struct ScanJob {
     auto: bool,
     image: Option<RgbImage>,
     captured_at_ms: i64,
+    tel: Option<ScanTelemetry>,
 }
 
 #[derive(Default)]
@@ -1308,12 +1386,18 @@ impl ScanBacklog {
         self.in_flight_manual = self.in_flight_manual.saturating_sub(1);
     }
 
-    fn commit_reserved_manual(&mut self, image: Option<RgbImage>, captured_at_ms: i64) -> (usize, bool) {
+    fn commit_reserved_manual(
+        &mut self,
+        image: Option<RgbImage>,
+        captured_at_ms: i64,
+        tel: Option<ScanTelemetry>,
+    ) -> (usize, bool) {
         self.in_flight_manual = self.in_flight_manual.saturating_sub(1);
         self.manual.push_back(ScanJob {
             auto: false,
             image,
             captured_at_ms,
+            tel,
         });
         (self.manual.len(), self.busy)
     }
@@ -1329,6 +1413,7 @@ impl ScanBacklog {
             auto: false,
             image,
             captured_at_ms,
+            tel: None,
         });
         Ok(self.manual.len())
     }
@@ -1354,6 +1439,7 @@ impl ScanBacklog {
                 auto: true,
                 image: None,
                 captured_at_ms: 0,
+                tel: None,
             });
         }
         self.busy = false;
@@ -1384,10 +1470,15 @@ impl ManualReservationGuard {
         }
     }
 
-    fn commit(mut self, image: Option<RgbImage>, captured_at_ms: i64) -> (usize, bool) {
+    fn commit(
+        mut self,
+        image: Option<RgbImage>,
+        captured_at_ms: i64,
+        tel: Option<ScanTelemetry>,
+    ) -> (usize, bool) {
         self.armed = false;
         let mut bl = self.backlog.lock().unwrap_or_else(|e| e.into_inner());
-        bl.commit_reserved_manual(image, captured_at_ms)
+        bl.commit_reserved_manual(image, captured_at_ms, tel)
     }
 }
 
@@ -1475,6 +1566,20 @@ impl CopilotState {
     }
 }
 
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn try_acquire_flag(flag: &Arc<AtomicBool>) -> Option<AtomicFlagGuard> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| AtomicFlagGuard(Arc::clone(flag)))
+}
+
 struct DeckHolder {
     handle: Option<DeckServerHandle>,
     lan: bool,
@@ -1487,12 +1592,14 @@ struct AppContext {
     ovl_rt: Arc<Mutex<OverlayRuntime>>,
     deck_rt: Arc<Mutex<DeckRuntime>>,
     deck_holder: Arc<AsyncMutex<DeckHolder>>,
-    auto_load: Arc<Mutex<AutoLoadCache>>,
+    auto_load: Arc<Mutex<Arc<AutoLoadCache>>>,
     visit_tracker: Arc<Mutex<StopVisitTracker>>,
     deck_leg_track: Arc<Mutex<LegProgressTracker>>,
     pending_queue: Arc<AsyncMutex<PendingQueue>>,
     flush_lock: Arc<AsyncMutex<()>>,
     pair_gen: Arc<AtomicU64>,
+    stale_probe_in_flight: Arc<AtomicBool>,
+    stale_probe_resume_scan: Arc<AtomicBool>,
     headless_wake: Arc<(Mutex<()>, Condvar)>,
     gamelog_watcher: Arc<Mutex<Option<GameLogWatcher>>>,
     capture_lock: Arc<AsyncMutex<()>>,
@@ -1526,8 +1633,12 @@ impl AppContext {
         self.deck_rt.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn lock_auto_load(&self) -> MutexGuard<'_, AutoLoadCache> {
-        self.auto_load.lock().unwrap_or_else(|e| e.into_inner())
+    fn snapshot_auto_load(&self) -> Arc<AutoLoadCache> {
+        Arc::clone(&self.auto_load.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn replace_auto_load(&self, next: AutoLoadCache) {
+        *self.auto_load.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
     }
 
     fn lock_visit(&self) -> MutexGuard<'_, StopVisitTracker> {
@@ -1557,6 +1668,8 @@ impl AppContext {
         self.sync.clear_pair_stale();
         let next = self.sync.sync_pair_gen();
         self.pair_gen.store(next, Ordering::Release);
+        // Clear any queued manual-scan resume belonging to the superseded pairing generation.
+        self.stale_probe_resume_scan.store(false, Ordering::Release);
         next
     }
 
@@ -1592,7 +1705,9 @@ impl AppContext {
         self.hotkeys
             .update_config(&cfg, running, ovl_vis, capturing_key);
         let hk_status = self.hotkeys.backend_status();
-        self.lock_shared().set_raw_hotkey_status(hk_status);
+        if self.lock_shared().set_raw_hotkey_status(hk_status) {
+            self.request_ui_repaint();
+        }
     }
 
     fn play_if_enabled(&self, kind: SoundKind) {
@@ -1824,12 +1939,14 @@ impl AppController {
                 lan: false,
                 port: 0,
             })),
-            auto_load: Arc::new(Mutex::new(AutoLoadCache::default())),
+            auto_load: Arc::new(Mutex::new(Arc::new(AutoLoadCache::default()))),
             visit_tracker: Arc::new(Mutex::new(StopVisitTracker::new())),
             deck_leg_track: Arc::new(Mutex::new(LegProgressTracker::default())),
             pending_queue: Arc::new(AsyncMutex::new(pending)),
             flush_lock: Arc::new(AsyncMutex::new(())),
             pair_gen: Arc::new(AtomicU64::new(0)),
+            stale_probe_in_flight: Arc::new(AtomicBool::new(false)),
+            stale_probe_resume_scan: Arc::new(AtomicBool::new(false)),
             headless_wake: Arc::new((Mutex::new(()), Condvar::new())),
             gamelog_watcher: Arc::new(Mutex::new(None)),
             capture_lock: Arc::new(AsyncMutex::new(())),
@@ -2104,14 +2221,14 @@ async fn command_and_platform_loop(
 
 async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
     match cmd {
-        UiCommand::StartScanner => start_scanner(ctx).await,
+        UiCommand::StartScanner => start_scanner(ctx, false),
         UiCommand::StopScanner => stop_scanner(ctx),
         UiCommand::ToggleScanner => {
             let running = ctx.lock_shared().running;
             if running {
                 stop_scanner(ctx);
             } else {
-                start_scanner(ctx).await;
+                start_scanner(ctx, false);
             }
         }
         UiCommand::ScanNow { auto } => {
@@ -2121,7 +2238,7 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
                     !st.running || !st.cfg.is_valid_code() || st.pair_stale
                 };
                 if need_start {
-                    start_scanner(ctx).await;
+                    start_scanner(ctx, true);
                 }
                 let can_scan = {
                     let st = ctx.lock_shared();
@@ -2903,12 +3020,20 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
             if !already_busy {
                 let c = ctx.clone();
                 tokio::spawn(async move {
-                    let picked = tokio::task::spawn_blocking(move || {
-                        cd_platform::pick_folder_or_file(&title, start_dir.as_deref())
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    // Run native file dialog on a dedicated OS thread so leaving it open never stalls Tokio's blocking pool.
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let spawn_res = std::thread::Builder::new()
+                        .name("cd-file-picker".into())
+                        .spawn(move || {
+                            let res =
+                                cd_platform::pick_folder_or_file(&title, start_dir.as_deref());
+                            let _ = tx.send(res);
+                        });
+                    let picked = if spawn_res.is_ok() {
+                        rx.await.ok().flatten()
+                    } else {
+                        None
+                    };
                     let updated = {
                         let mut st = c.lock_shared();
                         st.gamelog_pick_busy = false;
@@ -2985,7 +3110,9 @@ async fn handle_ui_command(ctx: &AppContext, cmd: UiCommand) {
         UiCommand::ConfigureSystemShortcuts => {
             let _ = tokio::task::spawn_blocking(configure_system_shortcuts).await;
             let hk = ctx.hotkeys.backend_status();
-            ctx.lock_shared().set_raw_hotkey_status(hk);
+            if ctx.lock_shared().set_raw_hotkey_status(hk) {
+                ctx.request_ui_repaint();
+            }
         }
         UiCommand::OpenWebsite => {
             let url = ctx.lock_shared().cfg.url.clone();
@@ -3025,7 +3152,7 @@ async fn handle_platform_event(ctx: &AppContext, ev: PlatformEvent) {
                 !st.running || !st.cfg.is_valid_code() || st.pair_stale
             };
             if need_start {
-                start_scanner(ctx).await;
+                start_scanner(ctx, true);
             }
             let can_scan = {
                 let st = ctx.lock_shared();
@@ -3267,6 +3394,9 @@ fn reset_account_overlay_state(ctx: &AppContext) {
         ovl.replan_waiting = false;
         ovl.replan_ack_rev = None;
         ovl.offline_noted = false;
+        ovl.note = None;
+        ovl.note_until = None;
+        ovl.grid_hold_until = None;
         ovl.autostep_done.clear();
         ovl.autostep_in_flight = None;
         ovl.last_auto_step_key.clear();
@@ -3392,19 +3522,52 @@ async fn execute_overlay_route_cmd(
     if !cd_core::config::is_valid_pair_code(&code) {
         return Err(t_or(lang, "bad_code").to_string());
     }
-    let start_route_gen = if cmd == "replan" {
+    let (start_route_gen, active_id, from_step) = {
         let mut ovl = ctx.lock_ovl();
-        ovl.replan_waiting = false;
-        ovl.replan_ack_rev = None;
-        ovl.set_note(t_or(lang, "ov_replan_wait"), 10, &ctx.ovl_render_notify);
-        ovl.route_gen
+        let active_obj = ovl.live_data.get("active").and_then(Value::as_object);
+        let has_stops = active_obj
+            .and_then(|a| a.get("stops"))
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty());
+        let cur_id = active_obj
+            .and_then(|a| a.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if matches!(cmd, "next" | "prev" | "replan" | "stop")
+            && (!has_stops || (matches!(cmd, "next" | "prev") && cur_id.is_none()))
+        {
+            return Err(t_or(lang, "ov_none").to_string());
+        }
+
+        let step = if matches!(cmd, "next" | "prev") {
+            active_obj.map(|a| a.get("step").and_then(Value::as_u64).unwrap_or(0) as usize)
+        } else {
+            None
+        };
+
+        let start_gen = if cmd == "replan" {
+            ovl.replan_waiting = false;
+            ovl.replan_ack_rev = None;
+            ovl.set_note(t_or(lang, "ov_replan_wait"), 10, &ctx.ovl_render_notify);
+            ovl.route_gen
+        } else {
+            0
+        };
+        (start_gen, cur_id, step)
+    };
+
+    let eff_id = if matches!(cmd, "next" | "prev") {
+        id.as_deref().or(active_id.as_deref())
     } else {
-        0
+        id.as_deref()
     };
 
     match ctx
         .sync
-        .post_overlay_cmd(&url, &code, cmd, id.as_deref())
+        .post_overlay_cmd_for_gen(&url, &code, cmd, eff_id, from_step, req_gen)
         .await
     {
         Ok(val) => {
@@ -3500,9 +3663,9 @@ async fn send_overlay_route_cmd(ctx: &AppContext, cmd: &str, id: Option<String>)
     });
 }
 
-async fn start_scanner(ctx: &AppContext) {
-    // If pair was marked stale, attempt a live ping first to re-verify before rejecting
-    // so users who re-linked the pair on the website are never deadlocked.
+fn start_scanner(ctx: &AppContext, resume_manual_scan: bool) {
+    // When pair is stale, offload the re-verification ping into a coalesced task so a 10s
+    // network timeout never stalls command_and_platform_loop.
     let stale_probe = {
         let st = ctx.lock_shared();
         if st.pair_stale
@@ -3519,66 +3682,177 @@ async fn start_scanner(ctx: &AppContext) {
             None
         }
     };
-    let mut reverified_now = false;
     if let Some((probe_url, probe_code, probe_gen)) = stale_probe {
-        if let Ok(resp) = ctx.sync.ping(&probe_url, &probe_code).await {
+        if resume_manual_scan {
+            ctx.stale_probe_resume_scan.store(true, Ordering::Release);
+        }
+        if let Some(guard) = try_acquire_flag(&ctx.stale_probe_in_flight) {
+            let c = ctx.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let mut reverified = false;
+                if let Ok(resp) = c.sync.ping_for_gen(&probe_url, &probe_code, probe_gen).await {
+                    if c.clear_pair_stale_if_gen(probe_gen) {
+                        c.wake_flush_if_alive(probe_gen, resp.web);
+                        c.ovl_poll_notify.notify_one();
+                        reverified = true;
+                    }
+                }
+                let want_scan = c.stale_probe_resume_scan.swap(false, Ordering::AcqRel);
+                // Abort if pair code or URL changed while the stale-pair ping was in flight.
+                if c.pair_gen.load(Ordering::Acquire) != probe_gen {
+                    return;
+                }
+                let started = finish_start_scanner(&c, reverified, Some(probe_gen));
+                if started && want_scan && c.pair_gen.load(Ordering::Acquire) == probe_gen {
+                    trigger_scan(&c, false);
+                }
+                c.request_ui_repaint();
+            });
+        }
+        return;
+    }
+
+    let _ = finish_start_scanner(ctx, false, None);
+}
+
+async fn start_scanner_blocking_probe(ctx: &AppContext) -> Result<(), String> {
+    let stale_probe = {
+        let st = ctx.lock_shared();
+        if st.pair_stale
+            && !st.offline_demo
+            && st.cfg.is_valid_code()
+            && !ctx.sync.is_rate_limited()
+        {
+            Some((
+                st.cfg.url.clone(),
+                st.cfg.code.clone(),
+                ctx.pair_gen.load(Ordering::Acquire),
+                st.cfg.effective_lang(),
+            ))
+        } else {
+            None
+        }
+    };
+    let mut reverified_now = false;
+    let mut expected_gen = None;
+    if let Some((probe_url, probe_code, probe_gen, probe_lang)) = stale_probe {
+        if let Ok(resp) = ctx
+            .sync
+            .ping_for_gen(&probe_url, &probe_code, probe_gen)
+            .await
+        {
             if ctx.clear_pair_stale_if_gen(probe_gen) {
                 ctx.wake_flush_if_alive(probe_gen, resp.web);
                 ctx.ovl_poll_notify.notify_one();
                 reverified_now = true;
             }
         }
-    }
-
-    let (valid, compact_cleared, url, code, lang, req_gen) = {
-        let mut st = ctx.lock_shared();
-        let lang = st.cfg.effective_lang();
-        if !st.cfg.is_valid_code() || st.pair_stale {
-            let (title_k, sub_k) = if st.pair_stale {
-                ("pair_stale", "pair_stale_ovl")
+        // Abort if pair code or URL changed while the stale-pair ping was in flight.
+        if ctx.pair_gen.load(Ordering::Acquire) != probe_gen {
+            let err_key = if ctx.lock_shared().cfg.is_valid_code() {
+                "pair_stale_ovl"
             } else {
-                ("pair_missing", "bad_code")
+                "bad_code"
             };
-            st.push_log(t_or(lang, sub_k));
-            st.status = ScannerStatus::Warn;
-            st.status_title = t_or(lang, title_k).to_string();
-            st.status_sub = t_or(lang, sub_k).to_string();
-            let was_compact = st.cfg.compact;
-            if was_compact {
-                st.cfg.compact = false;
-                st.save_cfg();
-            }
-            st.switch_page_req = Some(4);
-            (false, was_compact, String::new(), String::new(), lang, 0)
+            return Err(t_or(probe_lang, err_key).to_string());
+        }
+        expected_gen = Some(probe_gen);
+    }
+    let started = finish_start_scanner(ctx, reverified_now, expected_gen);
+    if let Some(probe_gen) = expected_gen {
+        if !started && ctx.pair_gen.load(Ordering::Acquire) != probe_gen {
+            let (lang, valid) = {
+                let st = ctx.lock_shared();
+                (st.cfg.effective_lang(), st.cfg.is_valid_code())
+            };
+            return Err(
+                t_or(lang, if valid { "pair_stale_ovl" } else { "bad_code" }).to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+enum StartOutcome {
+    Aborted,
+    Invalid { compact_cleared: bool },
+    Started {
+        url: String,
+        code: String,
+        lang: Lang,
+        req_gen: u64,
+    },
+}
+
+fn finish_start_scanner(
+    ctx: &AppContext,
+    reverified_now: bool,
+    expected_gen: Option<u64>,
+) -> bool {
+    let outcome = {
+        let mut st = ctx.lock_shared();
+        if expected_gen.is_some_and(|exp| ctx.pair_gen.load(Ordering::Acquire) != exp) {
+            StartOutcome::Aborted
         } else {
-            st.running = true;
-            st.last_print = None;
-            st.refresh_status_texts();
-            let msg = format_started_log(&st.cfg, lang, cfg!(windows));
-            st.push_log(msg);
-            (
-                true,
-                false,
-                st.cfg.url.clone(),
-                st.cfg.code.clone(),
-                lang,
-                ctx.pair_gen.load(Ordering::Acquire),
-            )
+            let lang = st.cfg.effective_lang();
+            if !st.cfg.is_valid_code() || st.pair_stale {
+                let (title_k, sub_k) = if st.pair_stale {
+                    ("pair_stale", "pair_stale_ovl")
+                } else {
+                    ("pair_missing", "bad_code")
+                };
+                st.push_log(t_or(lang, sub_k));
+                st.status = ScannerStatus::Warn;
+                st.status_title = t_or(lang, title_k).to_string();
+                st.status_sub = t_or(lang, sub_k).to_string();
+                let was_compact = st.cfg.compact;
+                if was_compact {
+                    st.cfg.compact = false;
+                    st.save_cfg();
+                }
+                st.switch_page_req = Some(4);
+                StartOutcome::Invalid {
+                    compact_cleared: was_compact,
+                }
+            } else {
+                st.running = true;
+                st.last_print = None;
+                st.refresh_status_texts();
+                let msg = format_started_log(&st.cfg, lang, cfg!(windows));
+                st.push_log(msg);
+                StartOutcome::Started {
+                    url: st.cfg.url.clone(),
+                    code: st.cfg.code.clone(),
+                    lang,
+                    req_gen: ctx.pair_gen.load(Ordering::Acquire),
+                }
+            }
         }
     };
-    if !valid {
-        if compact_cleared {
-            ctx.sync_platform_handles();
+    let (url, code, lang, req_gen) = match outcome {
+        StartOutcome::Aborted => return false,
+        StartOutcome::Invalid { compact_cleared } => {
+            if compact_cleared {
+                ctx.sync_platform_handles();
+            }
+            ctx.play_if_enabled(SoundKind::Error);
+            return false;
         }
-        ctx.play_if_enabled(SoundKind::Error);
-        return;
-    }
+        StartOutcome::Started {
+            url,
+            code,
+            lang,
+            req_gen,
+        } => (url, code, lang, req_gen),
+    };
     ctx.play_if_enabled(SoundKind::On);
     ctx.sync_platform_handles();
 
     if !reverified_now {
         spawn_pair_validation_ping(ctx, req_gen, url, code, lang);
     }
+    true
 }
 
 fn spawn_pair_validation_ping(
@@ -3590,7 +3864,7 @@ fn spawn_pair_validation_ping(
 ) {
     let c = ctx.clone();
     tokio::spawn(async move {
-        match c.sync.ping(&url, &code).await {
+        match c.sync.ping_for_gen(&url, &code, req_gen).await {
             Ok(resp) => {
                 if !c.clear_pair_stale_if_gen(req_gen) {
                     return;
@@ -3836,7 +4110,8 @@ async fn capture_manual_scan_reserved(
     match cap {
         Ok(Ok((res, captured_at_ms))) => {
             ctx.play_if_enabled(SoundKind::Shot);
-            let (waiting, is_busy_now) = guard.commit(Some(res.image), captured_at_ms);
+            let tel = snapshot_scan_telemetry(ctx.lock_shared().tel_state.as_ref(), captured_at_ms);
+            let (waiting, is_busy_now) = guard.commit(Some(res.image), captured_at_ms, tel);
             if (was_busy || is_busy_now) && waiting > 0 {
                 ctx.lock_shared()
                     .push_log(tf(lang, "held", &[&waiting.to_string()]));
@@ -3995,14 +4270,14 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
     let cur_url = cfg.url.clone();
     let mut cur_code = cfg.code.clone();
 
-    let (raw_img, captured_at_ms) = match job.image {
+    let (raw_img, captured_at_ms, scan_tel) = match job.image {
         Some(img) => {
             let ts = if job.captured_at_ms > 0 {
                 job.captured_at_ms
             } else {
                 chrono::Utc::now().timestamp_millis()
             };
-            (img, ts)
+            (img, ts, job.tel)
         }
         None => {
             // Auto-scan captures only when Star Citizen is foreground, serialized via `capture_lock`.
@@ -4022,7 +4297,10 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
                 .await
             };
             match cap {
-                Ok(Ok(Some((img, ts)))) => (img, ts),
+                Ok(Ok(Some((img, ts)))) => {
+                    let tel = snapshot_scan_telemetry(ctx.lock_shared().tel_state.as_ref(), ts);
+                    (img, ts, tel)
+                }
                 Ok(Ok(None)) => return,
                 Ok(Err(e)) => {
                     if !auto {
@@ -4052,22 +4330,23 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
     let lang_code = lang.code().to_string();
 
     let prep_res = tokio::task::spawn_blocking(move || -> PrepOcrOutcome {
+        // Fingerprint raw capture before HDR detection so identical auto-scan frames skip both HDR and ONNX.
+        let fp = fingerprint_40x24(&raw_img);
+        if auto && prev_print.as_deref() == Some(fp.as_slice()) {
+            return PrepOcrOutcome::SkippedSameFrame;
+        }
+
         let hdr = prepare_ocr_image(&raw_img);
-        let ocr_img = match hdr.status {
+        let ocr_img: &RgbImage = match hdr.status {
             HdrStatus::Black => return PrepOcrOutcome::BlackFrame,
-            HdrStatus::Hdr | HdrStatus::Normal => match hdr.image {
+            HdrStatus::Hdr | HdrStatus::Normal => match hdr.image.as_deref() {
                 Some(img) => img,
                 None => return PrepOcrOutcome::BlackFrame,
             },
         };
         let hdr_normalized = hdr.status == HdrStatus::Hdr;
 
-        let fp = fingerprint_40x24(&ocr_img);
-        if auto && prev_print.as_deref() == Some(fp.as_slice()) {
-            return PrepOcrOutcome::SkippedSameFrame;
-        }
-
-        let ocr_out = match paddle.read(&ocr_img) {
+        let ocr_out = match paddle.read(ocr_img) {
             Ok(o) => o,
             Err(e) => return PrepOcrOutcome::OcrFailed(e.to_string()),
         };
@@ -4092,6 +4371,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
             ocr_json,
             proof_b64,
             captured_at_ms,
+            scan_tel.as_ref(),
         );
 
         PrepOcrOutcome::Ready {
@@ -4199,7 +4479,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
     // Pre-send web-alive check when pair is stale, pending queue is non-empty, or > 30s since last web=true.
     let queue_non_empty = !ctx.pending_queue.lock().await.is_empty();
     if ctx.sync.is_pair_stale() || queue_non_empty || !ctx.sync.web_alive_within(30) {
-        match ctx.sync.ping(&cur_url, &cur_code).await {
+        match ctx.sync.ping_for_gen(&cur_url, &cur_code, req_gen).await {
             Ok(ping) if !ping.web => {
                 if !auto {
                     enqueue_manual_scan(ctx, body, lang, None, true).await;
@@ -4269,7 +4549,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
                 return;
             }
             Err(e) => {
-                if !auto {
+                if !auto && ctx.pair_gen.load(Ordering::Acquire) == req_gen {
                     ctx.lock_shared()
                         .push_log(tf(lang, "send_fail", &[&e.to_string()]));
                     ctx.play_if_enabled(SoundKind::Error);
@@ -4281,7 +4561,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
 
     // Send scan to `/api/pair/scan` (retry once without optional proof JPEG on HTTP 413).
     let mut send_body = body;
-    let mut send_res = ctx.sync.send_scan(&cur_url, &send_body).await;
+    let mut send_res = ctx.sync.send_scan_for_gen(&cur_url, &send_body, req_gen).await;
     if matches!(send_res, Err(SyncError::HttpError { status: 413, .. })) {
         let mut stripped = send_body.clone();
         let had_image = stripped
@@ -4289,7 +4569,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
             .and_then(|o| o.remove("image"))
             .is_some();
         if had_image {
-            send_res = ctx.sync.send_scan(&cur_url, &stripped).await;
+            send_res = ctx.sync.send_scan_for_gen(&cur_url, &stripped, req_gen).await;
             send_body = stripped;
         }
     }
@@ -4324,6 +4604,9 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
                     let mut st = ctx.lock_shared();
                     st.last_scan_title = last_title;
                     st.last_scan_sub = last_sub;
+                    if !st.pair_stale && matches!(st.status, ScannerStatus::Warn | ScannerStatus::Bad) {
+                        st.status = ScannerStatus::Reading;
+                    }
                     st.push_log(&ok_msg);
                 }
                 ctx.mark_trade_on_active_route(&resp.station);
@@ -4366,7 +4649,7 @@ async fn process_scan_job(ctx: &AppContext, job: ScanJob) {
             }
         }
         Err(e) => {
-            if !auto {
+            if !auto && ctx.pair_gen.load(Ordering::Acquire) == req_gen {
                 ctx.lock_shared()
                     .push_log(tf(lang, "send_fail", &[&e.to_string()]));
                 ctx.play_if_enabled(SoundKind::Error);
@@ -4462,7 +4745,7 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
     };
 
     if ctx.sync.is_pair_stale() || !ctx.sync.web_alive_within(12) {
-        match ctx.sync.ping(&init_url, &init_code).await {
+        match ctx.sync.ping_for_gen(&init_url, &init_code, init_gen).await {
             Ok(p) if p.web => {
                 if !ctx.clear_pair_stale_if_gen(init_gen) {
                     ctx.flush_notify.notify_one();
@@ -4542,7 +4825,7 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
         };
 
         // Retry once without optional proof JPEG on HTTP 413 and handle the full Result cleanly.
-        let mut send_res = ctx.sync.send_scan(&cur_url, &body).await;
+        let mut send_res = ctx.sync.send_scan_for_gen(&cur_url, &body, active_gen).await;
         if matches!(send_res, Err(SyncError::HttpError { status: 413, .. })) {
             let mut stripped = body.clone();
             let had_img = stripped
@@ -4550,7 +4833,10 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
                 .and_then(|o| o.remove("image"))
                 .is_some();
             if had_img {
-                send_res = ctx.sync.send_scan(&cur_url, &stripped).await;
+                send_res = ctx
+                    .sync
+                    .send_scan_for_gen(&cur_url, &stripped, active_gen)
+                    .await;
             }
         }
 
@@ -4664,6 +4950,52 @@ async fn flush_pending_now(ctx: &AppContext, wait_for_lock: bool) {
 // Periodic Tick Loop (1s / 10s / 15s / 30s / 30m)
 // ============================================================================
 
+fn spawn_pending_flush(ctx: &AppContext, in_flight: &Arc<AtomicBool>) {
+    if let Some(guard) = try_acquire_flag(in_flight) {
+        let c = ctx.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            flush_pending_now(&c, false).await;
+        });
+    }
+}
+
+fn spawn_glog_rescan(
+    ctx: &AppContext,
+    in_flight: &Arc<AtomicBool>,
+    requested: &Arc<AtomicBool>,
+    full_needed: &Arc<AtomicBool>,
+    prefer_fast: bool,
+) {
+    if !prefer_fast {
+        full_needed.store(true, Ordering::Release);
+    }
+    requested.store(true, Ordering::Release);
+    if let Some(guard) = try_acquire_flag(in_flight) {
+        let c = ctx.clone();
+        let req = Arc::clone(requested);
+        let full_flag = Arc::clone(full_needed);
+        tokio::spawn(async move {
+            let _guard = guard;
+            while req.swap(false, Ordering::AcqRel) {
+                let full = full_flag.swap(false, Ordering::AcqRel);
+                rescan_gamelog_path(&c, !full).await;
+            }
+        });
+    }
+}
+
+fn should_run_stale_recovery_ping(
+    pair_stale: bool,
+    running: bool,
+    gamelog: bool,
+    tel_on: bool,
+    secs: u64,
+) -> bool {
+    // Recover stale pairings even when only telemetry or Game.log is enabled without OCR running.
+    pair_stale && (running || gamelog || tel_on) && secs % 60 == 0
+}
+
 async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4672,6 +5004,15 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
     let mut last_auto_scan = Instant::now();
     let mut last_glog_rescan: Option<Instant> = None;
 
+    // Per-task in-flight guards keep 1s auto-scan and Game.log polling non-blocking across slow network/disk I/O.
+    let flush_in_flight = Arc::new(AtomicBool::new(false));
+    let rescan_in_flight = Arc::new(AtomicBool::new(false));
+    let rescan_requested = Arc::new(AtomicBool::new(false));
+    let rescan_full_needed = Arc::new(AtomicBool::new(false));
+    let glog_poll_in_flight = Arc::new(AtomicBool::new(false));
+    let heartbeat_in_flight = Arc::new(AtomicBool::new(false));
+    let auto_load_in_flight = Arc::new(AtomicBool::new(false));
+
     loop {
         tokio::select! {
             biased;
@@ -4679,10 +5020,10 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                 if res.is_err() || *shutdown_rx.borrow() { break; }
             }
             () = ctx.flush_notify.notified() => {
-                flush_pending_now(&ctx, false).await;
+                spawn_pending_flush(&ctx, &flush_in_flight);
             }
             () = ctx.glog_rescan_notify.notified() => {
-                rescan_gamelog_path(&ctx).await;
+                spawn_glog_rescan(&ctx, &rescan_in_flight, &rescan_requested, &rescan_full_needed, false);
                 last_glog_rescan = Some(Instant::now());
             }
             _ = tick.tick() => {
@@ -4712,29 +5053,45 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                 }
 
                 // 1s: Game.log watcher poll + 10s/30s channel rescan
-                let glog_enabled = ctx.lock_shared().cfg.gamelog;
+                let (glog_enabled, have_path) = {
+                    let st = ctx.lock_shared();
+                    (st.cfg.gamelog, st.gamelog_path.is_some())
+                };
                 if glog_enabled {
-                    let have_path = ctx.lock_shared().gamelog_path.is_some();
                     let rescan_secs = if have_path { 30 } else { 10 };
                     let need_rescan = last_glog_rescan
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(rescan_secs));
                     if need_rescan {
-                        rescan_gamelog_path(&ctx).await;
+                        spawn_glog_rescan(
+                            &ctx,
+                            &rescan_in_flight,
+                            &rescan_requested,
+                            &rescan_full_needed,
+                            have_path,
+                        );
                         last_glog_rescan = Some(Instant::now());
                     }
-                    poll_and_send_gamelog(&ctx).await;
+                    if let Some(guard) = try_acquire_flag(&glog_poll_in_flight) {
+                        let c = ctx.clone();
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            poll_and_send_gamelog(&c).await;
+                        });
+                    }
                 }
 
                 // 10s: PendingQueue flush
                 if secs % 10 == 0 {
-                    flush_pending_now(&ctx, false).await;
+                    spawn_pending_flush(&ctx, &flush_in_flight);
                 }
 
                 // 15s: Idle PaddleOCR unload (180s idle TTL) + refresh hotkey backend status
                 if secs % 15 == 0 {
                     let _ = ctx.paddle.maybe_unload();
                     let hk = ctx.hotkeys.backend_status();
-                    ctx.lock_shared().set_raw_hotkey_status(hk);
+                    if ctx.lock_shared().set_raw_hotkey_status(hk) {
+                        ctx.request_ui_repaint();
+                    }
                 }
 
                 // 30s: Background heartbeat ping (plus 60s stale recovery ping so re-linking on the
@@ -4744,8 +5101,13 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                         let st = ctx.lock_shared();
                         let normal_heartbeat =
                             !st.pair_stale && st.running && st.pending_count == 0;
-                        let stale_recovery =
-                            st.pair_stale && (st.running || st.cfg.gamelog) && secs % 60 == 0;
+                        let stale_recovery = should_run_stale_recovery_ping(
+                            st.pair_stale,
+                            st.running,
+                            st.cfg.gamelog,
+                            st.cfg.tel_on,
+                            secs,
+                        );
                         (
                             (normal_heartbeat || stale_recovery)
                                 && st.cfg.is_valid_code()
@@ -4757,53 +5119,97 @@ async fn periodic_tick_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bo
                             ctx.pair_gen.load(Ordering::Acquire),
                         )
                     };
-                    if should_ping {
-                        match ctx.sync.ping(&url, &code).await {
-                            Ok(resp) => {
-                                if ctx.clear_pair_stale_if_gen(req_gen) {
-                                    ctx.wake_flush_if_alive(req_gen, resp.web);
+                    if should_ping || check_lan_ip {
+                        if let Some(guard) = try_acquire_flag(&heartbeat_in_flight) {
+                            let c = ctx.clone();
+                            tokio::spawn(async move {
+                                let _guard = guard;
+                                if should_ping {
+                                    match c.sync.ping_for_gen(&url, &code, req_gen).await {
+                                        Ok(resp) => {
+                                            if c.clear_pair_stale_if_gen(req_gen) {
+                                                c.wake_flush_if_alive(req_gen, resp.web);
+                                            }
+                                        }
+                                        Err(SyncError::PairStale) => {
+                                            let _ = c.mark_pair_stale_if_gen(req_gen, lang, true);
+                                        }
+                                        Err(_) => {}
+                                    }
                                 }
-                            }
-                            Err(SyncError::PairStale) => {
-                                let _ = ctx.mark_pair_stale_if_gen(req_gen, lang, true);
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if check_lan_ip {
-                        if let Ok(new_ip) = tokio::task::spawn_blocking(local_lan_ip).await {
-                            let mut holder = ctx.deck_holder.lock().await;
-                            if let Some(ref mut h) = holder.handle {
-                                if h.lan && h.lan_ip != new_ip {
-                                    h.lan_ip = new_ip;
-                                    let full_url = h.url();
-                                    let disp_url = h.display_url();
-                                    let mut st = ctx.lock_shared();
-                                    st.deck_url = Some(full_url);
-                                    st.deck_display_url = Some(disp_url);
-                                    drop(st);
-                                    ctx.request_ui_repaint();
+                                if check_lan_ip {
+                                    if let Ok(new_ip) =
+                                        tokio::task::spawn_blocking(local_lan_ip).await
+                                    {
+                                        let mut holder = c.deck_holder.lock().await;
+                                        if let Some(ref mut h) = holder.handle {
+                                            if h.lan && h.lan_ip != new_ip {
+                                                h.lan_ip = new_ip;
+                                                let full_url = h.url();
+                                                let disp_url = h.display_url();
+                                                let mut st = c.lock_shared();
+                                                st.deck_url = Some(full_url);
+                                                st.deck_display_url = Some(disp_url);
+                                                drop(st);
+                                                c.request_ui_repaint();
+                                            }
+                                        }
+                                    }
                                 }
-                            }
+                            });
                         }
                     }
                 }
 
                 // 60s retry while `/api/data` auto-load cache is unpopulated, then 30 min refresh
-                if secs % 1800 == 0 || (secs % 60 == 0 && !ctx.lock_auto_load().is_populated()) {
-                    refresh_auto_load_cache(&ctx).await;
+                if secs % 1800 == 0
+                    || (secs % 60 == 0 && !ctx.snapshot_auto_load().is_populated())
+                {
+                    if let Some(guard) = try_acquire_flag(&auto_load_in_flight) {
+                        let c = ctx.clone();
+                        tokio::spawn(async move {
+                            let _guard = guard;
+                            refresh_auto_load_cache(&c).await;
+                        });
+                    }
                 }
             }
         }
     }
 }
 
-async fn rescan_gamelog_path(ctx: &AppContext) {
-    let (enabled, custom_orig, lang) = {
+fn find_freshest_sibling_gamelog(current_path: &Path) -> Option<PathBuf> {
+    const CHANNELS: [&str; 5] = ["LIVE", "HOTFIX", "PTU", "EPTU", "TECH-PREVIEW"];
+    if !current_path.is_file() {
+        return None;
+    }
+    let ch_name = current_path.parent()?.file_name()?.to_str()?;
+    if !CHANNELS.iter().any(|c| c.eq_ignore_ascii_case(ch_name)) {
+        return None;
+    }
+    let root = current_path.parent()?.parent()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for ch in CHANNELS {
+        let cand = root.join(ch).join("Game.log");
+        if let Ok(meta) = std::fs::metadata(&cand) {
+            if meta.is_file() {
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+                    best = Some((mtime, cand));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+async fn rescan_gamelog_path(ctx: &AppContext, prefer_fast_siblings: bool) {
+    let (enabled, custom_orig, current_path_opt, lang) = {
         let st = ctx.lock_shared();
         (
             st.cfg.gamelog,
             st.cfg.gamelog_path.clone(),
+            st.gamelog_path.clone(),
             st.cfg.effective_lang(),
         )
     };
@@ -4812,11 +5218,20 @@ async fn rescan_gamelog_path(ctx: &AppContext) {
     }
 
     let custom_for_scan = custom_orig.clone();
-    let found: Option<PathBuf> =
-        tokio::task::spawn_blocking(move || find_game_log(&custom_for_scan))
-            .await
-            .ok()
-            .flatten();
+    let found: Option<PathBuf> = tokio::task::spawn_blocking(move || {
+        // Avoid scanning all drives/launchers every 30s when an active channel Game.log already exists.
+        if prefer_fast_siblings && custom_for_scan.trim().is_empty() {
+            if let Some(cur) = current_path_opt.as_deref() {
+                if let Some(hit) = find_freshest_sibling_gamelog(Path::new(cur)) {
+                    return Some(hit);
+                }
+            }
+        }
+        find_game_log(&custom_for_scan)
+    })
+    .await
+    .ok()
+    .flatten();
 
     // Guard against TOCTOU if user toggled Game.log OFF or changed path during blocking discovery.
     let still_matches = {
@@ -4837,7 +5252,10 @@ async fn rescan_gamelog_path(ctx: &AppContext) {
             .is_some_and(|w| w.pending_count() > 0);
         if !keep_existing {
             *ctx.gamelog_watcher.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            ctx.lock_shared().gamelog_path = None;
+            let cleared = ctx.lock_shared().gamelog_path.take().is_some();
+            if cleared {
+                ctx.request_ui_repaint();
+            }
         }
         return;
     };
@@ -4870,37 +5288,38 @@ async fn rescan_gamelog_path(ctx: &AppContext) {
     let prev = st.gamelog_path.clone();
     st.gamelog_path = Some(path_str.clone());
     if changed || prev.as_deref() != Some(path_str.as_str()) {
-        st.push_log(tf(lang, "gl_found", &[&path_str]));
+        let safe_lbl = safe_gamelog_diag_label(&path_str);
+        st.push_log(tf(lang, "gl_found", &[&safe_lbl]));
         drop(st);
         ctx.request_ui_repaint();
     }
 }
 
-async fn poll_and_send_gamelog(ctx: &AppContext) {
-    let (url, code, lang, req_gen) = {
-        let st = ctx.lock_shared();
-        (
-            st.cfg.url.clone(),
-            st.cfg.code.clone(),
-            st.cfg.effective_lang(),
-            ctx.pair_gen.load(Ordering::Acquire),
-        )
-    };
+fn partition_trade_runs(trades: &[TradeEvent]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < trades.len() {
+        let mut end = start + 1;
+        while end < trades.len()
+            && trades[end].tel == trades[start].tel
+            && trades[end].loc == trades[start].loc
+        {
+            end += 1;
+        }
+        runs.push((start, end));
+        start = end;
+    }
+    runs
+}
 
-    let can_send = !ctx.sync.is_glog_backed_off()
-        && !ctx.sync.is_rate_limited()
-        && !ctx.sync.is_pair_stale()
-        && cd_core::config::is_valid_pair_code(&code);
+async fn poll_and_send_gamelog(ctx: &AppContext) {
     let watcher_arc = Arc::clone(&ctx.gamelog_watcher);
-    let batch = tokio::task::spawn_blocking(move || {
+    let mut batch = tokio::task::spawn_blocking(move || {
         let mut guard = watcher_arc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(watcher) = guard.as_mut() else {
             return Vec::new();
         };
         watcher.poll();
-        if !can_send {
-            return Vec::new();
-        }
         watcher.take()
     })
     .await
@@ -4910,37 +5329,35 @@ async fn poll_and_send_gamelog(ctx: &AppContext) {
         return;
     }
 
-    let (resp, sent_trades, err) = ctx.sync.send_trades_with_progress(&url, &code, &batch).await;
-    let sent_count = sent_trades.min(batch.len());
+    // Re-read config, pair generation, and live telemetry right after polling completes.
+    let (url, code, lang, req_gen, live_tel) = {
+        let st = ctx.lock_shared();
+        (
+            st.cfg.url.clone(),
+            st.cfg.code.clone(),
+            st.cfg.effective_lang(),
+            ctx.pair_gen.load(Ordering::Acquire),
+            snapshot_trade_telemetry(st.tel_state.as_ref()),
+        )
+    };
 
-    if err.is_none() && ctx.clear_pair_stale_if_gen(req_gen) {
-        ctx.wake_flush_if_alive(req_gen, resp.web);
-    }
+    // Stamp capture-time telemetry and record local Flight-Deck ledger once when a trade first
+    // surfaces (`tr.tel.is_none()`), preserving original telemetry and avoiding double-counting on requeues.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let hm = Local::now().format("%H:%M").to_string();
+    let mut recorded_new = false;
+    for tr in &mut batch {
+        if tr.tel.is_none() {
+            let stale_ts = tr.time <= 0 || now_ms.saturating_sub(tr.time) > 30_000;
+            tr.tel = Some(if stale_ts {
+                json!({ "inGame": false })
+            } else {
+                live_tel
+                    .clone()
+                    .unwrap_or_else(|| json!({ "inGame": false }))
+            });
 
-    if sent_count > 0 && resp.saved > 0 {
-        let needs_review = gamelog_needs_browser_review(&resp);
-        let msg = t_or(lang, "glog_sent").replace("{n}", &resp.saved.to_string());
-        ctx.lock_shared().push_log(&msg);
-        ctx.play_if_enabled(SoundKind::Success);
-        if !needs_review {
-            ctx.notify_if_enabled(&msg);
-        } else {
-            ctx.notify_if_enabled(t_or(lang, "gl_notify"));
-        }
-
-        for r in &resp.results {
-            if r.ok {
-                let line = format_gamelog_trade_ok(lang, &r.item, &r.action, r.price, &r.station);
-                ctx.lock_shared().push_log(line);
-                ctx.mark_trade_on_active_route(&r.station);
-            }
-        }
-        if !resp.web && needs_review {
-            ctx.lock_shared().push_log(t_or(lang, "gl_web"));
-        }
-        let hm = Local::now().format("%H:%M").to_string();
-        for tr in &batch[..sent_count] {
-            if !tr.loc.is_empty() {
+            if !tr.loc_stale && !tr.loc.is_empty() {
                 ctx.mark_trade_on_active_route(&tr.loc);
             } else if !tr.shop.is_empty() {
                 ctx.mark_trade_on_active_route(&tr.shop);
@@ -4952,11 +5369,86 @@ async fn poll_and_send_gamelog(ctx: &AppContext) {
             };
             ctx.lock_deck_rt()
                 .record_gamelog_trade(&tr.kind, &tr.shop, &tr.loc, delta, &hm);
+            recorded_new = true;
         }
     }
 
-    if let Some(err) = err {
-        let remaining = batch[sent_count..].to_vec();
+    let can_send = !ctx.sync.is_glog_backed_off()
+        && !ctx.sync.is_rate_limited()
+        && !ctx.sync.is_pair_stale()
+        && cd_core::config::is_valid_pair_code(&code);
+    if !can_send {
+        if let Some(watcher) = ctx
+            .gamelog_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            watcher.requeue(batch);
+        }
+        if recorded_new {
+            ctx.request_ui_repaint();
+        }
+        return;
+    }
+
+    let runs = partition_trade_runs(&batch);
+    let mut total_sent = 0usize;
+    let mut total_saved = 0usize;
+    let mut any_needs_review = false;
+    let mut last_web = false;
+    let mut all_results: Vec<TradeResultItem> = Vec::new();
+    let mut final_err: Option<SyncError> = None;
+
+    for (start, end) in runs {
+        let run_tel = batch[start].tel.clone();
+        let (resp, sent_trades, err) = ctx
+            .sync
+            .send_trades_with_progress_for_gen(&url, &code, &batch[start..end], run_tel, req_gen)
+            .await;
+        let sent_here = sent_trades.min(end - start);
+        total_sent += sent_here;
+        if sent_here > 0 {
+            total_saved += resp.saved;
+            any_needs_review |= gamelog_needs_browser_review(&resp);
+            last_web = resp.web;
+            all_results.extend(resp.results);
+        }
+        if let Some(e) = err {
+            final_err = Some(e);
+            break;
+        }
+    }
+
+    if final_err.is_none() && total_sent > 0 && ctx.clear_pair_stale_if_gen(req_gen) {
+        ctx.wake_flush_if_alive(req_gen, last_web);
+    }
+
+    if total_sent > 0 && total_saved > 0 {
+        let msg = t_or(lang, "glog_sent").replace("{n}", &total_saved.to_string());
+        ctx.lock_shared().push_log(&msg);
+        ctx.play_if_enabled(SoundKind::Success);
+        if !any_needs_review {
+            ctx.notify_if_enabled(&msg);
+        } else {
+            ctx.notify_if_enabled(t_or(lang, "gl_notify"));
+        }
+
+        for r in &all_results {
+            if r.ok {
+                let line =
+                    format_gamelog_trade_ok(lang, &r.item, &r.action, r.price, &r.station);
+                ctx.lock_shared().push_log(line);
+                ctx.mark_trade_on_active_route(&r.station);
+            }
+        }
+        if !last_web && any_needs_review {
+            ctx.lock_shared().push_log(t_or(lang, "gl_web"));
+        }
+    }
+
+    if let Some(err) = final_err {
+        let remaining = batch[total_sent..].to_vec();
         match err {
             SyncError::RateLimited { .. }
             | SyncError::ServerError { .. }
@@ -4988,6 +5480,18 @@ async fn poll_and_send_gamelog(ctx: &AppContext) {
                 }
                 let _ = ctx.mark_pair_stale_if_gen(req_gen, lang, true);
             }
+            SyncError::InvalidInput(_) if ctx.pair_gen.load(Ordering::Acquire) != req_gen => {
+                if !remaining.is_empty() {
+                    if let Some(watcher) = ctx
+                        .gamelog_watcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        watcher.requeue(remaining);
+                    }
+                }
+            }
             other => {
                 ctx.lock_shared()
                     .push_log(tf(lang, "gl_fail", &[&other.to_string()]));
@@ -5000,8 +5504,12 @@ async fn poll_and_send_gamelog(ctx: &AppContext) {
 async fn refresh_auto_load_cache(ctx: &AppContext) {
     let url = ctx.lock_shared().cfg.url.clone();
     if let Ok(val) = ctx.sync.fetch_auto_load_data(&url).await {
-        ctx.lock_auto_load().update_from_api_data(&val);
-        ctx.lock_ovl().mark_dirty(&ctx.ovl_render_notify);
+        let mut next = AutoLoadCache::default();
+        next.update_from_api_data(&val);
+        if next.is_populated() {
+            ctx.replace_auto_load(next);
+            ctx.lock_ovl().mark_dirty(&ctx.ovl_render_notify);
+        }
     }
 }
 
@@ -5047,6 +5555,31 @@ fn eval_landed_and_doors_transition(
     (landed_changed, ramp_opened, landed_changed || doors_changed)
 }
 
+fn telemetry_indicates_departure(tel: &TelemetryState) -> bool {
+    if !tel.in_game || tel.in_menu {
+        return false;
+    }
+    let in_qt =
+        tel.qt_state.eq_ignore_ascii_case("traveling") || tel.phase.eq_ignore_ascii_case("qt");
+    let airborne_fast =
+        tel.landed == Some(false) && tel.speed_ms.is_some_and(|s| s.is_finite() && s >= 35.0);
+    in_qt || airborne_fast
+}
+
+fn autostep_response_confirmed(val: &Value, aid: &str, step: usize) -> bool {
+    match val.get("active") {
+        None => true,
+        Some(active) => {
+            let Some(obj) = active.as_object() else {
+                return false;
+            };
+            let ret_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+            let ret_step = obj.get("step").and_then(Value::as_u64).unwrap_or(0) as usize;
+            ret_id == aid && ret_step > step
+        }
+    }
+}
+
 async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<bool>) {
     // Subscribe BEFORE spawning `run_loop` so initial status/state transitions are never missed.
     let mut status_rx = ctx.tel_client.subscribe_status();
@@ -5059,12 +5592,14 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
     let mut copilot = CopilotState::default();
     let mut last_relay_at: Option<Instant> = None;
     let mut last_relay_payload: Option<Value> = None;
+    let mut last_relay_gen: Option<u64> = None;
     let mut last_ui_tel_repaint: Option<Instant> = None;
     let mut prev_status = TelemetryStatus::Off;
     let mut last_vis_key: Option<TelVisKey> = None;
     let mut last_idle_key: Option<TelIdleKey> = None;
     let mut last_known_landed: Option<bool> = None;
     let mut last_known_doors_open: Option<bool> = None;
+    let mut was_departed = false;
     let mono_epoch = Instant::now();
 
     loop {
@@ -5101,11 +5636,16 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                     }
                 }
                 if eff_status != TelemetryStatus::Live {
+                    ctx.lock_deck_rt().last_uec = None;
                     copilot.reset();
                     last_vis_key = None;
                     last_idle_key = None;
                     last_known_landed = None;
                     last_known_doors_open = None;
+                    last_relay_at = None;
+                    last_relay_payload = None;
+                    last_relay_gen = None;
+                    was_departed = false;
                 }
                 prev_status = eff_status;
                 if !test_mode {
@@ -5121,11 +5661,16 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                     if !st.cfg.tel_on {
                         st.tel_state = None;
                         drop(st);
+                        ctx.lock_deck_rt().last_uec = None;
                         copilot.reset();
                         last_vis_key = None;
                         last_idle_key = None;
                         last_known_landed = None;
                         last_known_doors_open = None;
+                        last_relay_at = None;
+                        last_relay_payload = None;
+                        last_relay_gen = None;
+                        was_departed = false;
                         continue;
                     }
                     st.tel_state = next_tel.clone();
@@ -5143,16 +5688,36 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                 }
 
                 let Some(tel) = next_tel else {
+                    ctx.lock_deck_rt().last_uec = None;
                     copilot.reset();
                     let had_vis = last_vis_key.take().is_some();
                     last_idle_key = None;
                     last_known_landed = None;
                     last_known_doors_open = None;
+                    last_relay_at = None;
+                    last_relay_payload = None;
+                    last_relay_gen = None;
+                    was_departed = false;
                     if had_vis && !test_mode {
                         ctx.lock_ovl().mark_activity(&ctx.ovl_render_notify);
                     }
                     continue;
                 };
+
+                // Mark Game.log location departed once per QT or airborne departure transition so
+                // subsequent trades at a new station without RequestLocationInventory flag loc_stale.
+                let departed_now = telemetry_indicates_departure(&tel);
+                if departed_now && !was_departed {
+                    if let Some(watcher) = ctx
+                        .gamelog_watcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        watcher.mark_loc_departed();
+                    }
+                }
+                was_departed = departed_now;
 
                 let vis_key = TelVisKey::from_tel(&tel);
                 let idle_key = TelIdleKey::from_tel(&tel);
@@ -5203,10 +5768,8 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                         has_active || cargo_used > 0
                     };
                     let mut dr = ctx.lock_deck_rt();
-                    if tel.in_game {
-                        dr.record_telemetry_uec(tel.uec, &tel.loc, &tel.system, &hm);
-                    }
                     if tel.in_game && !tel.in_menu {
+                        dr.record_telemetry_uec(tel.uec, &tel.loc, &tel.system, &hm);
                         if !tel.ship.is_empty() {
                             dr.last_known_ship = tel.ship.clone();
                         }
@@ -5215,8 +5778,11 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                         }
                         dr.was_in_game_with_cargo =
                             has_cargo && tel.in_ship && tel.landed != Some(true);
-                    } else if tel.in_menu {
-                        dr.was_in_game_with_cargo = false;
+                    } else {
+                        dr.last_uec = None;
+                        if tel.in_menu {
+                            dr.was_in_game_with_cargo = false;
+                        }
                     }
                 }
 
@@ -5254,7 +5820,7 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                 // StopVisitTracker + AutoStep (12s retry cooldown + in-flight + per-(route, step) done guard)
                 let can_send_autostep =
                     !pair_stale && !ctx.sync.is_pair_stale() && !ctx.sync.is_rate_limited();
-                if let Some((aid, step, next_stop_name)) =
+                if let Some((aid, step, next_stop_name, start_route_gen)) =
                     evaluate_and_mark_autostep(&ctx, &tel, &cfg, now_ms, now, can_send_autostep)
                 {
                     let c = ctx.clone();
@@ -5266,21 +5832,49 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                     };
                     tokio::spawn(async move {
                         let _guard = in_flight_guard;
-                        match c.sync.post_overlay_cmd(&url, &code, "next", None).await {
+                        match c
+                            .sync
+                            .post_overlay_cmd_for_gen(
+                                &url,
+                                &code,
+                                "next",
+                                Some(aid.as_str()),
+                                Some(step),
+                                req_gen,
+                            )
+                            .await
+                        {
                             Ok(val) => {
                                 if !c.clear_pair_stale_if_gen(req_gen) {
                                     return;
                                 }
                                 let web = val.get("web").and_then(Value::as_bool).unwrap_or(false);
                                 c.wake_flush_if_alive(req_gen, web);
-                                c.lock_ovl().autostep_done.insert((aid, step));
-                                c.lock_shared()
-                                    .push_log(tf(lang, "tel_autostep_log", &[&next_stop_name]));
-                                c.request_ui_repaint();
-                                if val.get("active").is_some() {
-                                    apply_live_data(&c, val);
+                                let update_res =
+                                    if val.get("active").is_some() || val.get("pins").is_some() {
+                                        apply_live_data(&c, val.clone())
+                                    } else {
+                                        c.ovl_poll_notify.notify_one();
+                                        LiveDataUpdate::Unchanged
+                                    };
+                                let confirmed = autostep_response_confirmed(&val, &aid, step);
+                                let should_log = if update_res != LiveDataUpdate::DroppedStale
+                                    && confirmed
+                                {
+                                    let mut ovl = c.lock_ovl();
+                                    if ovl.route_gen == start_route_gen {
+                                        ovl.autostep_done.insert((aid, step));
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 } else {
-                                    c.ovl_poll_notify.notify_one();
+                                    false
+                                };
+                                if should_log {
+                                    c.lock_shared()
+                                        .push_log(tf(lang, "tel_autostep_log", &[&next_stop_name]));
+                                    c.request_ui_repaint();
                                 }
                             }
                             Err(SyncError::PairStale) => {
@@ -5292,6 +5886,11 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                 }
 
                 // Opt-in website RAM telemetry relay (1.5s throttle, skipped while pair is stale)
+                if last_relay_gen != Some(req_gen) {
+                    last_relay_at = None;
+                    last_relay_payload = None;
+                    last_relay_gen = None;
+                }
                 if cfg.is_valid_code()
                     && !pair_stale
                     && !ctx.sync.is_pair_stale()
@@ -5306,11 +5905,16 @@ async fn telemetry_coordinator_loop(ctx: AppContext, mut shutdown_rx: watch::Rec
                         {
                             last_relay_at = Some(now);
                             last_relay_payload = Some(payload.clone());
+                            last_relay_gen = Some(req_gen);
                             let c = ctx.clone();
                             let url = cfg.url.clone();
                             let code = cfg.code.clone();
                             tokio::spawn(async move {
-                                match c.sync.post_telemetry(&url, &code, &payload).await {
+                                match c
+                                    .sync
+                                    .post_telemetry_for_gen(&url, &code, &payload, req_gen)
+                                    .await
+                                {
                                     Ok(web) => {
                                         if c.clear_pair_stale_if_gen(req_gen) {
                                             c.wake_flush_if_alive(req_gen, web);
@@ -5361,7 +5965,7 @@ fn evaluate_and_mark_autostep(
     now_ms: u64,
     now: Instant,
     can_send: bool,
-) -> Option<(String, usize, String)> {
+) -> Option<(String, usize, String, u64)> {
     let route_info = {
         let ovl = ctx.lock_ovl();
         extract_active_and_next_stop(&ovl.live_data)
@@ -5406,7 +6010,8 @@ fn evaluate_and_mark_autostep(
     ovl.last_auto_step_at = Some(now);
     ovl.last_auto_step_key = key;
     ovl.autostep_in_flight = Some((aid.clone(), step));
-    Some((aid, step, next.name))
+    let route_gen = ovl.route_gen;
+    Some((aid, step, next.name, route_gen))
 }
 
 fn autostep_cooldown_ready(
@@ -5454,7 +6059,7 @@ async fn overlay_poll_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<boo
             && (ovl_on || deck_on || peeking);
 
         if should_poll_now && (!test_mode || deck_on) {
-            match ctx.sync.get_overlay(&url, &code).await {
+            match ctx.sync.get_overlay_for_gen(&url, &code, req_gen).await {
                 Ok(val) => {
                     if !ctx.clear_pair_stale_if_gen(req_gen) {
                         continue;
@@ -5527,6 +6132,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
     let mut last_mon_poll: Option<Instant> = None;
     let mut last_oled_tick = Instant::now();
     let mut last_route_gen: u64 = 0;
+    let mut last_dpi_scale: f32 = 1.0;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -5534,20 +6140,51 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             break;
         }
 
-        let (cfg, lang, test_mode, ovl_locked, tel_state, monitors) = {
+        // Extract scalar flags only so 16.7 Hz ghost-hover ticks avoid cloning Config, TelemetryState, or monitors.
+        let (
+            active,
+            ovl_autohide,
+            ovl_oled,
+            ovl_ghost,
+            monitor_is_auto,
+            test_mode,
+            ovl_locked,
+            peeking,
+            eff_locked,
+            tel_wants_hide,
+        ) = {
             let st = ctx.lock_shared();
+            let ovl = ctx.lock_ovl();
+            let peeking = ovl.peeking;
+            let test_mode = st.ovl_test_mode;
+            let ovl_locked = st.ovl_locked;
+            let ovl_autohide = st.cfg.ovl_autohide;
+            let esc_drag = !test_mode
+                && !ovl_autohide
+                && st
+                    .tel_state
+                    .as_ref()
+                    .is_some_and(|t| t.in_game && t.in_menu);
+            let eff_locked = ovl_locked && !esc_drag && !ovl.picker;
+            let tel_wants_hide = !test_mode
+                && st.tel_state.as_ref().is_some_and(|t| {
+                    let in_escape = t.in_ship && (t.hit || t.misl);
+                    !t.in_game || t.in_menu || (t.in_combat && !in_escape)
+                });
             (
-                st.cfg.clone(),
-                st.cfg.effective_lang(),
-                st.ovl_test_mode,
-                st.ovl_locked,
-                st.tel_state.clone(),
-                st.monitors.clone(),
+                st.cfg.overlay || test_mode || peeking,
+                ovl_autohide,
+                st.cfg.ovl_oled,
+                st.cfg.ovl_ghost,
+                st.cfg.ovl_monitor == "auto",
+                test_mode,
+                ovl_locked,
+                peeking,
+                eff_locked,
+                tel_wants_hide,
             )
         };
-        let peeking = ctx.lock_ovl().peeking;
 
-        let active = cfg.overlay || test_mode || peeking;
         if !active {
             let was_vis = {
                 let mut ovl = ctx.lock_ovl();
@@ -5570,7 +6207,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
         }
 
         // Periodic SC foreground focus check when auto-hide is active
-        let need_focus_poll = cfg.ovl_autohide && !test_mode && ovl_locked && !peeking;
+        let need_focus_poll = ovl_autohide && !test_mode && ovl_locked && !peeking;
         if need_focus_poll && last_focus_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
             last_focus_poll = Some(Instant::now());
             let focused = tokio::task::spawn_blocking(is_star_citizen_foreground)
@@ -5583,22 +6220,17 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             }
         }
 
-        // Build lightweight snapshot first (deferring live_data/test-data clone until redraw)
-        // so auto-hide exits cleanly without polling monitor or cloning JSON.
-        let mut snap = OverlaySnapshot::from_config(&cfg, lang);
-        snap.locked = ovl_locked;
-        snap.test_mode = test_mode;
-        snap.peeking = peeking;
-        if !test_mode {
-            snap.tel = tel_state;
-        }
         let (was_visible, sc_focused_now) = {
             let ovl = ctx.lock_ovl();
             (ovl.visible, if test_mode { None } else { ovl.sc_focused })
         };
-        snap.sc_focused = sc_focused_now;
+        let should_auto_hide = !peeking
+            && !test_mode
+            && ovl_autohide
+            && ovl_locked
+            && (sc_focused_now == Some(false) || tel_wants_hide);
 
-        if snap.should_auto_hide() {
+        if should_auto_hide {
             if was_visible {
                 ctx.overlay_win.hide();
                 let mut ovl = ctx.lock_ovl();
@@ -5607,7 +6239,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                 drop(ovl);
                 ctx.sync_platform_handles();
             }
-            if cfg.ovl_autohide && !test_mode && sc_focused_now == Some(false) {
+            if ovl_autohide && !test_mode && sc_focused_now == Some(false) {
                 tokio::select! {
                     biased;
                     res = shutdown_rx.changed() => {
@@ -5629,7 +6261,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
         }
 
         // Periodic SC monitor detection when monitor == "auto"
-        let need_mon_poll = cfg.ovl_monitor == "auto" && !test_mode;
+        let need_mon_poll = monitor_is_auto && !test_mode;
         if need_mon_poll && last_mon_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
             last_mon_poll = Some(Instant::now());
             let sc_mon = tokio::task::spawn_blocking(star_citizen_monitor)
@@ -5643,10 +6275,20 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             }
         }
 
-        // OLED anti-burn-in: immediately clear if disabled, otherwise check 60s idle / 15s shift tick
-        {
+        // OLED anti-burn-in and transient note/grid expiry without cloning Config or live_data.
+        let (
+            need_redraw,
+            was_visible,
+            prev_alpha,
+            oled_dim,
+            need_ghost_poll,
+            mut ghost_mul,
+            note_until,
+            grid_hold_until,
+            last_activity,
+        ) = {
             let mut ovl = ctx.lock_ovl();
-            if !cfg.ovl_oled {
+            if !ovl_oled {
                 if ovl.clear_oled_idle() {
                     ovl.mark_dirty_local();
                 }
@@ -5657,7 +6299,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                 if just_crossed_idle || last_oled_tick.elapsed() >= Duration::from_secs(15) {
                     last_oled_tick = Instant::now();
                     let (new_dim, new_shift, new_step) =
-                        step_oled_state(cfg.ovl_oled, ovl.visible, idle, ovl.oled_step);
+                        step_oled_state(ovl_oled, ovl.visible, idle, ovl.oled_step);
                     if new_shift != ovl.oled_shift {
                         ovl.oled_shift = new_shift;
                         ovl.mark_dirty_local();
@@ -5666,110 +6308,57 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                     ovl.oled_step = new_step;
                 }
             }
-        }
+            let _ = ovl.active_note();
+            let _ = ovl.check_grid_hold_active();
 
-        let (
-            need_redraw,
-            was_visible,
-            prev_alpha,
-            sc_mon_opt,
-            need_ghost_poll,
-            note_until,
-            grid_hold_until,
-            last_activity,
-        ) = {
-            let mut ovl = ctx.lock_ovl();
-            snap.peeking = ovl.peeking;
-            snap.picker = ovl.picker;
-            snap.picker_sel = ovl.picker_sel;
-            snap.grid_override = ovl.grid_override;
-            snap.grid_manual = ovl.grid_manual;
-            snap.grid_stage = ovl.grid_stage;
-            snap.grid_stage_manual = ovl.grid_stage_manual;
-            snap.grid_cam = ovl.grid_cam;
-            snap.note = ovl.active_note();
-            snap.oled_dim = ovl.oled_dim;
-            snap.oled_shift = ovl.oled_shift;
-            snap.cm_rev = ovl.cm_rev;
-            snap.grid_hold_active = ovl.check_grid_hold_active();
-
-            let ghost_poll = ovl.visible && snap.eff_locked() && cfg.ovl_ghost && !snap.peeking;
+            let ghost_poll = ovl.visible && eff_locked && ovl_ghost && !ovl.peeking;
             if !ghost_poll {
                 ovl.ghost_mul = 1.0;
-                snap.ghost_mul = 1.0;
-            } else {
-                snap.ghost_mul = ovl.ghost_mul;
             }
-
             (
                 ovl.is_dirty() || !ovl.visible,
                 ovl.visible,
                 ovl.last_global_alpha,
-                ovl.sc_monitor.clone(),
+                ovl.oled_dim,
                 ghost_poll,
+                ovl.ghost_mul,
                 ovl.note_until,
                 ovl.grid_hold_until,
                 ovl.last_activity,
             )
         };
 
-        let eff_monitor = if cfg.ovl_monitor == "auto" {
-            sc_mon_opt
-                .clone()
-                .unwrap_or_else(|| "auto".to_string())
-        } else {
-            cfg.ovl_monitor.clone()
-        };
-        let resolved_mon = resolve_overlay_monitor(
-            &monitors,
-            &cfg.ovl_zone,
-            &cfg.ovl_monitor,
-            cfg.ovl_x,
-            cfg.ovl_y,
-            sc_mon_opt.as_deref(),
-        );
-        let scale_target = resolved_mon
-            .as_ref()
-            .map(|m| m.id.as_str())
-            .unwrap_or(eff_monitor.as_str());
-        let wl_scale = ctx.overlay_win.render_scale(scale_target);
-        let (dpi_scale, _) = select_monitor_metrics(
-            &monitors,
-            &cfg.ovl_zone,
-            &cfg.ovl_monitor,
-            cfg.ovl_x,
-            cfg.ovl_y,
-            sc_mon_opt.as_deref(),
-            wl_scale,
-        );
-
-        // Drop `ovl_rt` BEFORE querying cursor position and offload OS cursor query off Tokio workers.
-        if need_ghost_poll {
-            let cursor_pos = tokio::task::spawn_blocking(cursor_position)
-                .await
-                .ok()
-                .flatten();
-            let pad = (14.0 * dpi_scale).round() as i32;
-            let hovering = cursor_inside_bounds(cursor_pos, ctx.overlay_win.bounds(), pad);
-            let mut ovl = ctx.lock_ovl();
-            ovl.ghost_mul = step_ghost_mul(ovl.ghost_mul, hovering);
-            snap.ghost_mul = ovl.ghost_mul;
-        }
-
-        let mut ghost_poll_after = snap.eff_locked() && cfg.ovl_ghost && !snap.peeking;
-        let mut sleep_ovl_oled = cfg.ovl_oled;
+        let mut ghost_poll_after = eff_locked && ovl_ghost && !peeking;
+        let mut sleep_ovl_oled = ovl_oled;
         let mut sleep_note_until = note_until;
         let mut sleep_grid_hold_until = grid_hold_until;
         let mut sleep_last_activity = last_activity;
 
+        // Zero-clone fast path when the frame is clean and visible: only update ghost hover & constant alpha.
         if !need_redraw && was_visible {
+            if need_ghost_poll {
+                let cursor_pos = tokio::task::spawn_blocking(cursor_position)
+                    .await
+                    .ok()
+                    .flatten();
+                let pad = (14.0 * last_dpi_scale).round() as i32;
+                let hovering = cursor_inside_bounds(cursor_pos, ctx.overlay_win.bounds(), pad);
+                let mut ovl = ctx.lock_ovl();
+                ovl.ghost_mul = step_ghost_mul(ovl.ghost_mul, hovering);
+                ghost_mul = ovl.ghost_mul;
+            }
             if *shutdown_rx.borrow() {
                 ctx.overlay_win.hide();
                 break;
             }
-            let new_alpha = snap.effective_global_alpha();
+            let mul = if ghost_mul.is_finite() {
+                ghost_mul.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let dim = if oled_dim { 0.55 } else { 1.0 };
+            let new_alpha = ((255.0 * mul * dim).round() as i32).clamp(10, 255) as u8;
             if new_alpha != prev_alpha {
-                // Zero-redraw constant-alpha update for smooth ghost hover & OLED dim!
                 ctx.overlay_win.update_alpha(new_alpha);
                 ctx.lock_ovl().last_global_alpha = new_alpha;
             }
@@ -5897,6 +6486,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
                 sc_mon_r.as_deref(),
                 wl_scale_r,
             );
+            last_dpi_scale = dpi_scale_r;
 
             let clear_leg_track = route_gen_r != last_route_gen;
             let click_through = snap_r.eff_locked();
@@ -5907,7 +6497,7 @@ async fn overlay_render_loop(ctx: AppContext, mut shutdown_rx: watch::Receiver<b
             sleep_last_activity = last_activity_r;
 
             let visit_snap = ctx.lock_visit().clone();
-            let auto_load_snap = ctx.lock_auto_load().clone();
+            let auto_load_snap = ctx.snapshot_auto_load();
             let prev_rend = renderer_opt.take();
             let render_res = tokio::task::spawn_blocking(move || {
                 let mut rend = prev_rend.unwrap_or_default();
@@ -6091,7 +6681,7 @@ async fn sync_deck_server(ctx: &AppContext) {
             (st.cfg.clone(), st.tel_status, st.tel_state.clone())
         };
         let ovl_data = state_ctx.lock_ovl().live_data.clone();
-        let auto_load = state_ctx.lock_auto_load().clone();
+        let auto_load = state_ctx.snapshot_auto_load();
         let visit = state_ctx.lock_visit().clone();
         let dr = state_ctx.lock_deck_rt();
         let mut leg = state_ctx
@@ -6165,12 +6755,10 @@ async fn handle_deck_command_async(ctx: AppContext, deck_cmd: DeckCmd) -> Value 
                 let err = t_or(lang, "bad_code").to_string();
                 return json!({ "ok": false, "error": err, "msg": err });
             }
-            if pair_stale {
-                let err = t_or(lang, "pair_stale_ovl").to_string();
-                return json!({ "ok": false, "error": err, "msg": err });
-            }
-            if !running {
-                start_scanner(&ctx).await;
+            if !running || pair_stale {
+                if let Err(err) = start_scanner_blocking_probe(&ctx).await {
+                    return json!({ "ok": false, "error": err, "msg": err });
+                }
             }
             {
                 let st = ctx.lock_shared();
@@ -6706,10 +7294,9 @@ async fn run_install_update(ctx: &AppContext) {
 
     match install_res {
         Ok(Ok(installed_ok)) => {
-            // Stop telemetry, hide overlay, release Deck TCP port, and spawn the updated binary
-            // BEFORE signalling `quit_requested` / `shutdown_tx` so the GUI never exits before
-            // the replacement process starts and a spawn error keeps all Tokio loops alive.
-            ctx.tel_client.stop();
+            // Hide overlay, release Deck TCP port, and spawn the updated binary BEFORE stopping
+            // telemetry or signalling `quit_requested` / `shutdown_tx` so a Linux spawn rollback
+            // keeps TelemetryClient and all Tokio loops alive.
             ctx.overlay_win.hide();
             ctx.lock_ovl().visible = false;
             if let Some(h) = ctx.deck_holder.lock().await.handle.take() {
@@ -6745,6 +7332,7 @@ async fn run_install_update(ctx: &AppContext) {
             }
             #[cfg(windows)]
             let _ = installed_ok;
+            ctx.tel_client.stop();
             {
                 let mut st = ctx.lock_shared();
                 st.update_downloading = false;
@@ -7527,8 +8115,9 @@ fn build_scan_payload(
     ocr_json: Value,
     proof_b64: String,
     captured_at_ms: i64,
+    tel: Option<&ScanTelemetry>,
 ) -> Value {
-    json!({
+    let mut payload = json!({
         "pair": pair_code,
         "ver": APP_VERSION,
         "lang": lang_code,
@@ -7536,7 +8125,482 @@ fn build_scan_payload(
         "ocr": ocr_json,
         "image": proof_b64,
         "time": captured_at_ms,
-    })
+    });
+    if let Some(t) = tel {
+        if let Some(obj) = payload.as_object_mut() {
+            let tel_val = if t.in_game {
+                json!({
+                    "loc": t.loc,
+                    "locPath": t.loc_path,
+                    "system": t.system,
+                    "inGame": true,
+                    "ts": t.ts,
+                })
+            } else {
+                json!({
+                    "inGame": false,
+                    "ts": t.ts,
+                })
+            };
+            obj.insert("tel".to_string(), tel_val);
+        }
+    }
+    payload
+}
+
+fn extract_deck_token(url: &str) -> Option<&str> {
+    let after = url
+        .find("#t=")
+        .map(|i| &url[i + 3..])
+        .or_else(|| url.find("?t=").map(|i| &url[i + 3..]))?;
+    let end = after.find(['&', '#', ' ']).unwrap_or(after.len());
+    let tok = &after[..end];
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
+fn redact_query_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        // Store (val_start, stop_on_slash) so `/api/pair/<segment>` stops at the next `/`.
+        let mut next_cut: Option<(usize, bool)> = None;
+        for (i, ch) in rest.char_indices() {
+            if matches!(ch, '#' | '?' | '&') {
+                let after = &rest[i + ch.len_utf8()..];
+                if after
+                    .as_bytes()
+                    .get(..2)
+                    .is_some_and(|b| b[0].eq_ignore_ascii_case(&b't') && b[1] == b'=')
+                {
+                    next_cut = Some((i + ch.len_utf8() + 2, false));
+                    break;
+                }
+            } else if ch.eq_ignore_ascii_case(&'b') {
+                let slice = &rest[i..];
+                if slice.len() >= 7
+                    && slice.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
+                    && slice.as_bytes()[6].is_ascii_whitespace()
+                {
+                    let mut val_start = i + 6;
+                    while val_start < rest.len() && rest.as_bytes()[val_start].is_ascii_whitespace()
+                    {
+                        val_start += 1;
+                    }
+                    next_cut = Some((val_start, false));
+                    break;
+                }
+            } else if ch.eq_ignore_ascii_case(&'x') {
+                let slice = &rest[i..];
+                if slice.len() >= 13
+                    && slice.as_bytes()[..13].eq_ignore_ascii_case(b"x-deck-token:")
+                {
+                    let mut val_start = i + 13;
+                    while val_start < rest.len() && rest.as_bytes()[val_start].is_ascii_whitespace()
+                    {
+                        val_start += 1;
+                    }
+                    next_cut = Some((val_start, false));
+                    break;
+                }
+            } else if ch == '/' {
+                let slice = &rest[i..];
+                if slice.len() > 10 && slice.as_bytes()[..10].eq_ignore_ascii_case(b"/api/pair/") {
+                    let seg_start = i + 10;
+                    let after_seg = &rest[seg_start..];
+                    let seg_len = after_seg
+                        .char_indices()
+                        .find(|(_, c)| {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '/' | '?' | '#' | '&' | '\'' | '"' | '<' | '>' | ')' | ']' | ','
+                                )
+                        })
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(after_seg.len());
+                    let seg = &after_seg[..seg_len];
+                    let is_static_endpoint = (seg.eq_ignore_ascii_case("ping")
+                        || seg.eq_ignore_ascii_case("scan")
+                        || seg.eq_ignore_ascii_case("trade"))
+                        && !after_seg[seg_len..].starts_with('/');
+                    if seg_len > 0 && !is_static_endpoint {
+                        next_cut = Some((seg_start, true));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((val_start, stop_on_slash)) = next_cut else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..val_start]);
+        let after_val = &rest[val_start..];
+        let val_len = after_val
+            .char_indices()
+            .find(|(_, c)| {
+                c.is_whitespace()
+                    || matches!(c, '&' | '\'' | '"' | '<' | '>' | ')' | ']' | ',' | ';')
+                    || (stop_on_slash && matches!(c, '/' | '?' | '#'))
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(after_val.len());
+        if val_len > 0 {
+            out.push_str("<redacted>");
+        }
+        rest = &after_val[val_len..];
+    }
+    out
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !needle.is_ascii() {
+        return haystack.replace(needle, replacement);
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    if n_bytes.len() > h_bytes.len() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    let mut last_copied = 0;
+    while i + n_bytes.len() <= h_bytes.len() {
+        if haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + n_bytes.len())
+            && h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+        {
+            out.push_str(&haystack[last_copied..i]);
+            out.push_str(replacement);
+            i += n_bytes.len();
+            last_copied = i;
+        } else {
+            let step = haystack[i..].chars().next().map_or(1, char::len_utf8);
+            i += step;
+        }
+    }
+    out.push_str(&haystack[last_copied..]);
+    out
+}
+
+fn replace_path_prefix_in_text(
+    input: &str,
+    prefix: &str,
+    replacement: &str,
+    case_insensitive: bool,
+) -> String {
+    let trimmed = prefix.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty()
+        || trimmed == "/"
+        || trimmed == "\\"
+        || (trimmed.len() <= 2 && trimmed.as_bytes().get(1) == Some(&b':'))
+    {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let p_bytes = trimmed.as_bytes();
+    if p_bytes.len() > bytes.len() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+    while i + p_bytes.len() <= bytes.len() {
+        let matched = if input.is_char_boundary(i) && input.is_char_boundary(i + p_bytes.len()) {
+            if input[i..].starts_with(trimmed) {
+                true
+            } else {
+                case_insensitive
+                    && trimmed.is_ascii()
+                    && bytes[i..i + p_bytes.len()].eq_ignore_ascii_case(p_bytes)
+            }
+        } else {
+            false
+        };
+        if matched {
+            let end = i + p_bytes.len();
+            let boundary_ok = end == input.len()
+                || input[end..].chars().next().is_some_and(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '\\' | '"' | '\'' | '<' | '>' | '|' | ')' | ']' | ',' | ';'
+                        )
+                });
+            if boundary_ok {
+                out.push_str(&input[last_copied..i]);
+                out.push_str(replacement);
+                i = end;
+                last_copied = i;
+                continue;
+            }
+        }
+        let step = input[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+    out.push_str(&input[last_copied..]);
+    out
+}
+
+fn redact_static_user_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+
+    while i < bytes.len() {
+        if !input.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let left_boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+
+        // Windows `[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'<>|]+` (also matches after `\\?\` prefix).
+        if left_boundary_ok
+            && i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            let mut pos = i + 2;
+            while pos < bytes.len() && (bytes[pos] == b'\\' || bytes[pos] == b'/') {
+                pos += 1;
+            }
+            if pos + 6 <= bytes.len()
+                && input.is_char_boundary(pos)
+                && input.is_char_boundary(pos + 5)
+                && bytes[pos..pos + 5].eq_ignore_ascii_case(b"users")
+                && (bytes[pos + 5] == b'\\' || bytes[pos + 5] == b'/')
+            {
+                let mut user_start = pos + 5;
+                while user_start < bytes.len()
+                    && (bytes[user_start] == b'\\' || bytes[user_start] == b'/')
+                {
+                    user_start += 1;
+                }
+                if input.is_char_boundary(user_start) {
+                    let user_len = input[user_start..]
+                        .char_indices()
+                        .find(|(_, c)| {
+                            c.is_whitespace()
+                                || matches!(c, '\\' | '/' | '"' | '\'' | '<' | '>' | '|')
+                        })
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(input.len() - user_start);
+                    let user_end = user_start + user_len;
+                    let seg = &input[user_start..user_end];
+                    if user_len > 0 && seg != "<user>" && seg != "<redacted>" {
+                        out.push_str(&input[last_copied..user_start]);
+                        out.push_str("<user>");
+                        i = user_end;
+                        last_copied = i;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Unix `/home/<name>` and `/Users/<name>`.
+        if left_boundary_ok && bytes[i] == b'/' {
+            let prefix_len = if input[i..].starts_with("/home/") {
+                Some(6usize)
+            } else if input[i..].starts_with("/Users/") {
+                Some(7usize)
+            } else {
+                None
+            };
+            if let Some(plen) = prefix_len {
+                let user_start = i + plen;
+                if input.is_char_boundary(user_start) {
+                    let user_len = input[user_start..]
+                        .char_indices()
+                        .find(|(_, c)| {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '/' | '\\' | '"' | '\'' | '<' | '>' | '|' | ')' | ']' | ',' | ';'
+                                )
+                        })
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(input.len() - user_start);
+                    let user_end = user_start + user_len;
+                    let seg = &input[user_start..user_end];
+                    if user_len > 0 && seg != "<user>" && seg != "<redacted>" {
+                        out.push_str(&input[last_copied..user_start]);
+                        out.push_str("<user>");
+                        i = user_end;
+                        last_copied = i;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let step = input[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+
+    out.push_str(&input[last_copied..]);
+    out
+}
+
+fn scrub_diag_line(line: &str, code: &str, tel_pass: &str, deck_token: Option<&str>) -> String {
+    // Replace exact configured secrets BEFORE token/path redaction so multi-word passphrases
+    // containing words like "Bearer" or "?t=" cannot be split into partial leaks.
+    let mut out = line.to_string();
+    if !tel_pass.is_empty() {
+        out = out.replace(tel_pass, "<redacted>");
+    }
+    if !code.is_empty() {
+        out = replace_ascii_case_insensitive(&out, code, "<redacted>");
+    }
+    if let Some(tok) = deck_token {
+        if !tok.is_empty() {
+            out = out.replace(tok, "<redacted>");
+        }
+    }
+    out = redact_query_tokens(&out);
+
+    let user_profile = std::env::var("USERPROFILE").ok();
+    let home = std::env::var("HOME").ok();
+    let mut env_homes: Vec<(&str, bool)> = Vec::with_capacity(2);
+    if let Some(ref up) = user_profile {
+        env_homes.push((up.as_str(), true));
+    }
+    if let Some(ref h) = home {
+        let is_win = h.as_bytes().get(1) == Some(&b':');
+        env_homes.push((h.as_str(), is_win));
+    }
+    env_homes.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    for (prefix, ci) in env_homes {
+        out = replace_path_prefix_in_text(&out, prefix, "<home>", ci);
+    }
+    redact_static_user_paths(&out)
+}
+
+fn safe_gamelog_diag_label(path: &str) -> String {
+    // Split on both '/' and '\\' so Windows paths are scrubbed identically on Linux and Windows.
+    let parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let file_name = parts.last().copied().unwrap_or("Game.log");
+    let channel = parts
+        .len()
+        .checked_sub(2)
+        .and_then(|i| parts.get(i))
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|c| matches!(c.as_str(), "LIVE" | "HOTFIX" | "PTU" | "EPTU" | "TECH-PREVIEW"));
+    match channel {
+        Some(ch) => format!("{ch}/{file_name}"),
+        None => file_name.to_string(),
+    }
+}
+
+/// Formats a shareable diagnostic summary with strict redaction of pair codes,
+/// telemetry passphrases, wallet UEC, session profit, contracts, deck tokens, and user paths.
+pub fn build_diagnostics_text(snap: &UiSnapshot) -> String {
+    use std::fmt::Write as _;
+
+    let code = snap.cfg.code.trim();
+    let tel_pass = snap.cfg.tel_pass.trim();
+    let deck_token = snap.deck_url.as_deref().and_then(extract_deck_token);
+    let scrub = |s: &str| scrub_diag_line(s, code, tel_pass, deck_token);
+
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "CargoDeck Capture Diagnostics");
+    let _ = writeln!(out, "version: {APP_VERSION}");
+    let _ = writeln!(out, "os: {}", std::env::consts::OS);
+    let _ = writeln!(
+        out,
+        "flags: wayland={} gamescope={} packaged={}",
+        snap.is_wayland, snap.is_gamescope, snap.is_packaged
+    );
+
+    let ocr_line = if snap.ocr_ready {
+        "ready".to_string()
+    } else if let Some(ref err) = snap.ocr_error {
+        format!("error: {}", scrub(err.trim()))
+    } else {
+        "loading".to_string()
+    };
+    let _ = writeln!(out, "ocr: {ocr_line}");
+    let _ = writeln!(
+        out,
+        "scanner: mode={} interval={}s running={} busy={} pending={} pair_stale={}",
+        snap.cfg.mode,
+        snap.cfg.interval,
+        snap.running,
+        snap.busy,
+        snap.pending_count,
+        snap.pair_stale
+    );
+
+    match snap.gamelog_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(p) => {
+            let _ = writeln!(
+                out,
+                "gamelog: enabled={} detected=yes ({})",
+                snap.cfg.gamelog,
+                safe_gamelog_diag_label(p)
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "gamelog: enabled={} detected=no",
+                snap.cfg.gamelog
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "telemetry: enabled={} status={}",
+        snap.cfg.tel_on,
+        snap.tel_status.as_str()
+    );
+    if let Some(ref tel) = snap.tel_state {
+        let loc_path = tel.loc_path.join(" > ");
+        let landed = match tel.landed {
+            Some(v) => v.to_string(),
+            None => "unknown".to_string(),
+        };
+        let fps = match tel.server_fps {
+            Some(v) if v.is_finite() => format!("{v:.1}"),
+            _ => "none".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "telemetry_state: in_game={} in_menu={} phase={} system={} loc={} loc_path={} ship={} landed={} server_fps={}",
+            tel.in_game,
+            tel.in_menu,
+            tel.phase,
+            tel.system,
+            tel.loc,
+            loc_path,
+            tel.ship,
+            landed,
+            fps,
+        );
+    }
+
+    let last_title = scrub(snap.last_scan_title.trim());
+    let last_sub = scrub(snap.last_scan_sub.trim());
+    let _ = writeln!(out, "last_scan: {last_title} | {last_sub}");
+
+    out.push_str("activity:\n");
+    for line in snap.log_lines.iter().take(40) {
+        out.push_str("  ");
+        out.push_str(&scrub(line));
+        out.push('\n');
+    }
+    out
 }
 
 fn gamelog_action_label(lang: Lang, action: &str) -> &str {
@@ -7780,10 +8844,12 @@ fn record_ship_loc(
         return false;
     }
     let sys = tel.system.trim();
+    let next_scu = scu.max(0);
     if let Some(existing) = ship_locs.first() {
         if existing.ship.eq_ignore_ascii_case(ship)
             && existing.loc.eq_ignore_ascii_case(loc)
             && existing.sys.eq_ignore_ascii_case(sys)
+            && existing.scu == next_scu
         {
             return false;
         }
@@ -7795,7 +8861,7 @@ fn record_ship_loc(
             ship: ship.to_string(),
             loc: loc.to_string(),
             sys: sys.to_string(),
-            scu: scu.max(0),
+            scu: next_scu,
             time: time_str.to_string(),
         },
     );
@@ -8034,7 +9100,7 @@ mod tests {
         assert_eq!(locs.len(), 8);
         assert_eq!(locs[0].ship, "Ship 9");
 
-        // Same ship at same location is a no-op (prevents disk write thrash).
+        // Same ship at same location with identical SCU is a no-op (prevents disk write thrash).
         let same = TelemetryState {
             ship: "Ship 9".to_string(),
             loc: "Station 9".to_string(),
@@ -8042,6 +9108,11 @@ mod tests {
             ..TelemetryState::default()
         };
         assert!(!record_ship_loc(&mut locs, &same, 100, "12:05"));
+
+        // Loading/unloading cargo while parked updates SCU instead of freezing at old value.
+        assert!(record_ship_loc(&mut locs, &same, 42, "12:06"));
+        assert_eq!(locs[0].scu, 42);
+        assert!(!record_ship_loc(&mut locs, &same, 42, "12:07"));
 
         // Moving an existing ship promotes it to index 0 without duplicating.
         let moved = TelemetryState {
@@ -9145,9 +10216,83 @@ mod tests {
             json!({ "ok": true, "engine": "paddle", "passes": [] }),
             String::new(),
             captured_ms,
+            None,
         );
         assert_eq!(payload["time"], captured_ms);
         assert!(payload["time"].as_i64().unwrap() > 1_000_000_000_000);
+        assert!(payload.get("tel").is_none());
+
+        // Live in-game telemetry attaches `tel` with capture timestamp; in-menu or off omits it.
+        let live_tel = TelemetryState {
+            in_game: true,
+            in_menu: false,
+            loc: "Checkmate".to_string(),
+            loc_path: vec!["Pyro".into(), "Monox".into(), "Checkmate".into()],
+            system: "Pyro".to_string(),
+            uec: Some(9_999_999),
+            ..TelemetryState::default()
+        };
+        let snap_tel = snapshot_scan_telemetry(Some(&live_tel), captured_ms).expect("live tel");
+        let payload_with_tel = build_scan_payload(
+            "ABCDEF234567",
+            "en",
+            true,
+            json!({ "ok": true, "engine": "paddle", "passes": [] }),
+            String::new(),
+            captured_ms,
+            Some(&snap_tel),
+        );
+        assert_eq!(payload_with_tel["tel"]["loc"], "Checkmate");
+        assert_eq!(payload_with_tel["tel"]["system"], "Pyro");
+        assert_eq!(payload_with_tel["tel"]["inGame"], true);
+        assert_eq!(payload_with_tel["tel"]["ts"], captured_ms);
+        assert_eq!(
+            payload_with_tel["tel"]["locPath"],
+            json!(["Pyro", "Monox", "Checkmate"])
+        );
+        assert!(payload_with_tel["tel"].get("uec").is_none());
+
+        let mut menu_tel = live_tel.clone();
+        menu_tel.in_menu = true;
+        let menu_scan = snapshot_scan_telemetry(Some(&menu_tel), captured_ms).expect("menu tel");
+        assert!(!menu_scan.in_game);
+        assert!(menu_scan.loc.is_empty());
+        assert_eq!(menu_scan.ts, captured_ms);
+        let menu_payload = build_scan_payload(
+            "ABCDEF234567",
+            "en",
+            true,
+            json!({ "ok": true, "engine": "paddle", "passes": [] }),
+            String::new(),
+            captured_ms,
+            Some(&menu_scan),
+        );
+        assert_eq!(
+            menu_payload["tel"],
+            json!({ "inGame": false, "ts": captured_ms })
+        );
+        assert_eq!(
+            snapshot_trade_telemetry(Some(&menu_tel)),
+            Some(json!({ "inGame": false }))
+        );
+
+        let mut not_in_game = live_tel.clone();
+        not_in_game.in_game = false;
+        let off_scan =
+            snapshot_scan_telemetry(Some(&not_in_game), captured_ms).expect("not in game tel");
+        assert!(!off_scan.in_game);
+        assert_eq!(
+            snapshot_trade_telemetry(Some(&not_in_game)),
+            Some(json!({ "inGame": false }))
+        );
+
+        let empty_loc = TelemetryState {
+            in_game: true,
+            in_menu: false,
+            ..TelemetryState::default()
+        };
+        assert!(snapshot_scan_telemetry(Some(&empty_loc), captured_ms).is_none());
+        assert!(snapshot_trade_telemetry(Some(&empty_loc)).is_none());
 
         let hauling_contract_text =
             "EXTRA SMALL CARGO HAULING CONTRACT DELIVER 18 SCU QUARTZ TO SERAPHIM STATION";
@@ -9219,19 +10364,29 @@ mod tests {
         assert!(ovl.last_auto_step_key.is_empty());
         assert!(ovl.autostep_done.is_empty());
 
-        // Switching to a new route with lower rev is ACCEPTED and bumps route_gen.
+        // Switching to a different route with a STALE lower rev is dropped cleanly.
         ovl.grid_stage = 2;
         ovl.grid_stage_manual = true;
         ovl.grid_override = Some(true);
         ovl.autostep_done.insert(("r1".to_string(), 0));
-        let r2 = json!({ "rev": 2, "active": { "id": "r2", "step": 0 } });
+        let r2_stale = json!({ "rev": 2, "active": { "id": "r2", "step": 0 } });
+        assert_eq!(
+            ovl.update_live_data(r2_stale, &notify),
+            LiveDataUpdate::DroppedStale
+        );
+        assert_eq!(ovl.last_rev, 7);
+        assert_eq!(ovl.route_gen, gen1);
+        assert_eq!(ovl.grid_stage, 2);
+
+        // Switching to a new route with monotonic rev >= last_rev is accepted and bumps route_gen.
+        let r2 = json!({ "rev": 8, "active": { "id": "r2", "step": 0 } });
         assert_eq!(
             ovl.update_live_data(r2, &notify),
             LiveDataUpdate::RouteChanged {
                 new_aid: "r2".to_string()
             }
         );
-        assert_eq!(ovl.last_rev, 2);
+        assert_eq!(ovl.last_rev, 8);
         assert_eq!(ovl.route_gen, gen1 + 1);
         assert_eq!(ovl.grid_stage, 0);
         assert!(!ovl.grid_stage_manual);
@@ -9744,7 +10899,8 @@ mod tests {
         assert!(!ctrl.ctx.clear_pair_stale_if_gen(0));
         assert!(ctrl.snapshot().pair_stale);
 
-        // Flight-Deck `"scan"` command rejects cleanly with `pair_stale_ovl` when pair is stale.
+        // Flight-Deck `"scan"` command rejects cleanly with `pair_stale_ovl` when pair remains stale.
+        ctrl.ctx.lock_shared().offline_demo = true;
         let deck_res = {
             let rt_guard = ctrl.rt.lock().unwrap();
             let rt = rt_guard.as_ref().expect("runtime active");
@@ -9775,5 +10931,701 @@ mod tests {
 
         ctrl.shutdown();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deck_runtime_ignores_zero_uec_and_disconnect_prevents_fake_delta() {
+        let t0 = Instant::now();
+        let mut dr = DeckRuntime::default();
+
+        dr.record_telemetry_uec_at(Some(0), "Area18", "Stanton", "14:00", t0);
+        assert_eq!(dr.last_uec, None);
+        assert!(dr.events.is_empty());
+
+        dr.record_telemetry_uec_at(
+            Some(2_000_000),
+            "Area18",
+            "Stanton",
+            "14:01",
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(dr.last_uec, Some(2_000_000));
+        assert!(dr.events.is_empty());
+
+        // Transient 0 frame and negative values must be ignored completely (no -2M / +2M pair).
+        dr.record_telemetry_uec_at(
+            Some(0),
+            "Area18",
+            "Stanton",
+            "14:02",
+            t0 + Duration::from_secs(2),
+        );
+        dr.record_telemetry_uec_at(
+            Some(-50),
+            "Area18",
+            "Stanton",
+            "14:02",
+            t0 + Duration::from_secs(3),
+        );
+        dr.record_telemetry_uec_at(
+            Some(2_000_000),
+            "Area18",
+            "Stanton",
+            "14:03",
+            t0 + Duration::from_secs(4),
+        );
+        assert!(dr.events.is_empty());
+        assert_eq!(dr.trade_delta, 0);
+
+        // Clearing last_uec on disconnect/menu switch prevents a multi-million LIVE -> PTU spike.
+        dr.last_uec = None;
+        dr.record_telemetry_uec_at(
+            Some(15_000_000),
+            "Checkmate",
+            "Pyro",
+            "14:10",
+            t0 + Duration::from_secs(10),
+        );
+        assert_eq!(dr.last_uec, Some(15_000_000));
+        assert!(dr.events.is_empty());
+        assert_eq!(dr.trade_delta, 0);
+    }
+
+    #[test]
+    fn build_diagnostics_text_includes_status_and_redacts_all_secrets() {
+        let mut cfg = Config {
+            code: "CARGODECK234".to_string(),
+            tel_pass: "UltraSecretPass123!".to_string(),
+            tel_on: true,
+            gamelog: true,
+            mode: "hotkey".to_string(),
+            interval: 6,
+            ..Config::default()
+        };
+        cfg.normalize();
+
+        let mut st = make_shared_state(cfg);
+        st.running = true;
+        st.busy = false;
+        st.pending_count = 3;
+        st.pair_stale = false;
+        st.ocr_ready = true;
+        st.is_wayland = true;
+        st.is_gamescope = false;
+        st.is_packaged = false;
+        st.gamelog_path = Some("/home/secretuser/Games/StarCitizen/LIVE/Game.log".to_string());
+        st.deck_url = Some("http://192.168.1.9:31234/#t=SuperDeckTok9988".to_string());
+        st.tel_status = TelemetryStatus::Live;
+        st.tel_state = Some(TelemetryState {
+            in_game: true,
+            in_menu: false,
+            phase: "orbit".to_string(),
+            system: "Pyro".to_string(),
+            loc: "Checkmate".to_string(),
+            loc_path: vec!["Pyro".into(), "Monox".into(), "Checkmate".into()],
+            ship: "C2 Hercules".to_string(),
+            landed: Some(false),
+            server_fps: Some(29.4),
+            uec: Some(77_654_321),
+            session_profit: Some(432_100),
+            contract: Some(TelemetryContract {
+                id: "c9".to_string(),
+                rev: 1,
+                title: "SecretContractTitle".to_string(),
+                giver: "Covalex".to_string(),
+                obj: "Deliver".to_string(),
+                objs: vec![],
+                done: 0,
+                total: 1,
+                ends_ms: 0,
+            }),
+            ..TelemetryState::default()
+        });
+        st.last_scan_title = "12 Preise".to_string();
+        st.last_scan_sub = "Checkmate".to_string();
+
+        // Push 50 log lines including sensitive tokens to verify 40-line cap and full scrubbing.
+        for i in 0..45 {
+            st.log_lines.push_back(format!("12:00:{i:02}  line-{i}"));
+        }
+        st.log_lines.push_front("12:05:00  url http://127.0.0.1:31234/#t=LeakTok1".to_string());
+        st.log_lines.push_front("12:05:01  url http://127.0.0.1:31234/?t=LeakTok2&a=1".to_string());
+        st.log_lines.push_front("12:05:02  auth Bearer LeakBearer9".to_string());
+        st.log_lines.push_front("12:05:03  code cargodeck234 and CARGODECK234".to_string());
+        st.log_lines.push_front("12:05:04  pass UltraSecretPass123! tok SuperDeckTok9988".to_string());
+
+        let snap = st.snapshot();
+        let diag = build_diagnostics_text(&snap);
+
+        assert!(diag.contains(&format!("version: {APP_VERSION}")));
+        assert!(diag.contains("ocr: ready"));
+        assert!(diag.contains("scanner: mode=hotkey interval=6s running=true busy=false pending=3 pair_stale=false"));
+        assert!(diag.contains("gamelog: enabled=true detected=yes (LIVE/Game.log)"));
+        assert!(diag.contains("telemetry: enabled=true status=live"));
+        assert!(diag.contains("telemetry_state: in_game=true in_menu=false phase=orbit system=Pyro loc=Checkmate loc_path=Pyro > Monox > Checkmate ship=C2 Hercules landed=false server_fps=29.4"));
+        assert!(diag.contains("last_scan: 12 Preise | Checkmate"));
+        assert!(diag.contains("<redacted>"));
+
+        let act_lines = diag
+            .split_once("activity:\n")
+            .map(|(_, rest)| rest.lines().count())
+            .unwrap_or(0);
+        assert_eq!(act_lines, 40);
+
+        for secret in [
+            "CARGODECK234",
+            "cargodeck234",
+            "UltraSecretPass123!",
+            "SuperDeckTok9988",
+            "LeakTok1",
+            "LeakTok2",
+            "LeakBearer9",
+            "77654321",
+            "77_654_321",
+            "432100",
+            "SecretContractTitle",
+            "secretuser",
+        ] {
+            assert!(
+                !diag.contains(secret),
+                "diagnostics leaked sensitive value {secret:?}:\n{diag}"
+            );
+        }
+
+        // Multi-word tel_pass (containing "Bearer"), /api/pair/<CODE>/, X-Deck-Token, and user paths.
+        let mw_pass = "my bearer super secret phrase";
+        let scrubbed_mw = scrub_diag_line(
+            "cfg pass my bearer super secret phrase failed",
+            "CARGODECK234",
+            mw_pass,
+            None,
+        );
+        assert_eq!(scrubbed_mw, "cfg pass <redacted> failed");
+
+        let scrubbed_pair = scrub_diag_line(
+            "POST https://sccargodeck.com/api/pair/OTHERPAIR999/overlay X-Deck-Token: TokXYZ777",
+            "CARGODECK234",
+            "",
+            None,
+        );
+        assert!(!scrubbed_pair.contains("OTHERPAIR999"));
+        assert!(!scrubbed_pair.contains("TokXYZ777"));
+        assert!(scrubbed_pair.contains("/api/pair/<redacted>/overlay"));
+        assert!(scrubbed_pair.contains("X-Deck-Token: <redacted>"));
+
+        let scrubbed_paths = scrub_diag_line(
+            r#"read C:\Users\Alice\AppData\Local\Temp\x.log and \\?\C:\Users\Alice\Game.log and /home/secretuser/sc/Game.log and /Users/bob/Library"#,
+            "",
+            "",
+            None,
+        );
+        for leaked in ["Alice", "secretuser", "bob"] {
+            assert!(
+                !scrubbed_paths.contains(leaked),
+                "path scrubber leaked {leaked:?}: {scrubbed_paths}"
+            );
+        }
+        assert_eq!(
+            safe_gamelog_diag_label(r"C:\Users\Alice\StarCitizen\LIVE\Game.log"),
+            "LIVE/Game.log"
+        );
+        assert_eq!(
+            safe_gamelog_diag_label("/home/secretuser/Games/StarCitizen/PTU/Game.log"),
+            "PTU/Game.log"
+        );
+    }
+
+    #[test]
+    fn deck_scan_stale_recovery_overlay_from_step_and_unresolved_gamelog_ledger() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let req_bodies: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_bodies_srv = Arc::clone(&req_bodies);
+
+        let base_url = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let log = Arc::clone(&req_bodies_srv);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut hdr_end = None;
+                        let mut clen = 0usize;
+                        loop {
+                            let Ok(n) = sock.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if hdr_end.is_none() {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    hdr_end = Some(p + 4);
+                                    let hdr = String::from_utf8_lossy(&buf[..p]);
+                                    for l in hdr.lines() {
+                                        if let Some((k, v)) = l.split_once(':') {
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                clen = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = hdr_end {
+                                if buf.len() >= end + clen {
+                                    break;
+                                }
+                            }
+                        }
+                        let end = hdr_end.unwrap_or(buf.len());
+                        let hdr = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        let path = hdr
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        let body_s = String::from_utf8_lossy(
+                            &buf[end..buf.len().min(end + clen)],
+                        );
+                        if let Ok(v) = serde_json::from_str::<Value>(&body_s) {
+                            log.lock().unwrap().push((path.clone(), v));
+                        }
+                        let reply = if path == "/api/pair/ping" {
+                            r#"{"web":true}"#
+                        } else if path == "/api/pair/trade" {
+                            r#"{"web":true,"saved":0,"results":[]}"#
+                        } else {
+                            r#"{"ok":true,"web":true}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            reply.len(),
+                            reply
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        });
+
+        let mut cfg = Config {
+            url: base_url,
+            code: "CARGODECK234".to_string(),
+            lang: "en".to_string(),
+            sounds: false,
+            notify: false,
+            shot: "invalid-shot-backend-for-test".to_string(),
+            ..Config::default()
+        };
+        cfg.normalize();
+        let (ctrl, cfg_path) = start_isolated_controller(cfg, "v203-e2e-audit");
+
+        // 1) Flight Deck `"scan"` recovers a stale pair via `start_scanner` ping.
+        let gen_cur = ctrl.ctx.pair_gen.load(Ordering::Acquire);
+        assert!(ctrl.ctx.mark_pair_stale_if_gen(gen_cur, Lang::En, false));
+        assert!(ctrl.snapshot().pair_stale);
+        rt.block_on(async {
+            let _ = handle_deck_command_async(
+                ctrl.ctx.clone(),
+                DeckCmd {
+                    cmd: "scan".to_string(),
+                    reason: String::new(),
+                },
+            )
+            .await;
+        });
+        assert!(!ctrl.snapshot().pair_stale);
+        assert!(ctrl.snapshot().running);
+
+        // 2) `execute_overlay_route_cmd` rejects missing active route without mutating note,
+        //    and sends both `id` and `fromStep` for `next`/`prev`, omitting `fromStep` for `pick`.
+        rt.block_on(async {
+            let err = execute_overlay_route_cmd(&ctrl.ctx, "replan", None, true)
+                .await
+                .expect_err("replan without active route must fail");
+            assert_eq!(err, t_or(Lang::En, "ov_none"));
+            assert!(ctrl.ctx.lock_ovl().note.is_none());
+            assert!(execute_overlay_route_cmd(&ctrl.ctx, "next", None, true)
+                .await
+                .is_err());
+        });
+        {
+            let mut ovl = ctrl.ctx.lock_ovl();
+            ovl.live_data = json!({
+                "active": {
+                    "id": "r-42",
+                    "step": 2,
+                    "stops": [
+                        {"name": "Area18", "sys": "Stanton"},
+                        {"name": "Lorville", "sys": "Stanton"},
+                        {"name": "Checkmate", "sys": "Pyro"}
+                    ]
+                }
+            });
+        }
+        rt.block_on(async {
+            execute_overlay_route_cmd(&ctrl.ctx, "next", None, true)
+                .await
+                .expect("next ok");
+            execute_overlay_route_cmd(&ctrl.ctx, "prev", None, true)
+                .await
+                .expect("prev ok");
+            execute_overlay_route_cmd(&ctrl.ctx, "pick", Some("r-99".to_string()), true)
+                .await
+                .expect("pick ok");
+        });
+
+        // 3) `poll_and_send_gamelog` attaches live telemetry AND updates local ledger/route even when `resp.saved == 0`.
+        let gl_path = temp_cfg_path("v203-gamelog").with_extension("log");
+        if let Some(parent) = gl_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&gl_path, "").unwrap();
+        let fresh_ts = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        {
+            let mut watcher = GameLogWatcher::new(gl_path.clone());
+            watcher.poll_at(1_000);
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&gl_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                f,
+                "<{fresh_ts}> <RequestLocationInventory> Location[Checkmate]"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "<{fresh_ts}> SendCommoditySellRequest shopId[7] shopName[Checkmate] amount[12000] resourceGUID[11111111-2222-3333-4444-555555555555] quantity[2 SCU]"
+            )
+            .unwrap();
+            watcher.poll_at(2_000);
+            // Requeue with last_event=0 while last_now_ms=4000 so take() clears the 1.5s debounce immediately.
+            let taken = watcher.take_at(4_000);
+            assert_eq!(taken.len(), 1);
+            watcher.requeue_at(taken, 0);
+            *ctrl.ctx.gamelog_watcher.lock().unwrap() = Some(watcher);
+        }
+        {
+            let mut st = ctrl.ctx.lock_shared();
+            st.tel_state = Some(TelemetryState {
+                in_game: true,
+                in_menu: false,
+                loc: "Checkmate".to_string(),
+                loc_path: vec!["Pyro".into(), "Monox".into(), "Checkmate".into()],
+                system: "Pyro".to_string(),
+                ..TelemetryState::default()
+            });
+        }
+        rt.block_on(poll_and_send_gamelog(&ctrl.ctx));
+
+        {
+            let dr = ctrl.ctx.lock_deck_rt();
+            assert_eq!(dr.runs, 1);
+            assert_eq!(dr.trade_delta, 12_000);
+            assert_eq!(dr.events.len(), 1);
+        }
+        assert!(ctrl.ctx.lock_visit().has_visited_or_traded("r-42", 2));
+
+        let logged = req_bodies.lock().unwrap();
+        let next_req = logged
+            .iter()
+            .find(|(p, v)| p.ends_with("/overlay") && v["cmd"] == "next")
+            .expect("next overlay cmd");
+        assert_eq!(next_req.1["id"], "r-42");
+        assert_eq!(next_req.1["fromStep"], 2);
+        let prev_req = logged
+            .iter()
+            .find(|(p, v)| p.ends_with("/overlay") && v["cmd"] == "prev")
+            .expect("prev overlay cmd");
+        assert_eq!(prev_req.1["id"], "r-42");
+        assert_eq!(prev_req.1["fromStep"], 2);
+        let pick_req = logged
+            .iter()
+            .find(|(p, v)| p.ends_with("/overlay") && v["cmd"] == "pick")
+            .expect("pick overlay cmd");
+        assert!(pick_req.1.get("fromStep").is_none());
+
+        let trade_req = logged
+            .iter()
+            .find(|(p, _)| p == "/api/pair/trade")
+            .expect("trade req");
+        assert_eq!(trade_req.1["tel"]["loc"], "Checkmate");
+        assert_eq!(trade_req.1["tel"]["system"], "Pyro");
+        assert_eq!(trade_req.1["tel"]["inGame"], true);
+
+        ctrl.shutdown();
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&gl_path);
+    }
+
+    #[test]
+    fn trade_run_partition_departure_autostep_confirm_and_sibling_gamelog_helpers() {
+        let mk_trade = |loc: &str, tel: Option<Value>| TradeEvent {
+            kind: "sell".to_string(),
+            loc: loc.to_string(),
+            shop: "Admin".to_string(),
+            guid: "11111111-2222-3333-4444-555555555555".to_string(),
+            inv: Vec::new(),
+            price: 100.0,
+            qty: 1.0,
+            time: 1_700_000_000_000,
+            loc_stale: false,
+            tel,
+        };
+        let t_a = Some(json!({ "loc": "Area18", "inGame": true }));
+        let t_b = Some(json!({ "loc": "Checkmate", "inGame": true }));
+        let batch = vec![
+            mk_trade("Area18", t_a.clone()),
+            mk_trade("Area18", t_a.clone()),
+            mk_trade("Checkmate", t_b.clone()),
+            mk_trade("Checkmate", Some(json!({ "inGame": false }))),
+        ];
+        assert_eq!(partition_trade_runs(&batch), vec![(0, 2), (2, 3), (3, 4)]);
+
+        let mut tel = TelemetryState {
+            in_game: true,
+            in_menu: false,
+            landed: Some(true),
+            speed_ms: Some(0.0),
+            ..TelemetryState::default()
+        };
+        assert!(!telemetry_indicates_departure(&tel));
+        tel.qt_state = "traveling".to_string();
+        assert!(telemetry_indicates_departure(&tel));
+        tel.qt_state.clear();
+        tel.phase = "qt".to_string();
+        assert!(telemetry_indicates_departure(&tel));
+        tel.phase.clear();
+        tel.landed = Some(false);
+        tel.speed_ms = Some(20.0);
+        assert!(!telemetry_indicates_departure(&tel));
+        tel.speed_ms = Some(35.0);
+        assert!(telemetry_indicates_departure(&tel));
+        tel.in_menu = true;
+        assert!(!telemetry_indicates_departure(&tel));
+
+        assert!(autostep_response_confirmed(&json!({ "ok": true }), "r1", 1));
+        assert!(autostep_response_confirmed(
+            &json!({ "active": { "id": "r1", "step": 2 } }),
+            "r1",
+            1
+        ));
+        assert!(!autostep_response_confirmed(
+            &json!({ "active": { "id": "r1", "step": 1 } }),
+            "r1",
+            1
+        ));
+        assert!(!autostep_response_confirmed(
+            &json!({ "active": { "id": "r2", "step": 3 } }),
+            "r1",
+            1
+        ));
+        assert!(!autostep_response_confirmed(
+            &json!({ "active": null }),
+            "r1",
+            1
+        ));
+
+        let root = temp_cfg_path("sibling-gamelog-root").with_extension("");
+        let live_log = root.join("LIVE").join("Game.log");
+        let ptu_log = root.join("PTU").join("Game.log");
+        std::fs::create_dir_all(live_log.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(ptu_log.parent().unwrap()).unwrap();
+        std::fs::write(&live_log, "live").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&ptu_log, "ptu").unwrap();
+        let freshest = find_freshest_sibling_gamelog(&live_log).expect("sibling gamelog");
+        assert!(freshest == ptu_log || freshest == live_log);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_probe_aborts_on_pair_gen_bump_and_tel_on_recovers_stale_pair() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(should_run_stale_recovery_ping(true, false, false, true, 60));
+        assert!(should_run_stale_recovery_ping(true, false, true, false, 60));
+        assert!(should_run_stale_recovery_ping(true, true, false, false, 60));
+        assert!(!should_run_stale_recovery_ping(true, false, false, false, 60));
+        assert!(!should_run_stale_recovery_ping(false, true, true, true, 60));
+        assert!(!should_run_stale_recovery_ping(true, false, false, true, 30));
+
+        let srv_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("srv_rt");
+
+        let ping_count = Arc::new(AtomicU64::new(0));
+        let release_ping = Arc::new(Notify::new());
+        let ping_count_srv = Arc::clone(&ping_count);
+        let release_ping_srv = Arc::clone(&release_ping);
+
+        let base_url = srv_rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let pings = Arc::clone(&ping_count_srv);
+                    let rel = Arc::clone(&release_ping_srv);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut hdr_end = None;
+                        let mut clen = 0usize;
+                        loop {
+                            let Ok(n) = sock.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if hdr_end.is_none() {
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    hdr_end = Some(p + 4);
+                                    let hdr = String::from_utf8_lossy(&buf[..p]);
+                                    for l in hdr.lines() {
+                                        if let Some((k, v)) = l.split_once(':') {
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                clen = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = hdr_end {
+                                if buf.len() >= end + clen {
+                                    break;
+                                }
+                            }
+                        }
+                        let end = hdr_end.unwrap_or(buf.len());
+                        let is_ping = {
+                            let hdr = String::from_utf8_lossy(&buf[..end]);
+                            hdr.lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                == Some("/api/pair/ping")
+                        };
+                        if is_ping {
+                            pings.fetch_add(1, Ordering::Release);
+                            rel.notified().await;
+                        }
+                        let reply = r#"{"web":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            reply.len(),
+                            reply
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        });
+
+        let mut cfg = Config {
+            url: base_url,
+            code: "CARGODECK234".to_string(),
+            lang: "en".to_string(),
+            sounds: false,
+            notify: false,
+            gamelog: false,
+            tel_on: false,
+            overlay: false,
+            ..Config::default()
+        };
+        cfg.normalize();
+        let (ctrl, cfg_path) = start_isolated_controller(cfg, "stale-probe-pair-gen");
+
+        // Async stale probe in start_scanner aborts without starting when pair_gen bumps mid-ping.
+        let gen1 = ctrl.ctx.pair_gen.load(Ordering::Acquire);
+        assert!(ctrl.ctx.mark_pair_stale_if_gen(gen1, Lang::En, false));
+        {
+            let rt_guard = ctrl.rt.lock().unwrap();
+            let _enter = rt_guard.as_ref().expect("runtime active").enter();
+            start_scanner(&ctrl.ctx, true);
+        }
+        wait_for(Duration::from_secs(3), || {
+            ping_count.load(Ordering::Acquire) >= 1
+        });
+        assert_eq!(ping_count.load(Ordering::Acquire), 1);
+        assert!(ctrl.ctx.stale_probe_resume_scan.load(Ordering::Acquire));
+
+        let gen2 = {
+            let mut st = ctrl.ctx.lock_shared();
+            st.cfg.code = "NEWCODE23456".to_string();
+            st.pair_stale = false;
+            ctrl.ctx.bump_pair_gen_locked(&mut st)
+        };
+        assert_ne!(gen2, gen1);
+        assert!(!ctrl.ctx.stale_probe_resume_scan.load(Ordering::Acquire));
+
+        release_ping.notify_one();
+        wait_for(Duration::from_secs(3), || {
+            !ctrl.ctx.stale_probe_in_flight.load(Ordering::Acquire)
+        });
+        assert!(!ctrl.ctx.stale_probe_in_flight.load(Ordering::Acquire));
+        assert!(!ctrl.snapshot().running);
+        assert_eq!(ctrl.snapshot().switch_page_req, None);
+
+        // Blocking stale probe aborts with Err without starting when pair_gen bumps mid-ping.
+        assert!(ctrl.ctx.mark_pair_stale_if_gen(gen2, Lang::En, false));
+        let blocking_task = {
+            let rt_guard = ctrl.rt.lock().unwrap();
+            let rt = rt_guard.as_ref().expect("runtime active");
+            let ctx_c = ctrl.ctx.clone();
+            rt.spawn(async move { start_scanner_blocking_probe(&ctx_c).await })
+        };
+        wait_for(Duration::from_secs(3), || {
+            ping_count.load(Ordering::Acquire) >= 2
+        });
+        assert_eq!(ping_count.load(Ordering::Acquire), 2);
+
+        let gen3 = {
+            let mut st = ctrl.ctx.lock_shared();
+            st.cfg.code = "THIRDCD23456".to_string();
+            st.pair_stale = false;
+            ctrl.ctx.bump_pair_gen_locked(&mut st)
+        };
+        assert_ne!(gen3, gen2);
+
+        release_ping.notify_one();
+        let probe_res = {
+            let rt_guard = ctrl.rt.lock().unwrap();
+            let rt = rt_guard.as_ref().expect("runtime active");
+            rt.block_on(blocking_task).expect("join blocking probe")
+        };
+        assert!(probe_res.is_err());
+        assert!(!ctrl.snapshot().running);
+
+        ctrl.shutdown();
+        srv_rt.shutdown_background();
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

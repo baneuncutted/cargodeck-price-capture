@@ -11,6 +11,7 @@ const FLUSH_AUTH_BACKOFF_SECS: u64 = 60;
 const GLOG_BACKOFF_SECS: u64 = 15;
 const WEB_ALIVE_SKIP_PING_SECS: u64 = 12;
 const MAX_TRADE_PAYLOAD_BYTES: usize = 110_000;
+const MAX_TRADES_PER_REQUEST: usize = 30;
 
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,14 +50,25 @@ pub struct PingResponse {
     pub raw: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct ScanResponse {
+    #[serde(default)]
     pub status: u16,
+    #[serde(default)]
     pub web: bool,
+    #[serde(default)]
     pub rows: i64,
+    #[serde(default)]
     pub station: String,
+    #[serde(default, rename = "telVerified")]
+    pub tel_verified: bool,
+    #[serde(default, rename = "stationSource")]
+    pub station_source: String,
+    #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
     pub raw: Value,
 }
 
@@ -128,12 +140,12 @@ impl Default for SyncState {
 }
 
 type PingResult = Result<PingResponse, SyncError>;
-type InFlightPingMap = HashMap<(String, String), watch::Sender<Option<PingResult>>>;
+type InFlightPingMap = HashMap<(String, String, u64), watch::Sender<Option<PingResult>>>;
 
 /// Cancelling a leader ping task must remove its entry so waiters can elect a new leader.
 struct PingInFlightGuard {
     map: Arc<Mutex<InFlightPingMap>>,
-    key: Option<(String, String)>,
+    key: Option<(String, String, u64)>,
 }
 
 impl PingInFlightGuard {
@@ -180,13 +192,19 @@ impl SyncClient {
             .use_rustls_tls()
             .gzip(true)
             .deflate(true)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(ua)
             .connect_timeout(Duration::from_secs(10))
             .timeout(SCAN_TIMEOUT);
         if disable_proxy {
             builder = builder.no_proxy();
         }
-        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+        let http = builder.build().unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("fallback reqwest client with no redirects")
+        });
 
         Self {
             http,
@@ -299,12 +317,27 @@ impl SyncClient {
     /// Single-flight `/api/pair/ping`: concurrent callers for the same `(base_url, pair)`
     /// coalesce onto one in-flight HTTP request and share its result.
     pub async fn ping(&self, base_url: &str, pair: &str) -> Result<PingResponse, SyncError> {
+        self.ping_for_gen(base_url, pair, self.pair_gen()).await
+    }
+
+    pub async fn ping_for_gen(
+        &self,
+        base_url: &str,
+        pair: &str,
+        req_gen: u64,
+    ) -> Result<PingResponse, SyncError> {
+        if self.pair_gen() != req_gen {
+            return Err(SyncError::InvalidInput("pair changed".into()));
+        }
         let base = normalize_base_url(base_url)?;
         let pair_clean = validate_pair_nonempty(pair)?;
-        let key = (base.clone(), pair_clean.clone());
+        let key = (base.clone(), pair_clean.clone(), req_gen);
 
         // Bounded retry in case an active leader task is aborted before delivering a result.
         for _ in 0..2 {
+            if self.pair_gen() != req_gen {
+                return Err(SyncError::InvalidInput("pair changed".into()));
+            }
             let role = {
                 let mut map = self.ping_inflight.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(tx) = map.get(&key) {
@@ -333,7 +366,7 @@ impl SyncClient {
                         map: Arc::clone(&self.ping_inflight),
                         key: Some(key.clone()),
                     };
-                    let res = self.ping_once(&base, &pair_clean).await;
+                    let res = self.ping_once(&base, &pair_clean, req_gen).await;
                     {
                         let mut map = self.ping_inflight.lock().unwrap_or_else(|e| e.into_inner());
                         map.remove(&key);
@@ -345,16 +378,23 @@ impl SyncClient {
             }
         }
 
-        self.ping_once(&base, &pair_clean).await
+        self.ping_once(&base, &pair_clean, req_gen).await
     }
 
-    async fn ping_once(&self, base: &str, pair: &str) -> Result<PingResponse, SyncError> {
+    async fn ping_once(
+        &self,
+        base: &str,
+        pair: &str,
+        req_gen: u64,
+    ) -> Result<PingResponse, SyncError> {
+        if self.pair_gen() != req_gen {
+            return Err(SyncError::InvalidInput("pair changed".into()));
+        }
         let url = format!("{base}/api/pair/ping");
         let payload = serde_json::json!({
             "pair": pair,
             "ver": crate::APP_VERSION,
         });
-        let req_gen = self.pair_gen();
 
         let resp = self
             .http
@@ -366,10 +406,14 @@ impl SyncClient {
             .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(SyncError::Network("unexpected HTTP redirect".into()));
+        }
         if status == 429 {
-            self.set_rate_limit(RATE_LIMIT_SECS);
+            let retry_secs = parse_retry_after_secs(resp.headers());
+            self.set_rate_limit_if_gen(req_gen, retry_secs);
             return Err(SyncError::RateLimited {
-                retry_after_secs: RATE_LIMIT_SECS,
+                retry_after_secs: retry_secs,
             });
         }
         if status == 404 {
@@ -430,9 +474,20 @@ impl SyncClient {
         base_url: &str,
         body: &Value,
     ) -> Result<ScanResponse, SyncError> {
+        self.send_scan_for_gen(base_url, body, self.pair_gen()).await
+    }
+
+    pub async fn send_scan_for_gen(
+        &self,
+        base_url: &str,
+        body: &Value,
+        req_gen: u64,
+    ) -> Result<ScanResponse, SyncError> {
+        if self.pair_gen() != req_gen {
+            return Err(SyncError::InvalidInput("pair changed".into()));
+        }
         let base = normalize_base_url(base_url)?;
         let url = format!("{base}/api/pair/scan");
-        let req_gen = self.pair_gen();
 
         let resp = self
             .http
@@ -444,6 +499,9 @@ impl SyncClient {
             .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(SyncError::Network("unexpected HTTP redirect".into()));
+        }
         if status == 404 {
             self.mark_pair_stale_if_gen(req_gen, false);
             return Err(SyncError::PairStale);
@@ -452,9 +510,10 @@ impl SyncClient {
             return Err(SyncError::Forbidden(status));
         }
         if status == 429 {
-            self.set_rate_limit(RATE_LIMIT_SECS);
+            let retry_secs = parse_retry_after_secs(resp.headers());
+            self.set_rate_limit_if_gen(req_gen, retry_secs);
             return Err(SyncError::RateLimited {
-                retry_after_secs: RATE_LIMIT_SECS,
+                retry_after_secs: retry_secs,
             });
         }
 
@@ -480,6 +539,12 @@ impl SyncClient {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let tel_verified = json_bool(val.get("telVerified"));
+            let station_source = val
+                .get("stationSource")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let note = val
                 .get("note")
                 .and_then(Value::as_str)
@@ -494,6 +559,8 @@ impl SyncClient {
                 web,
                 rows,
                 station,
+                tel_verified,
+                station_source,
                 note,
                 error,
                 raw: val,
@@ -563,8 +630,10 @@ impl SyncClient {
             };
         }
 
+        let req_gen = self.pair_gen();
+
         if !self.web_alive_within(WEB_ALIVE_SKIP_PING_SECS) {
-            match self.ping(&base, &pair_clean).await {
+            match self.ping_for_gen(&base, &pair_clean, req_gen).await {
                 Ok(p) if p.web => {}
                 Ok(_) => {
                     return FlushOutcome {
@@ -575,7 +644,7 @@ impl SyncClient {
                     };
                 }
                 Err(SyncError::PairStale) => {
-                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_AUTH_BACKOFF_SECS);
                     return FlushOutcome {
                         sent: 0,
                         dropped_malformed: 0,
@@ -592,7 +661,7 @@ impl SyncClient {
                     };
                 }
                 Err(SyncError::Forbidden(_)) => {
-                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_AUTH_BACKOFF_SECS);
                     return FlushOutcome {
                         sent: 0,
                         dropped_malformed: 0,
@@ -601,7 +670,7 @@ impl SyncClient {
                     };
                 }
                 Err(SyncError::InvalidInput(_)) | Err(SyncError::InvalidJson(_)) => {
-                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_AUTH_BACKOFF_SECS);
                     return FlushOutcome {
                         sent: 0,
                         dropped_malformed: 0,
@@ -610,7 +679,7 @@ impl SyncClient {
                     };
                 }
                 Err(SyncError::ServerError { .. }) | Err(SyncError::Network(_)) => {
-                    self.set_flush_backoff(FLUSH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_BACKOFF_SECS);
                     return FlushOutcome {
                         sent: 0,
                         dropped_malformed: 0,
@@ -639,7 +708,7 @@ impl SyncClient {
                 break;
             };
 
-            let mut send_res = self.send_scan(&base, &body).await;
+            let mut send_res = self.send_scan_for_gen(&base, &body, req_gen).await;
             if matches!(send_res, Err(SyncError::HttpError { status: 413, .. })) {
                 let mut stripped = body.clone();
                 let had_image = stripped
@@ -647,13 +716,18 @@ impl SyncClient {
                     .and_then(|obj| obj.remove("image"))
                     .is_some();
                 if had_image {
-                    send_res = self.send_scan(&base, &stripped).await;
+                    send_res = self.send_scan_for_gen(&base, &stripped, req_gen).await;
                 }
             }
 
             match send_res {
                 Ok(resp) => {
-                    self.lock_state().flush_backoff_until = None;
+                    {
+                        let mut st = self.lock_state();
+                        if st.pair_gen == req_gen {
+                            st.flush_backoff_until = None;
+                        }
+                    }
                     queue.pop_front();
                     sent += 1;
                     if !resp.web {
@@ -662,12 +736,12 @@ impl SyncClient {
                     }
                 }
                 Err(SyncError::PairStale) => {
-                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_AUTH_BACKOFF_SECS);
                     stop_reason = FlushStopReason::PairStale;
                     break;
                 }
                 Err(SyncError::Forbidden(_)) => {
-                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_AUTH_BACKOFF_SECS);
                     stop_reason = FlushStopReason::Forbidden;
                     break;
                 }
@@ -676,7 +750,7 @@ impl SyncClient {
                     break;
                 }
                 Err(SyncError::ServerError { .. }) | Err(SyncError::Network(_)) => {
-                    self.set_flush_backoff(FLUSH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_BACKOFF_SECS);
                     stop_reason = FlushStopReason::ServerOrNetworkError;
                     break;
                 }
@@ -686,7 +760,7 @@ impl SyncClient {
                     dropped_malformed += 1;
                 }
                 Err(SyncError::InvalidInput(_)) | Err(SyncError::InvalidJson(_)) => {
-                    self.set_flush_backoff(FLUSH_AUTH_BACKOFF_SECS);
+                    self.set_flush_backoff_if_gen(req_gen, FLUSH_AUTH_BACKOFF_SECS);
                     stop_reason = FlushStopReason::InvalidInput;
                     break;
                 }
@@ -708,7 +782,7 @@ impl SyncClient {
         trades: &[crate::gamelog::TradeEvent],
     ) -> Result<TradeResponse, SyncError> {
         let (resp, _sent, err) = self
-            .send_trades_with_progress(base_url, pair, trades)
+            .send_trades_with_progress(base_url, pair, trades, None)
             .await;
         if let Some(e) = err {
             Err(e)
@@ -722,6 +796,19 @@ impl SyncClient {
         base_url: &str,
         pair: &str,
         trades: &[crate::gamelog::TradeEvent],
+        tel: Option<Value>,
+    ) -> (TradeResponse, usize, Option<SyncError>) {
+        self.send_trades_with_progress_for_gen(base_url, pair, trades, tel, self.pair_gen())
+            .await
+    }
+
+    pub async fn send_trades_with_progress_for_gen(
+        &self,
+        base_url: &str,
+        pair: &str,
+        trades: &[crate::gamelog::TradeEvent],
+        tel: Option<Value>,
+        req_gen: u64,
     ) -> (TradeResponse, usize, Option<SyncError>) {
         let empty_resp = || TradeResponse {
             web: false,
@@ -734,6 +821,13 @@ impl SyncClient {
         if trades.is_empty() {
             return (empty_resp(), 0, None);
         }
+        if self.pair_gen() != req_gen {
+            return (
+                empty_resp(),
+                0,
+                Some(SyncError::InvalidInput("pair changed".into())),
+            );
+        }
 
         let base = match normalize_base_url(base_url) {
             Ok(b) => b,
@@ -744,17 +838,22 @@ impl SyncClient {
             Err(e) => return (empty_resp(), 0, Some(e)),
         };
         let url = format!("{base}/api/pair/trade");
-        let req_gen = self.pair_gen();
 
-        // Split trades into chunks whose serialized JSON payload stays <= 110,000 bytes
-        // (under the server's 128,000-byte trade body cap).
-        let wrapper_bytes = serde_json::to_vec(&serde_json::json!({
+        // Split trades into chunks of at most 30 entries whose serialized JSON stays <= 110,000 bytes
+        // (under the server's 30-item array cap and 128,000-byte body cap).
+        let mut wrapper_obj = serde_json::json!({
             "pair": pair_clean,
             "ver": crate::APP_VERSION,
             "trades": [],
-        }))
-        .map(|v| v.len())
-        .unwrap_or(128);
+        });
+        if let Some(ref t) = tel {
+            if let Some(obj) = wrapper_obj.as_object_mut() {
+                obj.insert("tel".to_string(), t.clone());
+            }
+        }
+        let wrapper_bytes = serde_json::to_vec(&wrapper_obj)
+            .map(|v| v.len().max(128))
+            .unwrap_or(128);
 
         let mut chunks: Vec<Vec<&crate::gamelog::TradeEvent>> = Vec::new();
         let mut cur_chunk: Vec<&crate::gamelog::TradeEvent> = Vec::new();
@@ -769,7 +868,10 @@ impl SyncClient {
             } else {
                 cur_size.saturating_add(1).saturating_add(item_len)
             };
-            if !cur_chunk.is_empty() && next_size > MAX_TRADE_PAYLOAD_BYTES {
+            if !cur_chunk.is_empty()
+                && (cur_chunk.len() >= MAX_TRADES_PER_REQUEST
+                    || next_size > MAX_TRADE_PAYLOAD_BYTES)
+            {
                 chunks.push(std::mem::take(&mut cur_chunk));
                 cur_chunk.push(trade);
                 cur_size = wrapper_bytes.saturating_add(item_len);
@@ -782,6 +884,10 @@ impl SyncClient {
             chunks.push(cur_chunk);
         }
 
+        let tel_is_live = tel
+            .as_ref()
+            .is_some_and(|t| t.get("inGame").and_then(Value::as_bool) != Some(false));
+
         let mut merged_web = false;
         let mut merged_saved = 0usize;
         let mut merged_auto_saved = 0usize;
@@ -792,11 +898,37 @@ impl SyncClient {
         let mut err: Option<SyncError> = None;
 
         for chunk in chunks {
-            let payload = serde_json::json!({
+            if self.pair_gen() != req_gen {
+                err = Some(SyncError::InvalidInput("pair changed".into()));
+                break;
+            }
+
+            let mut payload = serde_json::json!({
                 "pair": pair_clean,
                 "ver": crate::APP_VERSION,
                 "trades": chunk,
             });
+            if let Some(ref t) = tel {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let first_loc = chunk.first().map(|tr| tr.loc.trim()).unwrap_or("");
+                let any_stale = chunk.iter().any(|tr| {
+                    now_ms.saturating_sub(tr.time) > 30_000
+                        || tr.time > now_ms.saturating_add(60_000)
+                });
+                let mixed_locs = chunk
+                    .iter()
+                    .skip(1)
+                    .any(|tr| !tr.loc.trim().eq_ignore_ascii_case(first_loc));
+                // Do not attach live station telemetry to delayed or multi-station chunks.
+                let chunk_tel = if tel_is_live && (any_stale || mixed_locs) {
+                    serde_json::json!({ "inGame": false })
+                } else {
+                    t.clone()
+                };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("tel".to_string(), chunk_tel);
+                }
+            }
 
             let resp = match self
                 .http
@@ -808,27 +940,35 @@ impl SyncClient {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                    self.set_glog_backoff_if_gen(req_gen, GLOG_BACKOFF_SECS);
                     err = Some(SyncError::Network(e.without_url().to_string()));
                     break;
                 }
             };
 
             let status = resp.status().as_u16();
+            if (300..400).contains(&status) {
+                self.set_glog_backoff_if_gen(req_gen, GLOG_BACKOFF_SECS);
+                err = Some(SyncError::Network("unexpected HTTP redirect".into()));
+                break;
+            }
             if status == 404 {
                 self.mark_pair_stale_if_gen(req_gen, false);
                 err = Some(SyncError::PairStale);
                 break;
             }
             if status == 429 {
-                let until = Instant::now() + Duration::from_secs(RATE_LIMIT_SECS);
+                let retry_secs = parse_retry_after_secs(resp.headers());
+                let until = Instant::now() + Duration::from_secs(retry_secs);
                 {
                     let mut st = self.lock_state();
-                    st.rate_limit_until = Some(until);
-                    st.glog_backoff_until = Some(until);
+                    if st.pair_gen == req_gen {
+                        st.rate_limit_until = Some(until);
+                        st.glog_backoff_until = Some(until);
+                    }
                 }
                 err = Some(SyncError::RateLimited {
-                    retry_after_secs: RATE_LIMIT_SECS,
+                    retry_after_secs: retry_secs,
                 });
                 break;
             }
@@ -840,7 +980,7 @@ impl SyncClient {
             let body_text = match read_bounded_text(resp, MAX_API_BODY_BYTES).await {
                 Ok(t) => t,
                 Err(e) => {
-                    self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                    self.set_glog_backoff_if_gen(req_gen, GLOG_BACKOFF_SECS);
                     err = Some(e);
                     break;
                 }
@@ -848,7 +988,7 @@ impl SyncClient {
             let parsed_opt = parse_json_opt(&body_text);
 
             if status >= 500 {
-                self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                self.set_glog_backoff_if_gen(req_gen, GLOG_BACKOFF_SECS);
                 err = Some(SyncError::ServerError {
                     status,
                     message: extract_error_message(parsed_opt.as_ref(), status),
@@ -864,7 +1004,7 @@ impl SyncClient {
             }
 
             let Some(val) = parsed_opt.filter(Value::is_object) else {
-                self.set_glog_backoff(GLOG_BACKOFF_SECS);
+                self.set_glog_backoff_if_gen(req_gen, GLOG_BACKOFF_SECS);
                 err = Some(SyncError::InvalidJson(
                     "trade response was not a JSON object".into(),
                 ));
@@ -873,8 +1013,8 @@ impl SyncClient {
             let web = json_bool(val.get("web"));
             {
                 let mut st = self.lock_state();
-                st.glog_backoff_until = None;
                 if st.pair_gen == req_gen {
+                    st.glog_backoff_until = None;
                     st.pair_stale = false;
                     st.last_web_true = if web { Some(Instant::now()) } else { None };
                 }
@@ -953,10 +1093,22 @@ impl SyncClient {
     }
 
     pub async fn get_overlay(&self, base_url: &str, pair: &str) -> Result<Value, SyncError> {
+        self.get_overlay_for_gen(base_url, pair, self.pair_gen())
+            .await
+    }
+
+    pub async fn get_overlay_for_gen(
+        &self,
+        base_url: &str,
+        pair: &str,
+        req_gen: u64,
+    ) -> Result<Value, SyncError> {
+        if self.pair_gen() != req_gen {
+            return Err(SyncError::InvalidInput("pair changed".into()));
+        }
         let base = normalize_base_url(base_url)?;
         let pair_seg = validate_pair_path_segment(pair)?;
         let url = format!("{base}/api/pair/{pair_seg}/overlay");
-        let req_gen = self.pair_gen();
 
         let resp = self
             .http
@@ -968,6 +1120,9 @@ impl SyncClient {
             .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(SyncError::Network("unexpected HTTP redirect".into()));
+        }
         if status == 404 {
             self.mark_pair_stale_if_gen(req_gen, true);
             return Err(SyncError::PairStale);
@@ -992,9 +1147,10 @@ impl SyncClient {
             return Err(SyncError::Forbidden(401));
         }
         if status == 429 {
-            self.set_rate_limit(RATE_LIMIT_SECS);
+            let retry_secs = parse_retry_after_secs(resp.headers());
+            self.set_rate_limit_if_gen(req_gen, retry_secs);
             return Err(SyncError::RateLimited {
-                retry_after_secs: RATE_LIMIT_SECS,
+                retry_after_secs: retry_secs,
             });
         }
 
@@ -1003,7 +1159,10 @@ impl SyncClient {
 
         if (200..300).contains(&status) {
             let val = parsed_opt
-                .ok_or_else(|| SyncError::InvalidJson("overlay response was not JSON".into()))?;
+                .filter(Value::is_object)
+                .ok_or_else(|| {
+                    SyncError::InvalidJson("overlay response was not a JSON object".into())
+                })?;
             let web = json_bool(val.get("web"));
             {
                 let mut st = self.lock_state();
@@ -1036,18 +1195,39 @@ impl SyncClient {
         pair: &str,
         cmd: &str,
         id: Option<&str>,
+        from_step: Option<usize>,
     ) -> Result<Value, SyncError> {
+        self.post_overlay_cmd_for_gen(base_url, pair, cmd, id, from_step, self.pair_gen())
+            .await
+    }
+
+    pub async fn post_overlay_cmd_for_gen(
+        &self,
+        base_url: &str,
+        pair: &str,
+        cmd: &str,
+        id: Option<&str>,
+        from_step: Option<usize>,
+        req_gen: u64,
+    ) -> Result<Value, SyncError> {
+        if self.pair_gen() != req_gen {
+            return Err(SyncError::InvalidInput("pair changed".into()));
+        }
         let base = normalize_base_url(base_url)?;
         let pair_seg = validate_pair_path_segment(pair)?;
         if cmd.trim().is_empty() {
             return Err(SyncError::InvalidInput("empty overlay cmd".into()));
         }
         let url = format!("{base}/api/pair/{pair_seg}/overlay");
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "cmd": cmd,
             "id": id,
         });
-        let req_gen = self.pair_gen();
+        if let Some(step) = from_step {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("fromStep".to_string(), Value::from(step));
+            }
+        }
 
         let resp = self
             .http
@@ -1060,13 +1240,17 @@ impl SyncClient {
             .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(SyncError::Network("unexpected HTTP redirect".into()));
+        }
         if status == 401 || status == 403 {
             return Err(SyncError::Forbidden(status));
         }
         if status == 429 {
-            self.set_rate_limit(RATE_LIMIT_SECS);
+            let retry_secs = parse_retry_after_secs(resp.headers());
+            self.set_rate_limit_if_gen(req_gen, retry_secs);
             return Err(SyncError::RateLimited {
-                retry_after_secs: RATE_LIMIT_SECS,
+                retry_after_secs: retry_secs,
             });
         }
         if status == 404 {
@@ -1103,8 +1287,8 @@ impl SyncClient {
         let parsed_opt = parse_json_opt(&body_text);
 
         if (200..300).contains(&status) {
-            let val = parsed_opt.ok_or_else(|| {
-                SyncError::InvalidJson("overlay command response was not JSON".into())
+            let val = parsed_opt.filter(Value::is_object).ok_or_else(|| {
+                SyncError::InvalidJson("overlay command response was not a JSON object".into())
             })?;
             let web = json_bool(val.get("web"));
             {
@@ -1137,10 +1321,23 @@ impl SyncClient {
         pair: &str,
         payload: &Value,
     ) -> Result<bool, SyncError> {
+        self.post_telemetry_for_gen(base_url, pair, payload, self.pair_gen())
+            .await
+    }
+
+    pub async fn post_telemetry_for_gen(
+        &self,
+        base_url: &str,
+        pair: &str,
+        payload: &Value,
+        req_gen: u64,
+    ) -> Result<bool, SyncError> {
+        if self.pair_gen() != req_gen {
+            return Err(SyncError::InvalidInput("pair changed".into()));
+        }
         let base = normalize_base_url(base_url)?;
         let pair_seg = validate_pair_path_segment(pair)?;
         let url = format!("{base}/api/pair/{pair_seg}/telemetry");
-        let req_gen = self.pair_gen();
 
         let mut body = payload.clone();
         if let Some(obj) = body.as_object_mut() {
@@ -1158,6 +1355,9 @@ impl SyncClient {
             .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(SyncError::Network("unexpected HTTP redirect".into()));
+        }
         if status == 404 {
             self.mark_pair_stale_if_gen(req_gen, false);
             return Err(SyncError::PairStale);
@@ -1166,9 +1366,10 @@ impl SyncClient {
             return Err(SyncError::Forbidden(status));
         }
         if status == 429 {
-            self.set_rate_limit(RATE_LIMIT_SECS);
+            let retry_secs = parse_retry_after_secs(resp.headers());
+            self.set_rate_limit_if_gen(req_gen, retry_secs);
             return Err(SyncError::RateLimited {
-                retry_after_secs: RATE_LIMIT_SECS,
+                retry_after_secs: retry_secs,
             });
         }
 
@@ -1176,10 +1377,10 @@ impl SyncClient {
         let parsed_opt = parse_json_opt(&body_text);
 
         if (200..300).contains(&status) {
-            let web = parsed_opt
-                .as_ref()
-                .map(|v| json_bool(v.get("web")))
-                .unwrap_or(false);
+            let val = parsed_opt.filter(Value::is_object).ok_or_else(|| {
+                SyncError::InvalidJson("telemetry response was not a JSON object".into())
+            })?;
+            let web = json_bool(val.get("web"));
             {
                 let mut st = self.lock_state();
                 if st.pair_gen == req_gen {
@@ -1217,10 +1418,14 @@ impl SyncClient {
             .map_err(|e| SyncError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(SyncError::Network("unexpected HTTP redirect".into()));
+        }
         if status == 429 {
-            self.set_rate_limit(RATE_LIMIT_SECS);
+            let retry_secs = parse_retry_after_secs(resp.headers());
+            self.set_rate_limit(retry_secs);
             return Err(SyncError::RateLimited {
-                retry_after_secs: RATE_LIMIT_SECS,
+                retry_after_secs: retry_secs,
             });
         }
 
@@ -1241,8 +1446,14 @@ impl SyncClient {
             };
         }
 
-        serde_json::from_str::<Value>(&body_text)
-            .map_err(|e| SyncError::InvalidJson(format!("/api/data JSON error: {e}")))
+        let val = serde_json::from_str::<Value>(&body_text)
+            .map_err(|e| SyncError::InvalidJson(format!("/api/data JSON error: {e}")))?;
+        if !val.is_object() {
+            return Err(SyncError::InvalidJson(
+                "/api/data response was not a JSON object".into(),
+            ));
+        }
+        Ok(val)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SyncState> {
@@ -1253,16 +1464,38 @@ impl SyncClient {
         self.lock_state().rate_limit_until = Some(Instant::now() + Duration::from_secs(secs));
     }
 
+    fn set_rate_limit_if_gen(&self, expected_gen: u64, secs: u64) {
+        let mut st = self.lock_state();
+        if st.pair_gen == expected_gen {
+            st.rate_limit_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
+    }
+
     pub fn set_flush_backoff(&self, secs: u64) {
         self.lock_state().flush_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn set_flush_backoff_if_gen(&self, expected_gen: u64, secs: u64) {
+        let mut st = self.lock_state();
+        if st.pair_gen == expected_gen {
+            st.flush_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
     }
 
     pub fn clear_flush_backoff(&self) {
         self.lock_state().flush_backoff_until = None;
     }
 
+    #[cfg(test)]
     fn set_glog_backoff(&self, secs: u64) {
         self.lock_state().glog_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn set_glog_backoff_if_gen(&self, expected_gen: u64, secs: u64) {
+        let mut st = self.lock_state();
+        if st.pair_gen == expected_gen {
+            st.glog_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
     }
 }
 
@@ -1275,6 +1508,15 @@ fn is_deadline_active(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.map(|d| now < d).unwrap_or(false)
 }
 
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| secs.clamp(5, 600))
+        .unwrap_or(RATE_LIMIT_SECS)
+}
+
 fn normalize_base_url(raw: &str) -> Result<String, SyncError> {
     let trimmed = raw.trim().trim_end_matches('/');
     let lower = trimmed.to_ascii_lowercase();
@@ -1283,8 +1525,47 @@ fn normalize_base_url(raw: &str) -> Result<String, SyncError> {
             "base_url must start with http:// or https://".into(),
         ));
     }
-    reqwest::Url::parse(trimmed)
+    if trimmed.contains('@') {
+        return Err(SyncError::InvalidInput(
+            "base_url must not contain userinfo".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
         .map_err(|_| SyncError::InvalidInput("base_url is not a valid URL".into()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SyncError::InvalidInput(
+            "base_url must not contain credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(SyncError::InvalidInput(
+            "base_url must not contain query or fragment".into(),
+        ));
+    }
+    let Some(host_str) = parsed.host_str() else {
+        return Err(SyncError::InvalidInput("base_url is missing host".into()));
+    };
+    if parsed.scheme() == "http" {
+        let is_loopback = match parsed.domain() {
+            Some(d) => d.eq_ignore_ascii_case("localhost"),
+            None => {
+                if let Ok(ip) = host_str.parse::<std::net::Ipv4Addr>() {
+                    ip == std::net::Ipv4Addr::LOCALHOST
+                } else if let Some(inner) =
+                    host_str.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                {
+                    inner.parse::<std::net::Ipv6Addr>() == Ok(std::net::Ipv6Addr::LOCALHOST)
+                } else {
+                    false
+                }
+            }
+        };
+        if !is_loopback {
+            return Err(SyncError::InvalidInput(
+                "plaintext http:// is only allowed for loopback hosts".into(),
+            ));
+        }
+    }
     Ok(trimmed.to_string())
 }
 
@@ -1722,7 +2003,7 @@ mod tests {
         assert!(client.is_ovl_allowed());
 
         let cmd = client
-            .post_overlay_cmd(&base, "ABCD23456789", "next", Some("r1"))
+            .post_overlay_cmd(&base, "ABCD23456789", "next", Some("r1"), Some(2))
             .await
             .expect("cmd");
         assert_eq!(cmd["ok"], true);
@@ -1790,6 +2071,8 @@ mod tests {
             price: 6100.0,
             qty: 10.0,
             time: 1_700_000_000_000,
+            loc_stale: false,
+            tel: None,
         }];
 
         // 200 OK
@@ -1896,6 +2179,8 @@ mod tests {
                 price: 6100.0,
                 qty: 10.0,
                 time: 1_700_000_000_000,
+                loc_stale: false,
+                tel: None,
             },
             crate::gamelog::TradeEvent {
                 kind: "sell".to_string(),
@@ -1906,6 +2191,8 @@ mod tests {
                 price: 2900.0,
                 qty: 5.0,
                 time: 1_700_000_000_500,
+                loc_stale: false,
+                tel: None,
             },
         ];
 
@@ -1948,7 +2235,7 @@ mod tests {
 
         let client = SyncClient::new_direct();
         let err = client
-            .post_overlay_cmd(&base_route, "ABCD23456789", "pick", Some("pin-99"))
+            .post_overlay_cmd(&base_route, "ABCD23456789", "pick", Some("pin-99"), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1968,7 +2255,7 @@ mod tests {
         })
         .await;
         let err_pair = client
-            .post_overlay_cmd(&base_pair, "ABCD23456789", "pick", Some("pin-99"))
+            .post_overlay_cmd(&base_pair, "ABCD23456789", "pick", Some("pin-99"), None)
             .await
             .unwrap_err();
         assert!(matches!(err_pair, SyncError::PairStale));
@@ -1977,7 +2264,7 @@ mod tests {
         // Non-`pick` 404 still marks pair_stale even if body says "route".
         let client2 = SyncClient::new_direct();
         let err_next = client2
-            .post_overlay_cmd(&base_route, "ABCD23456789", "next", None)
+            .post_overlay_cmd(&base_route, "ABCD23456789", "next", None, Some(1))
             .await
             .unwrap_err();
         assert!(matches!(err_next, SyncError::PairStale));
@@ -1998,7 +2285,7 @@ mod tests {
         assert!(!err_ovl.to_string().contains(secret_pair), "overlay error leaked pair: {err_ovl}");
 
         let err_cmd = client
-            .post_overlay_cmd(&dead_base, secret_pair, "next", None)
+            .post_overlay_cmd(&dead_base, secret_pair, "next", None, None)
             .await
             .unwrap_err();
         assert!(!err_cmd.to_string().contains(secret_pair), "cmd error leaked pair: {err_cmd}");
@@ -2077,6 +2364,8 @@ mod tests {
                 price: 5000.0 + i as f64,
                 qty: 10.0,
                 time: 1_700_000_000_000 + i,
+                loc_stale: false,
+                tel: None,
             })
             .collect();
 
@@ -2195,6 +2484,8 @@ mod tests {
             price: 6100.0,
             qty: 10.0,
             time: 1_700_000_000_000,
+            loc_stale: false,
+            tel: None,
         }];
 
         for base in [&base_html, &base_arr] {
@@ -2215,6 +2506,26 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, SyncError::InvalidJson(_)));
             assert!(client.is_glog_backed_off());
+            assert!(matches!(
+                client.get_overlay(base, "ABCD23456789").await,
+                Err(SyncError::InvalidJson(_))
+            ));
+            assert!(matches!(
+                client
+                    .post_overlay_cmd(base, "ABCD23456789", "next", None, None)
+                    .await,
+                Err(SyncError::InvalidJson(_))
+            ));
+            assert!(matches!(
+                client
+                    .post_telemetry(base, "ABCD23456789", &serde_json::json!({"ship": "C2"}))
+                    .await,
+                Err(SyncError::InvalidJson(_))
+            ));
+            assert!(matches!(
+                client.fetch_auto_load_data(base).await,
+                Err(SyncError::InvalidJson(_))
+            ));
         }
 
         // flush_pending must NOT delete queued scans on HTML 200!
@@ -2329,11 +2640,13 @@ mod tests {
                 price: 5000.0 + i as f64,
                 qty: 10.0,
                 time: 1_700_000_000_000 + i,
+                loc_stale: false,
+                tel: None,
             })
             .collect();
 
         let (resp, sent_trades, err) = client
-            .send_trades_with_progress(&base, "ABCD23456789", &trades)
+            .send_trades_with_progress(&base, "ABCD23456789", &trades, None)
             .await;
         assert!(sent_trades > 0 && sent_trades < trades.len());
         assert_eq!(resp.saved, sent_trades);
@@ -2341,5 +2654,447 @@ mod tests {
         assert_eq!(resp.review_queued, Some(0));
         assert!(matches!(err, Some(SyncError::ServerError { status: 503, .. })));
         assert!(client.is_glog_backed_off());
+    }
+
+    #[tokio::test]
+    async fn scan_response_parses_tel_verified_and_station_source_with_legacy_defaults() {
+        let (base_new, _) = spawn_mock_server(|_, path, _| {
+            assert_eq!(path, "/api/pair/scan");
+            MockReply {
+                status: 200,
+                body: r#"{"web":true,"rows":12,"station":"Area18","telVerified":true,"stationSource":"telemetry"}"#.to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+        let client = SyncClient::new_direct();
+        let resp = client
+            .send_scan(&base_new, &serde_json::json!({"pair":"ABCD23456789"}))
+            .await
+            .expect("scan ok");
+        assert!(resp.tel_verified);
+        assert_eq!(resp.station_source, "telemetry");
+
+        // Older servers omitting telVerified / stationSource default cleanly.
+        let (base_old, _) = spawn_mock_server(|_, _, _| MockReply {
+            status: 200,
+            body: r#"{"web":true,"rows":5,"station":"Lorville"}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let resp_old = client
+            .send_scan(&base_old, &serde_json::json!({"pair":"ABCD23456789"}))
+            .await
+            .expect("legacy scan ok");
+        assert!(!resp_old.tel_verified);
+        assert_eq!(resp_old.station_source, "");
+    }
+
+    #[tokio::test]
+    async fn send_trades_enforces_30_trade_array_cap_and_attaches_live_tel() {
+        let chunk_lens = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let chunk_lens_cl = Arc::clone(&chunk_lens);
+        let saw_tel = Arc::new(AtomicUsize::new(0));
+        let saw_tel_cl = Arc::clone(&saw_tel);
+
+        let (base, hits) = spawn_mock_server(move |_, path, raw| {
+            assert_eq!(path, "/api/pair/trade");
+            let body = raw.split_once("\r\n\r\n\n").map(|(_, b)| b).unwrap_or("");
+            let parsed: Value = serde_json::from_str(body).expect("valid trade json");
+            let n = parsed["trades"].as_array().map(Vec::len).unwrap_or(0);
+            chunk_lens_cl.lock().unwrap().push(n);
+            if parsed["tel"]["loc"] == "Everus Harbor" && parsed["tel"]["inGame"] == true {
+                saw_tel_cl.fetch_add(1, Ordering::SeqCst);
+            }
+            MockReply {
+                status: 200,
+                body: serde_json::json!({"web": true, "saved": n}).to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        // 65 tiny fresh trades (< 15 KB total) must still split into [30, 30, 5] requests with live tel.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let trades: Vec<crate::gamelog::TradeEvent> = (0..65)
+            .map(|i| crate::gamelog::TradeEvent {
+                kind: "sell".to_string(),
+                loc: "Everus".to_string(),
+                shop: "Admin".to_string(),
+                guid: "11111111-2222-3333-4444-555555555555".to_string(),
+                inv: Vec::new(),
+                price: 100.0,
+                qty: 1.0,
+                time: now_ms - 1_000 + i,
+                loc_stale: false,
+                tel: None,
+            })
+            .collect();
+
+        let tel = serde_json::json!({
+            "loc": "Everus Harbor",
+            "locPath": ["Stanton System", "Hurston", "Everus Harbor"],
+            "system": "Stanton",
+            "inGame": true
+        });
+        let client = SyncClient::new_direct();
+        let (resp, sent, err) = client
+            .send_trades_with_progress(&base, "ABCD23456789", &trades, Some(tel))
+            .await;
+        assert!(err.is_none());
+        assert_eq!(sent, 65);
+        assert_eq!(resp.saved, 65);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(*chunk_lens.lock().unwrap(), vec![30, 30, 5]);
+        assert_eq!(saw_tel.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn post_overlay_cmd_sends_from_step_only_when_present() {
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let bodies_cl = Arc::clone(&bodies);
+        let (base, _) = spawn_mock_server(move |_, _, raw| {
+            let body = raw.split_once("\r\n\r\n\n").map(|(_, b)| b).unwrap_or("");
+            let parsed: Value = serde_json::from_str(body).expect("valid overlay cmd json");
+            bodies_cl.lock().unwrap().push(parsed);
+            MockReply {
+                status: 200,
+                body: r#"{"ok":true,"web":true}"#.to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        client
+            .post_overlay_cmd(&base, "ABCD23456789", "next", None, Some(3))
+            .await
+            .expect("next with fromStep");
+        client
+            .post_overlay_cmd(&base, "ABCD23456789", "prev", None, Some(0))
+            .await
+            .expect("prev with fromStep");
+        client
+            .post_overlay_cmd(&base, "ABCD23456789", "pick", Some("r1"), None)
+            .await
+            .expect("pick without fromStep");
+
+        let logged = bodies.lock().unwrap();
+        assert_eq!(logged.len(), 3);
+        assert_eq!(logged[0]["cmd"], "next");
+        assert_eq!(logged[0]["fromStep"], 3);
+        assert_eq!(logged[1]["cmd"], "prev");
+        assert_eq!(logged[1]["fromStep"], 0);
+        assert_eq!(logged[2]["cmd"], "pick");
+        assert!(logged[2].get("fromStep").is_none());
+    }
+
+    async fn spawn_raw_http_server(raw_response: String) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cl = Arc::clone(&count);
+        let resp_shared = Arc::new(raw_response);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = Arc::clone(&count_cl);
+                let r = Arc::clone(&resp_shared);
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 2048];
+                    let _ = sock.read(&mut tmp).await;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock.write_all(r.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    #[test]
+    fn normalize_base_url_and_retry_after_hardening() {
+        assert_eq!(
+            normalize_base_url("https://sccargodeck.com/").unwrap(),
+            "https://sccargodeck.com"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:8080/").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_base_url("http://[::1]:8080").unwrap(),
+            "http://[::1]:8080"
+        );
+
+        for bad in [
+            "http://sccargodeck.com",
+            "http://192.168.1.5:8080",
+            "http://127.0.0.2:8080",
+            "http://localhost.evil.com",
+            "https://user:pass@sccargodeck.com",
+            "https://@sccargodeck.com",
+            "http://127.0.0.1@evil.com",
+            "https://sccargodeck.com?foo=bar",
+            "https://sccargodeck.com#frag",
+            "ftp://127.0.0.1",
+        ] {
+            assert!(
+                matches!(normalize_base_url(bad), Err(SyncError::InvalidInput(_))),
+                "expected InvalidInput for {bad}"
+            );
+        }
+
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after_secs(&hdrs), RATE_LIMIT_SECS);
+        hdrs.insert(reqwest::header::RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&hdrs), 5);
+        hdrs.insert(reqwest::header::RETRY_AFTER, "120".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&hdrs), 120);
+        hdrs.insert(reqwest::header::RETRY_AFTER, "9999".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&hdrs), 600);
+        hdrs.insert(reqwest::header::RETRY_AFTER, "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&hdrs), RATE_LIMIT_SECS);
+    }
+
+    #[tokio::test]
+    async fn redirects_return_network_error_and_retry_after_is_honored() {
+        let (base_redir, _) = spawn_raw_http_server(
+            "HTTP/1.1 302 Found\r\nLocation: https://captive.example/login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+
+        let client = SyncClient::new_direct();
+        assert!(matches!(
+            client.ping(&base_redir, "ABCD23456789").await,
+            Err(SyncError::Network(ref m)) if m.contains("redirect")
+        ));
+        assert!(matches!(
+            client
+                .send_scan(&base_redir, &serde_json::json!({"pair": "ABCD23456789"}))
+                .await,
+            Err(SyncError::Network(ref m)) if m.contains("redirect")
+        ));
+        let redir_trade = vec![crate::gamelog::TradeEvent {
+            kind: "sell".to_string(),
+            loc: "Everus".to_string(),
+            shop: "Admin".to_string(),
+            guid: "11111111-2222-3333-4444-555555555555".to_string(),
+            inv: Vec::new(),
+            price: 100.0,
+            qty: 1.0,
+            time: chrono::Utc::now().timestamp_millis(),
+            loc_stale: false,
+            tel: None,
+        }];
+        assert!(matches!(
+            client.send_trades(&base_redir, "ABCD23456789", &redir_trade).await,
+            Err(SyncError::Network(ref m)) if m.contains("redirect")
+        ));
+        assert!(client.is_glog_backed_off());
+        assert!(matches!(
+            client.get_overlay(&base_redir, "ABCD23456789").await,
+            Err(SyncError::Network(ref m)) if m.contains("redirect")
+        ));
+        assert!(matches!(
+            client
+                .post_overlay_cmd(&base_redir, "ABCD23456789", "next", None, None)
+                .await,
+            Err(SyncError::Network(ref m)) if m.contains("redirect")
+        ));
+        assert!(matches!(
+            client
+                .post_telemetry(&base_redir, "ABCD23456789", &serde_json::json!({"ship": "C2"}))
+                .await,
+            Err(SyncError::Network(ref m)) if m.contains("redirect")
+        ));
+        assert!(matches!(
+            client.fetch_auto_load_data(&base_redir).await,
+            Err(SyncError::Network(ref m)) if m.contains("redirect")
+        ));
+
+        // flush_pending must preserve queued scans on 302 redirect (never drop as 4xx).
+        let dir = std::env::temp_dir().join(format!(
+            "cd_sync_redir_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut q = PendingQueue::load_from(dir.join("pending.json"));
+        q.enqueue(serde_json::json!({"pair": "ABCD23456789", "seq": 1}));
+        client.note_web_alive(true);
+        let out = client.flush_pending(&base_redir, "ABCD23456789", &mut q).await;
+        assert_eq!(out.remaining, 1);
+        assert_eq!(out.dropped_malformed, 0);
+        assert_eq!(out.stop_reason, FlushStopReason::ServerOrNetworkError);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Numeric Retry-After header on 429 overrides default 60s.
+        let (base_429, _) = spawn_raw_http_server(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        )
+        .await;
+        let c429 = SyncClient::new_direct();
+        let err = c429.ping(&base_429, "ABCD23456789").await.unwrap_err();
+        assert_eq!(err, SyncError::RateLimited { retry_after_secs: 120 });
+    }
+
+    #[tokio::test]
+    async fn for_gen_methods_abort_early_when_pair_gen_changed() {
+        let (base, hits) = spawn_mock_server(|_, _, _| MockReply {
+            status: 200,
+            body: r#"{"web":true}"#.to_string(),
+            delay_ms: 0,
+        })
+        .await;
+
+        let client = SyncClient::new_direct();
+        let old_gen = client.pair_gen();
+        client.clear_pair_stale();
+        assert_ne!(client.pair_gen(), old_gen);
+
+        assert!(matches!(
+            client.ping_for_gen(&base, "ABCD23456789", old_gen).await,
+            Err(SyncError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client
+                .send_scan_for_gen(&base, &serde_json::json!({"pair": "ABCD23456789"}), old_gen)
+                .await,
+            Err(SyncError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.get_overlay_for_gen(&base, "ABCD23456789", old_gen).await,
+            Err(SyncError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client
+                .post_overlay_cmd_for_gen(&base, "ABCD23456789", "next", None, None, old_gen)
+                .await,
+            Err(SyncError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client
+                .post_telemetry_for_gen(
+                    &base,
+                    "ABCD23456789",
+                    &serde_json::json!({"ship": "C2"}),
+                    old_gen
+                )
+                .await,
+            Err(SyncError::InvalidInput(_))
+        ));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let sample = vec![crate::gamelog::TradeEvent {
+            kind: "sell".to_string(),
+            loc: "Everus".to_string(),
+            shop: "Admin".to_string(),
+            guid: "11111111-2222-3333-4444-555555555555".to_string(),
+            inv: Vec::new(),
+            price: 100.0,
+            qty: 1.0,
+            time: now_ms,
+            loc_stale: false,
+            tel: None,
+        }];
+        let (_resp, sent, err) = client
+            .send_trades_with_progress_for_gen(&base, "ABCD23456789", &sample, None, old_gen)
+            .await;
+        assert_eq!(sent, 0);
+        assert!(matches!(err, Some(SyncError::InvalidInput(_))));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn send_trades_downgrades_live_tel_for_stale_or_mixed_loc_chunks() {
+        let seen_tels = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_cl = Arc::clone(&seen_tels);
+        let (base, _) = spawn_mock_server(move |_, path, raw| {
+            assert_eq!(path, "/api/pair/trade");
+            let body = raw.split_once("\r\n\r\n\n").map(|(_, b)| b).unwrap_or("");
+            let parsed: Value = serde_json::from_str(body).expect("valid trade json");
+            seen_cl.lock().unwrap().push(parsed["tel"].clone());
+            MockReply {
+                status: 200,
+                body: r#"{"web":true,"saved":2}"#.to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let live_tel = serde_json::json!({
+            "loc": "Everus Harbor",
+            "system": "Stanton",
+            "inGame": true
+        });
+        let mk_trade = |loc: &str, time: i64| crate::gamelog::TradeEvent {
+            kind: "sell".to_string(),
+            loc: loc.to_string(),
+            shop: "Admin".to_string(),
+            guid: "11111111-2222-3333-4444-555555555555".to_string(),
+            inv: Vec::new(),
+            price: 100.0,
+            qty: 1.0,
+            time,
+            loc_stale: false,
+            tel: None,
+        };
+
+        let client = SyncClient::new_direct();
+
+        // 1. Stale trade (> 30s old) overrides live tel with { inGame: false }.
+        let stale_batch = vec![mk_trade("Everus", now_ms - 45_000)];
+        let (_, _, e1) = client
+            .send_trades_with_progress(&base, "ABCD23456789", &stale_batch, Some(live_tel.clone()))
+            .await;
+        assert!(e1.is_none());
+
+        // 2. Far-future trade (> 60s ahead) overrides live tel with { inGame: false }.
+        let future_batch = vec![mk_trade("Everus", now_ms + 90_000)];
+        let (_, _, e2) = client
+            .send_trades_with_progress(
+                &base,
+                "ABCD23456789",
+                &future_batch,
+                Some(live_tel.clone()),
+            )
+            .await;
+        assert!(e2.is_none());
+
+        // 3. Mixed locations in the same chunk override live tel with { inGame: false }.
+        let mixed_batch = vec![
+            mk_trade("Everus", now_ms - 1_000),
+            mk_trade("Lorville", now_ms - 500),
+        ];
+        let (_, _, e3) = client
+            .send_trades_with_progress(&base, "ABCD23456789", &mixed_batch, Some(live_tel.clone()))
+            .await;
+        assert!(e3.is_none());
+
+        // 4. Fresh trades at the same location preserve live tel.
+        let fresh_batch = vec![
+            mk_trade("Everus", now_ms - 2_000),
+            mk_trade("everus", now_ms - 1_000),
+        ];
+        let (_, _, e4) = client
+            .send_trades_with_progress(&base, "ABCD23456789", &fresh_batch, Some(live_tel.clone()))
+            .await;
+        assert!(e4.is_none());
+
+        let logged = seen_tels.lock().unwrap();
+        assert_eq!(logged.len(), 4);
+        assert_eq!(logged[0], serde_json::json!({ "inGame": false }));
+        assert_eq!(logged[1], serde_json::json!({ "inGame": false }));
+        assert_eq!(logged[2], serde_json::json!({ "inGame": false }));
+        assert_eq!(logged[3], live_tel);
     }
 }

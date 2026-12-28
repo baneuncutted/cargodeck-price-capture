@@ -6193,22 +6193,40 @@ fn crop_image_to_monitor(
     Some(image::imageops::crop_imm(img, cx, cy, cw, ch).to_image())
 }
 
-fn select_capture_monitor(screen: &str, mons: &[MonitorInfo]) -> Option<MonitorInfo> {
-    if mons.len() <= 1 || screen == "all" {
+fn select_capture_monitor_with(
+    screen: &str,
+    mons: &[MonitorInfo],
+    get_sc_mon: impl FnOnce() -> Option<String>,
+    get_cursor: impl FnOnce() -> Option<(i32, i32)>,
+) -> Option<MonitorInfo> {
+    let trimmed = screen.trim();
+    if mons.len() <= 1 || trimmed.eq_ignore_ascii_case("all") {
         return None;
     }
-    if screen != "auto" && !screen.trim().is_empty() {
-        return mons
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+        if let Some(m) = mons
             .iter()
-            .find(|m| m.name == screen || m.id == screen)
-            .cloned();
-    }
-    if let Some(sc_mon) = star_citizen_monitor() {
-        if let Some(m) = mons.iter().find(|m| m.name == sc_mon || m.id == sc_mon) {
+            .find(|m| {
+                m.id.eq_ignore_ascii_case(trimmed) || m.name.eq_ignore_ascii_case(trimmed)
+            })
+            .or_else(|| trimmed.parse::<usize>().ok().and_then(|i| mons.get(i)))
+        {
             return Some(m.clone());
         }
+        // Configured monitor missing or disconnected: fall through to auto selection.
     }
-    if let Some((cx, cy)) = cursor_position() {
+    if let Some(sc_mon) = get_sc_mon() {
+        let sc = sc_mon.trim();
+        if !sc.is_empty() {
+            if let Some(m) = mons
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(sc) || m.name.eq_ignore_ascii_case(sc))
+            {
+                return Some(m.clone());
+            }
+        }
+    }
+    if let Some((cx, cy)) = get_cursor() {
         if let Some(m) = mons.iter().find(|m| {
             let (lw, lh) = monitor_logical_size(m);
             let w_i = lw.round().max(1.0) as i32;
@@ -6219,6 +6237,10 @@ fn select_capture_monitor(screen: &str, mons: &[MonitorInfo]) -> Option<MonitorI
         }
     }
     mons.iter().find(|m| m.primary).or_else(|| mons.first()).cloned()
+}
+
+fn select_capture_monitor(screen: &str, mons: &[MonitorInfo]) -> Option<MonitorInfo> {
+    select_capture_monitor_with(screen, mons, star_citizen_monitor, cursor_position)
 }
 
 pub fn capture_screen(method: &str, screen: &str) -> Result<CaptureResult, String> {
@@ -6429,15 +6451,23 @@ fn x11_window_string_prop(conn: &RustConnection, win: u32, atom: u32) -> String 
 }
 
 pub fn is_star_citizen_foreground() -> bool {
-    // 1. Hyprland active window check.
+    // 1. Hyprland active window check: prefer direct Unix socket IPC over spawning hyprctl.
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
         .map(|v| !v.is_empty())
         .unwrap_or(false)
-        && which_in_path("hyprctl").is_some()
     {
-        if let Some(raw) =
-            run_cmd_capture_timeout("hyprctl", &["activewindow", "-j"], Duration::from_millis(450))
-        {
+        let active_raw = hyprland_ipc_request("j/activewindow", Duration::from_millis(200))
+            .map(String::into_bytes)
+            .or_else(|| {
+                which_in_path("hyprctl").and_then(|_| {
+                    run_cmd_capture_timeout(
+                        "hyprctl",
+                        &["activewindow", "-j"],
+                        Duration::from_millis(450),
+                    )
+                })
+            });
+        if let Some(raw) = active_raw {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
                 let cls = format!(
                     "{} {}",
@@ -6483,9 +6513,9 @@ pub fn is_star_citizen_foreground() -> bool {
                                 if is_star_citizen_window(&wm_class, &wm_name) {
                                     return true;
                                 }
-                                if !has_wayland {
-                                    return false;
-                                }
+                            }
+                            if !has_wayland {
+                                return false;
                             }
                         }
                     }
@@ -6994,6 +7024,93 @@ pub fn open_url(url: &str) {
     if which_in_path("xdg-open").is_some() {
         spawn_detached("xdg-open", &[trimmed]);
     }
+}
+
+fn run_clipboard_tool(
+    bin: &str,
+    args: &[&str],
+    text: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    if which_in_path(bin).is_none() {
+        return Err(format!("{bin} not found"));
+    }
+    // Redirect stdout/stderr to null because wl-copy and xclip fork background selection holders.
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{bin} spawn failed: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(text.as_bytes()).and_then(|()| stdin.flush()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{bin} write failed: {e}"));
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("{bin} exited with {status}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{bin} timed out"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{bin} wait failed: {e}"));
+            }
+        }
+    }
+}
+
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    let has_wayland = std::env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let has_x11 = std::env::var("DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+
+    let mut tools: Vec<(&str, &[&str])> = Vec::with_capacity(3);
+    if has_wayland {
+        tools.push(("wl-copy", &[]));
+    }
+    if has_x11 {
+        tools.push(("xclip", &["-selection", "clipboard"]));
+        tools.push(("xsel", &["--clipboard", "--input"]));
+    }
+    if tools.is_empty() {
+        return Err("no display session available for clipboard".to_string());
+    }
+
+    let timeout = Duration::from_secs(2);
+    let mut last_err = String::new();
+    for (bin, args) in tools {
+        match run_clipboard_tool(bin, args, text, timeout) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(if last_err.is_empty() {
+        "no Linux clipboard utility found (install wl-copy, xclip, or xsel)".to_string()
+    } else {
+        last_err
+    })
 }
 
 pub fn send_notification(title: &str, body: &str) {
@@ -8691,5 +8808,84 @@ Output: 4 DP-4
             "process-group timeout hung for {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn select_capture_monitor_handles_case_index_and_disconnected_fallback() {
+        let mons = vec![
+            MonitorInfo {
+                id: "DP-1".into(),
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                work_x: 0,
+                work_y: 0,
+                work_w: 2560,
+                work_h: 1440,
+                scale: 1.0,
+                primary: true,
+            },
+            MonitorInfo {
+                id: "HDMI-A-1".into(),
+                name: "HDMI-A-1".into(),
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                work_x: 2560,
+                work_y: 0,
+                work_w: 1920,
+                work_h: 1080,
+                scale: 1.0,
+                primary: false,
+            },
+        ];
+
+        assert!(select_capture_monitor_with(" ALL ", &mons, || None, || None).is_none());
+        assert_eq!(
+            select_capture_monitor_with(" hdmi-a-1 ", &mons, || None, || None)
+                .expect("case-insensitive name")
+                .id,
+            "HDMI-A-1"
+        );
+        assert_eq!(
+            select_capture_monitor_with("1", &mons, || None, || None)
+                .expect("0-based index")
+                .id,
+            "HDMI-A-1"
+        );
+        // Disconnected explicit monitor falls through to auto selection instead of returning None.
+        assert_eq!(
+            select_capture_monitor_with(
+                "DP-99",
+                &mons,
+                || Some("hdmi-a-1".to_string()),
+                || None,
+            )
+            .expect("fallthrough to sc monitor")
+            .id,
+            "HDMI-A-1"
+        );
+        assert_eq!(
+            select_capture_monitor_with(" AUTO ", &mons, || None, || Some((2700, 100)))
+                .expect("fallthrough to cursor monitor")
+                .id,
+            "HDMI-A-1"
+        );
+        assert_eq!(
+            select_capture_monitor_with("9", &mons, || None, || None)
+                .expect("fallthrough to primary")
+                .id,
+            "DP-1"
+        );
+    }
+
+    #[test]
+    fn run_clipboard_tool_reports_exit_status_cleanly() {
+        assert!(run_clipboard_tool("sh", &["-c", "cat >/dev/null"], "hello", Duration::from_secs(2)).is_ok());
+        assert!(run_clipboard_tool("sh", &["-c", "exit 1"], "hello", Duration::from_secs(2)).is_err());
+        assert!(run_clipboard_tool("nonexistent-clipboard-bin-cd", &[], "hello", Duration::from_secs(1)).is_err());
     }
 }

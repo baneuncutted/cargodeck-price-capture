@@ -952,9 +952,41 @@ fn find_native_binary_rel(src_root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn redact_home_path(path: &Path) -> String {
+    redact_home_path_with(path, std::env::var("HOME").ok().as_deref())
+}
+
+fn redact_home_path_with(path: &Path, home_env: Option<&str>) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(home) = home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let home_clean = home.trim_end_matches('/');
+        if !home_clean.is_empty() {
+            if raw == home_clean {
+                return "~".to_string();
+            }
+            if let Some(rest) = raw.strip_prefix(home_clean) {
+                if rest.starts_with('/') {
+                    return format!("~{rest}");
+                }
+            }
+        }
+    }
+    if let Some(after_home) = raw.strip_prefix("/home/") {
+        if !after_home.is_empty() && !after_home.starts_with('/') {
+            return match after_home.find('/') {
+                Some(slash) => format!("~{}", &after_home[slash..]),
+                None => "~".to_string(),
+            };
+        }
+    }
+    raw.into_owned()
+}
+
 fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
-    let rd = fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed creating {}: {e}", redact_home_path(dst)))?;
+    let rd = fs::read_dir(src)
+        .map_err(|e| format!("Failed reading {}: {e}", redact_home_path(src)))?;
     for entry_res in rd {
         let entry = entry_res.map_err(|e| format!("Dir entry error: {e}"))?;
         let ft = entry
@@ -969,7 +1001,7 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
             copy_dir_no_symlinks(&src_path, &dst_path)?;
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("Failed copying {}: {e}", src_path.display()))?;
+                .map_err(|e| format!("Failed copying {}: {e}", redact_home_path(&src_path)))?;
         }
     }
     Ok(())
@@ -1055,7 +1087,7 @@ fn write_linux_launcher(
     target_bin: &Path,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(bin_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", bin_dir.display()))?;
+        .map_err(|e| format!("Failed creating {}: {e}", redact_home_path(bin_dir)))?;
 
     let starter = bin_dir.join(APP_DIR_NAME);
     let ort_lib = install_dir.join("ocr").join("libonnxruntime.so");
@@ -1071,7 +1103,7 @@ fn write_linux_launcher(
     );
 
     atomic_write_file(&starter, script.as_bytes(), 0o755)
-        .map_err(|e| format!("Failed writing launcher {}: {e}", starter.display()))?;
+        .map_err(|e| format!("Failed writing launcher {}: {e}", redact_home_path(&starter)))?;
 
     Ok(starter)
 }
@@ -1141,9 +1173,9 @@ fn refresh_linux_desktop_entry(
 
     if icon_src.is_file() {
         let icon_bytes = fs::read(&icon_src)
-            .map_err(|e| format!("Failed reading icon {}: {e}", icon_src.display()))?;
+            .map_err(|e| format!("Failed reading icon {}: {e}", redact_home_path(&icon_src)))?;
         atomic_write_file(&icon_dst, &icon_bytes, 0o644)
-            .map_err(|e| format!("Failed writing icon {}: {e}", icon_dst.display()))?;
+            .map_err(|e| format!("Failed writing icon {}: {e}", redact_home_path(&icon_dst)))?;
     }
 
     let desktop_path = data_home
@@ -1177,8 +1209,12 @@ fn refresh_linux_desktop_entry(
          StartupWMClass={LINUX_APP_ID}\n"
     );
 
-    atomic_write_file(&desktop_path, desktop.as_bytes(), 0o644)
-        .map_err(|e| format!("Failed writing desktop entry {}: {e}", desktop_path.display()))?;
+    atomic_write_file(&desktop_path, desktop.as_bytes(), 0o644).map_err(|e| {
+        format!(
+            "Failed writing desktop entry {}: {e}",
+            redact_home_path(&desktop_path)
+        )
+    })?;
 
     if let Some(cfg_dir) = config_home {
         let autostart_path = cfg_dir
@@ -1198,7 +1234,7 @@ fn refresh_linux_desktop_entry(
             atomic_write_file(&autostart_path, autostart.as_bytes(), 0o644).map_err(|e| {
                 format!(
                     "Failed updating autostart entry {}: {e}",
-                    autostart_path.display()
+                    redact_home_path(&autostart_path)
                 )
             })?;
         }
@@ -1228,7 +1264,7 @@ fn install_linux_tarball_with_env(
     refresh_caches: bool,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(data_home)
-        .map_err(|e| format!("Failed creating {}: {e}", data_home.display()))?;
+        .map_err(|e| format!("Failed creating {}: {e}", redact_home_path(data_home)))?;
 
     let extract_dir = data_home.join(format!(".cargodeck-extract-{}", random_hex_id()));
     fs::create_dir_all(&extract_dir)
@@ -1302,8 +1338,12 @@ fn install_linux_tarball_with_env(
     {
         use std::os::unix::fs::PermissionsExt;
         let staged_bin = dest_new.join(&rel_bin);
-        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Failed chmod 0755 on {}: {e}", staged_bin.display()))?;
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            format!(
+                "Failed chmod 0755 on {}: {e}",
+                redact_home_path(&staged_bin)
+            )
+        })?;
     }
 
     // Atomic directory swap with `.old` rollback.
@@ -2515,5 +2555,51 @@ mod tests {
         )));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn redact_home_path_replaces_home_env_and_linux_user_prefix() {
+        assert_eq!(
+            redact_home_path_with(
+                Path::new("/home/alice/.local/share/cargodeck-scanner"),
+                Some("/home/alice")
+            ),
+            "~/.local/share/cargodeck-scanner"
+        );
+        assert_eq!(
+            redact_home_path_with(Path::new("/home/alice"), Some("/home/alice/")),
+            "~"
+        );
+        assert_eq!(
+            redact_home_path_with(
+                Path::new("/var/home/pilot/.local/bin/cargodeck-scanner"),
+                Some("/var/home/pilot")
+            ),
+            "~/.local/bin/cargodeck-scanner"
+        );
+        assert_eq!(
+            redact_home_path_with(Path::new("/home/bob/.config/autostart"), None),
+            "~/.config/autostart"
+        );
+        assert_eq!(
+            redact_home_path_with(Path::new("/home/bob"), None),
+            "~"
+        );
+        assert_eq!(
+            redact_home_path_with(Path::new("/tmp/cargodeck/test"), Some("/home/alice")),
+            "/tmp/cargodeck/test"
+        );
+        assert_eq!(
+            redact_home_path_with(Path::new("/home/"), None),
+            "/home/"
+        );
+
+        // Missing source directory under /home/<user> never leaks username in Err(String).
+        let dst = std::env::temp_dir().join(format!("cd_upd_redact_dst_{}", random_hex_id()));
+        let err = copy_dir_no_symlinks(Path::new("/home/secretpilot/nonexistent-src"), &dst)
+            .unwrap_err();
+        assert!(!err.contains("secretpilot"), "username leaked in error: {err}");
+        assert!(err.contains("~/nonexistent-src"));
+        let _ = fs::remove_dir_all(&dst);
     }
 }

@@ -391,6 +391,17 @@ pub fn open_url(url: &str) {
     windows::open_url(url);
 }
 
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_clipboard_text(text)
+    }
+    #[cfg(windows)]
+    {
+        windows::set_clipboard_text(text)
+    }
+}
+
 pub fn send_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     linux::send_notification(title, body);

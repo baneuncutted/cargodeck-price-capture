@@ -5,6 +5,7 @@ use image::{
     RgbImage,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 const SAMPLE_W: u32 = 96;
 const SAMPLE_H: u32 = 54;
@@ -24,9 +25,9 @@ pub enum HdrStatus {
 }
 
 #[derive(Debug, Clone)]
-pub struct HdrResult {
+pub struct HdrResult<'a> {
     pub status: HdrStatus,
-    pub image: Option<RgbImage>,
+    pub image: Option<Cow<'a, RgbImage>>,
 }
 
 fn hdr_env_value_enabled(val: &str) -> bool {
@@ -52,7 +53,7 @@ fn hdr_env_active() -> bool {
 
 /// Inspects a captured frame for black/DRM frames or washed-out HDR tonemapping and applies a
 /// uniform linear RGB stretch when HDR is detected.
-pub fn prepare_ocr_image(src: &RgbImage) -> HdrResult {
+pub fn prepare_ocr_image(src: &RgbImage) -> HdrResult<'_> {
     prepare_ocr_image_inner(src, hdr_env_active())
 }
 
@@ -71,7 +72,7 @@ fn hist_percentile(hist: &[u64; 256], total: u64, num: u64, den: u64) -> i32 {
     255
 }
 
-pub(crate) fn prepare_ocr_image_inner(src: &RgbImage, hdr_env: bool) -> HdrResult {
+pub(crate) fn prepare_ocr_image_inner(src: &RgbImage, hdr_env: bool) -> HdrResult<'_> {
     if src.width() == 0 || src.height() == 0 {
         return HdrResult {
             status: HdrStatus::Black,
@@ -191,7 +192,7 @@ pub(crate) fn prepare_ocr_image_inner(src: &RgbImage, hdr_env: bool) -> HdrResul
         {
             return HdrResult {
                 status: HdrStatus::Normal,
-                image: Some(src.clone()),
+                image: Some(Cow::Borrowed(src)),
             };
         }
 
@@ -213,13 +214,13 @@ pub(crate) fn prepare_ocr_image_inner(src: &RgbImage, hdr_env: bool) -> HdrResul
         }
         return HdrResult {
             status: HdrStatus::Hdr,
-            image: Some(dst),
+            image: Some(Cow::Owned(dst)),
         };
     }
 
     HdrResult {
         status: HdrStatus::Normal,
-        image: Some(src.clone()),
+        image: Some(Cow::Borrowed(src)),
     }
 }
 
@@ -328,7 +329,7 @@ mod tests {
         }
         let res = prepare_ocr_image_inner(&img, false);
         assert_eq!(res.status, HdrStatus::Normal);
-        assert!(res.image.is_some());
+        assert!(matches!(res.image, Some(Cow::Borrowed(_))));
     }
 
     #[test]
@@ -342,6 +343,7 @@ mod tests {
         }
         let res = prepare_ocr_image_inner(&img, false);
         assert_eq!(res.status, HdrStatus::Hdr);
+        assert!(matches!(res.image, Some(Cow::Owned(_))));
         let stretched = res.image.expect("stretched image");
         // Background black floor pulled near zero, bright highlight pushed close to ~242.
         let bg = stretched.get_pixel(5, 5);

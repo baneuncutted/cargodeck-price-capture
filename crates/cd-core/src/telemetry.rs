@@ -24,7 +24,7 @@ pub const MAX_GRPC_DECOMPRESSED: usize = 2 * 1024 * 1024;
 const DEFAULT_TEL_PORT: u16 = 2942;
 const ON_FOOT_MIN_SECS: f64 = 20.0;
 
-/// Exact 60 bare system, planet, moon, and generic space tokens excluded from
+/// Exact 73 bare system, planet, moon, and generic space tokens excluded from
 /// substring location matching in `flightnav::norm_loc_match`.
 pub const BARE_BODIES: &[&str] = &[
     "stanton", "pyro", "nyx", "arccorp", "crusader", "hurston", "microtech",
@@ -35,18 +35,45 @@ pub const BARE_BODIES: &[&str] = &[
     "pyro 1", "pyro 2", "pyro 3", "pyro 4", "pyro 5", "pyro 6",
     "nyx i", "nyx ii", "nyx iii", "nyx 1", "nyx 2", "nyx 3",
     "pyroi", "pyroii", "pyroiii", "pyroiv", "pyrov", "pyrovi",
+    "pyro1", "pyro2", "pyro3", "pyro4", "pyro5", "pyro6",
     "nyxi", "nyxii", "nyxiii",
+    "nyx1", "nyx2", "nyx3",
+    "gateway", "jumppoint", "outpost", "hangar",
 ];
+
+static RR_JP_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\brr[\s_]+jp[\s_]+(stanton|pyro|nyx|terra)[\s_-]*(stanton|pyro|nyx|terra)\b")
+        .expect("valid RR_JP_RE")
+});
 
 static SYS_GW_STRIP_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)\b(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?\s+(?:gateway|jump\s*point)\b",
+        r"(?i)\b(?:(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?[\s-]*(?:gateway|jump[\s-]*point)|(?:gateway|jump[\s-]*point)\s*[-:/]\s*(?:stanton|pyro|nyx)(?:\s*[-/]\s*(?:stanton|pyro|nyx))?)\b",
     )
     .expect("valid SYS_GW_STRIP_RE")
 });
 
 static NYX_WORD_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\bnyx\b").expect("valid NYX_WORD_RE"));
+
+static STANTON_BODY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?:^|[^a-z0-9])(?:hurston|crusader|arc\s*corp|microtech|arial|aberdeen|magda|ita|cellin|daymar|yela|lyria|wala|calliope|clio|euterpe)(?:$|[^a-z0-9])",
+    )
+    .expect("valid STANTON_BODY_RE")
+});
+
+static PYRO_BODY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?:^|[^a-z0-9])(?:monox|bloom|terminus|ignis|vatra|adir|fairo|fuego|vuur|pyro\s*(?:vi|iv|iii|ii|i|v|[1-6]))(?:$|[^a-z0-9])",
+    )
+    .expect("valid PYRO_BODY_RE")
+});
+
+static NYX_BODY_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:^|[^a-z0-9])(?:delamar|levski|nyx(?:\s*(?:iii|ii|i|[1-3]))?)(?:$|[^a-z0-9])")
+        .expect("valid NYX_BODY_RE")
+});
 
 static MONO_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
 
@@ -433,17 +460,44 @@ pub fn validate_passphrase(raw: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+fn rr_jp_host_system(normalized: &str) -> Option<&'static str> {
+    let caps = RR_JP_RE.captures(normalized)?;
+    match caps.get(1)?.as_str() {
+        "stanton" => Some("Stanton"),
+        "pyro" => Some("Pyro"),
+        "nyx" => Some("Nyx"),
+        _ => None,
+    }
+}
+
 /// Infers star system (`"Stanton"`, `"Pyro"`, `"Nyx"`, or `""`) from location hierarchy
 /// and jurisdiction. Pass 1 skips Gateway/Jump Point segments so `Stanton System > Pyro Gateway`
 /// resolves to `"Stanton"`; Pass 2 strips Gateway phrases and matches `\bnyx\b` so `"Onyx"`
 /// never false-matches Nyx.
 pub fn infer_system(loc_path: &[String], jurisdiction: &str) -> String {
-    for seg in loc_path {
-        let s = seg.trim().to_ascii_lowercase();
+    let norm_segs: Vec<String> = loc_path
+        .iter()
+        .map(|seg| seg.trim().replace('_', " ").to_ascii_lowercase())
+        .collect();
+    let norm_jur = jurisdiction.trim().replace('_', " ").to_ascii_lowercase();
+
+    // SC internal jump-point rest stop IDs encode `<host>_<dest>`; map group 1 directly.
+    for seg in &norm_segs {
+        if let Some(sys) = rr_jp_host_system(seg) {
+            return sys.to_string();
+        }
+    }
+    if let Some(sys) = rr_jp_host_system(&norm_jur) {
+        return sys.to_string();
+    }
+
+    for s in &norm_segs {
         if s.is_empty()
             || s.contains("gateway")
             || s.contains("jump point")
+            || s.contains("jump-point")
             || s.contains("jumppoint")
+            || s.contains("rr jp")
         {
             continue;
         }
@@ -453,29 +507,28 @@ pub fn infer_system(loc_path: &[String], jurisdiction: &str) -> String {
         if s.contains("pyro") {
             return "Pyro".to_string();
         }
-        if NYX_WORD_RE.is_match(&s) || s.contains("levski") || s.contains("delamar") {
+        if NYX_WORD_RE.is_match(s) || s.contains("levski") || s.contains("delamar") {
             return "Nyx".to_string();
         }
     }
 
-    let mut joined = loc_path.join(" ");
+    let mut joined = norm_segs.join(" ");
     joined.push(' ');
-    joined.push_str(jurisdiction);
-    let lower = joined.to_ascii_lowercase();
-    let cleaned = SYS_GW_STRIP_RE.replace_all(&lower, " ");
+    joined.push_str(&norm_jur);
+    let no_rr_jp = RR_JP_RE.replace_all(&joined, " ");
+    let cleaned = SYS_GW_STRIP_RE.replace_all(&no_rr_jp, " ");
 
-    if cleaned.contains("stanton")
-        || cleaned.contains("hurston")
-        || cleaned.contains("crusader")
-        || cleaned.contains("arccorp")
-        || cleaned.contains("microtech")
-    {
+    if cleaned.contains("stanton") || STANTON_BODY_RE.is_match(&cleaned) {
         return "Stanton".to_string();
     }
-    if cleaned.contains("pyro") {
+    if cleaned.contains("pyro") || PYRO_BODY_RE.is_match(&cleaned) {
         return "Pyro".to_string();
     }
-    if NYX_WORD_RE.is_match(&cleaned) || cleaned.contains("levski") || cleaned.contains("delamar") {
+    if NYX_WORD_RE.is_match(&cleaned)
+        || NYX_BODY_RE.is_match(&cleaned)
+        || cleaned.contains("levski")
+        || cleaned.contains("delamar")
+    {
         return "Nyx".to_string();
     }
     String::new()
@@ -1828,7 +1881,7 @@ fn decode_actor(buf: &[u8], f: &mut RawTelFrame) {
                 break;
             };
             f.has_actor = true;
-            f.uec.get_or_insert(0);
+            // Proto3 omits field 4 when zero on spawn/loading frames; leave `uec` as None unless sent.
             let mut p = 0;
             while p < sl.len() {
                 let Some((sfn, swt)) = read_tag(sl, &mut p) else {
@@ -2093,6 +2146,7 @@ pub fn compute_phase(f: &RawTelFrame, prev_phase: &str) -> &'static str {
 #[derive(Clone, Default)]
 pub struct TelemetryDecoder {
     session_start_uec: Option<i64>,
+    last_shard: String,
     contract_rev: Option<u32>,
     contract_det: Option<TelemetryContract>,
     prev_phase: String,
@@ -2103,6 +2157,7 @@ impl std::fmt::Debug for TelemetryDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             session_start_uec,
+            last_shard,
             contract_rev,
             contract_det,
             prev_phase,
@@ -2111,6 +2166,7 @@ impl std::fmt::Debug for TelemetryDecoder {
         let start_uec_redacted: Option<&str> = session_start_uec.map(|_| "<redacted>");
         f.debug_struct("TelemetryDecoder")
             .field("session_start_uec", &start_uec_redacted)
+            .field("last_shard", last_shard)
             .field("contract_rev", contract_rev)
             .field("contract_det", contract_det)
             .field("prev_phase", prev_phase)
@@ -2124,8 +2180,11 @@ impl TelemetryDecoder {
         Self::default()
     }
 
-    /// Resets per-stream latch state on reconnect while keeping `session_start_uec`.
+    /// Resets per-stream latch state and session UEC baseline on disconnect/reconnect
+    /// so restarting Star Citizen or switching LIVE/PTU never compares different wallets.
     pub fn reset_session(&mut self) {
+        self.session_start_uec = None;
+        self.last_shard.clear();
         self.contract_rev = None;
         self.contract_det = None;
         self.prev_phase.clear();
@@ -2134,7 +2193,6 @@ impl TelemetryDecoder {
 
     /// Resets all decoder state including session UEC baseline (e.g. when disabled).
     pub fn reset_all(&mut self) {
-        self.session_start_uec = None;
         self.reset_session();
     }
 
@@ -2157,9 +2215,28 @@ impl TelemetryDecoder {
             self.contract_det = None;
         }
 
-        if f.game_state == 3 && self.session_start_uec.is_none() {
-            if let Some(u) = f.uec {
-                self.session_start_uec = Some(u);
+        let in_game = f.game_state == 3;
+        if !in_game {
+            self.session_start_uec = None;
+            self.last_shard.clear();
+            self.srv_health.reset();
+            self.contract_rev = None;
+            self.contract_det = None;
+        } else {
+            let cur_shard = f.shard_name.trim();
+            if !cur_shard.is_empty() {
+                if !self.last_shard.is_empty() && self.last_shard != cur_shard {
+                    self.session_start_uec = None;
+                }
+                if self.last_shard != cur_shard {
+                    self.last_shard.clear();
+                    self.last_shard.push_str(cur_shard);
+                }
+            }
+            if !f.menu_open && self.session_start_uec.is_none() {
+                if let Some(u) = f.uec.filter(|&u| u > 0) {
+                    self.session_start_uec = Some(u);
+                }
             }
         }
 
@@ -2177,31 +2254,40 @@ impl TelemetryDecoder {
             _ => "",
         };
 
-        let fps_arg = if f.has_debug { f.server_fps } else { None };
-        let srv_tier = self.srv_health.update(
-            fps_arg,
-            f.server_hitches,
-            f.loss_pct,
-            &f.shard_name,
-            qt_name,
-            now_ms,
-        );
+        // Skip health tracking outside active gameplay so menu/loading frames do not poison hysteresis.
+        let srv_tier = if in_game {
+            let fps_arg = if f.has_debug { f.server_fps } else { None };
+            self.srv_health.update(
+                fps_arg,
+                f.server_hitches,
+                f.loss_pct,
+                &f.shard_name,
+                qt_name,
+                now_ms,
+            )
+        } else {
+            String::new()
+        };
 
         let phase = compute_phase(&f, &self.prev_phase);
         self.prev_phase.clear();
         self.prev_phase.push_str(phase);
 
-        let in_game = f.game_state == 3;
         // Real combat requires active hit or missile warning (op_mode 3/4/5 is normal SCM flight in SC 5.0).
         let in_combat = f.ann_hit >= 3 || f.ann_misl >= 3;
         let seated = f.has_vehicle && f.locomotion == 3;
         let is_pilot = seated && matches!(f.crew_role, 0 | 1);
         let speed_ms = f.speed_ms.unwrap_or(0.0);
-        let loc = f.loc_path.last().cloned().unwrap_or_default();
-        let system = infer_system(&f.loc_path, &f.jurisdiction);
+        let (loc_path, loc, system) = if in_game {
+            let loc = f.loc_path.last().cloned().unwrap_or_default();
+            let system = infer_system(&f.loc_path, &f.jurisdiction);
+            (f.loc_path, loc, system)
+        } else {
+            (Vec::new(), String::new(), String::new())
+        };
 
-        let session_profit = match (f.uec, self.session_start_uec) {
-            (Some(u), Some(s)) => Some(u.saturating_sub(s)),
+        let session_profit = match (f.uec.filter(|&u| u > 0), self.session_start_uec) {
+            (Some(u), Some(s)) if in_game => Some(u.saturating_sub(s)),
             _ => None,
         };
 
@@ -2219,7 +2305,7 @@ impl TelemetryDecoder {
             ship_class: f.ship_class,
             system,
             loc,
-            loc_path: f.loc_path,
+            loc_path,
             armistice: f.armistice,
             landed: f.is_landed,
             doors_open: f.doors_open,
@@ -2316,7 +2402,8 @@ pub fn decompress_grpc_message(comp: u8, payload: &[u8]) -> Result<Vec<u8>, Stri
 /// Never leaks passphrase, menu/combat flags, hull/shield/weapon status, crime stat, or actor vitals.
 /// Includes `uec` ONLY when `cfg.tel_sync_budget` is explicitly enabled.
 pub fn build_sync_payload(tel: &TelemetryState, cfg: &crate::Config, ver: &str) -> Option<Value> {
-    if !tel.in_game {
+    // Pause-menu frames must not keep refreshing server RAM telemetry.
+    if !tel.in_game || tel.in_menu {
         return None;
     }
     if !cfg.tel_sync_ship
@@ -3377,12 +3464,20 @@ mod tests {
     }
 
     #[test]
-    fn bare_bodies_has_exact_60_entries() {
-        assert_eq!(BARE_BODIES.len(), 60);
+    fn bare_bodies_has_exact_73_entries() {
+        assert_eq!(BARE_BODIES.len(), 73);
         assert!(BARE_BODIES.contains(&"daymar"));
         assert!(BARE_BODIES.contains(&"vuur"));
         assert!(BARE_BODIES.contains(&"pyro vi"));
         assert!(BARE_BODIES.contains(&"nyxiii"));
+        assert!(BARE_BODIES.contains(&"pyro1"));
+        assert!(BARE_BODIES.contains(&"pyro6"));
+        assert!(BARE_BODIES.contains(&"nyx1"));
+        assert!(BARE_BODIES.contains(&"nyx3"));
+        assert!(BARE_BODIES.contains(&"gateway"));
+        assert!(BARE_BODIES.contains(&"jumppoint"));
+        assert!(BARE_BODIES.contains(&"outpost"));
+        assert!(BARE_BODIES.contains(&"hangar"));
     }
 
     #[test]
@@ -3442,7 +3537,8 @@ mod tests {
         // - Vehicle present with empty Flight (IsLanded=false), empty PowerState (EnginesOn/ShieldsOn/WeaponsOn=false),
         //   empty Shield (0.0), Health omitted (0.0)
         // - Weapons countermeasure Decoy (ct=1) with amt omitted -> Some(0)
-        // - Actor present with uec omitted -> Some(0), O2 gauge with cur omitted & max=100 -> Some(0.0),
+        // - Actor present with uec omitted -> None (never injects synthetic 0 wallet on spawn),
+        //   O2 gauge with cur omitted & max=100 -> Some(0.0),
         //   Env with ext_temp=-273.15 and breathable omitted -> Breathable=None
         // - Game Debug with empty ServerStats -> ServerFps=Some(0.0), ServerHitches=Some(0) (0-FPS outage!)
         //   and NetStats with ping=22.0 & loss omitted -> LossPct=Some(0.0)
@@ -3509,7 +3605,7 @@ mod tests {
         assert_eq!(raw.health, Some(0.0));
         assert_eq!(raw.shield, Some(0.0));
         assert_eq!(raw.decoy, Some(0));
-        assert_eq!(raw.uec, Some(0));
+        assert_eq!(raw.uec, None);
         assert_eq!(raw.o2_pct, Some(0.0));
         assert_eq!(raw.ext_temp, Some(-273.15));
         assert_eq!(raw.breathable, None);
@@ -3654,9 +3750,9 @@ mod tests {
 
     #[test]
     fn build_sync_payload_enforces_opt_in_and_zero_leaks() {
-        let tel = TelemetryState {
+        let mut tel = TelemetryState {
             in_game: true,
-            in_menu: true,
+            in_menu: false,
             in_combat: true,
             in_ship: true,
             phase: "orbit".into(),
@@ -3727,6 +3823,14 @@ mod tests {
         cfg.tel_sync_budget = true;
         let val_bud = build_sync_payload(&tel, &cfg, "2.0.0").expect("payload with budget");
         assert_eq!(val_bud.get("uec").and_then(Value::as_i64), Some(12_345_678));
+
+        // Pause menu or out-of-game frames must suppress sync payload.
+        tel.in_menu = true;
+        assert!(build_sync_payload(&tel, &cfg, "2.0.0").is_none());
+        tel.in_menu = false;
+        tel.in_game = false;
+        assert!(build_sync_payload(&tel, &cfg, "2.0.0").is_none());
+        tel.in_game = true;
 
         // All sync switches off -> None.
         cfg.tel_sync_ship = false;
@@ -4546,5 +4650,329 @@ mod tests {
         assert_eq!(raw.ping_ms, None);
         assert_eq!(raw.loss_pct, None);
         assert_eq!(raw.server_fps, None);
+    }
+
+    #[test]
+    fn infer_system_matches_pyro_and_nyx_bodies_without_false_substrings() {
+        for body in [
+            "Monox",
+            "Bloom",
+            "Terminus",
+            "Ignis",
+            "Vatra",
+            "Adir",
+            "Fairo",
+            "Fuego",
+            "Vuur",
+            "Pyro I",
+            "Pyro II",
+            "Pyro III",
+            "Pyro IV",
+            "Pyro V",
+            "Pyro VI",
+            "Pyro 1",
+            "Pyro 2",
+            "Pyro 3",
+            "Pyro 4",
+            "Pyro 5",
+            "Pyro 6",
+            "PyroI",
+            "PyroII",
+            "PyroIII",
+            "PyroIV",
+            "PyroV",
+            "PyroVI",
+            "Pyro5_Adir_Outpost",
+        ] {
+            assert_eq!(
+                infer_system(&[body.to_string()], ""),
+                "Pyro",
+                "expected Pyro for {body}"
+            );
+        }
+
+        for body in [
+            "Delamar",
+            "Levski",
+            "Nyx I",
+            "Nyx II",
+            "Nyx III",
+            "Nyx 1",
+            "Nyx 2",
+            "Nyx 3",
+            "NyxI",
+            "NyxII",
+            "NyxIII",
+            "Nyx_Levski_TDD",
+        ] {
+            assert_eq!(
+                infer_system(&[body.to_string()], ""),
+                "Nyx",
+                "expected Nyx for {body}"
+            );
+        }
+
+        // Gateways alone and unrelated substrings must never false-match.
+        for non_match in [
+            "Pyro Gateway",
+            "Nyx Gateway",
+            "Stanton-Pyro Jump Point",
+            "Nadir Outpost",
+            "Adira Station",
+            "Blooming Gardens",
+            "Fairgrounds",
+            "Onyx Facility",
+        ] {
+            assert_eq!(
+                infer_system(&[non_match.to_string()], ""),
+                "",
+                "unexpected system match for {non_match}"
+            );
+        }
+        assert_eq!(
+            infer_system(&["Pyro Gateway".into(), "Bloom".into()], ""),
+            "Pyro"
+        );
+        assert_eq!(
+            infer_system(&["Nyx Gateway".into(), "Adir".into()], ""),
+            "Pyro"
+        );
+        assert_eq!(
+            infer_system(&["Pyro Gateway".into(), "NyxII".into()], ""),
+            "Nyx"
+        );
+    }
+
+    #[test]
+    fn session_profit_ignores_zero_uec_and_resets_on_disconnect_menu_and_shard_change() {
+        let mut dec = TelemetryDecoder::new();
+
+        // Transient uec == 0 or omitted uec during spawn must never latch 0.
+        let s0 = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                has_actor: true,
+                uec: Some(0),
+                shard_name: "live-eu-01".into(),
+                ..Default::default()
+            },
+            1000,
+        );
+        assert_eq!(s0.session_profit, None);
+
+        // In-menu frame must not latch session_start_uec.
+        let s_menu = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                menu_open: true,
+                has_actor: true,
+                uec: Some(1_000_000),
+                shard_name: "live-eu-01".into(),
+                ..Default::default()
+            },
+            1100,
+        );
+        assert_eq!(s_menu.session_profit, None);
+
+        // First positive in-game non-menu frame latches baseline cleanly.
+        let s1 = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                menu_open: false,
+                has_actor: true,
+                uec: Some(2_000_000),
+                shard_name: "live-eu-01".into(),
+                ..Default::default()
+            },
+            1200,
+        );
+        assert_eq!(s1.session_profit, Some(0));
+
+        // Transient zero frame mid-session must not produce a fake -2M session_profit.
+        let s_zero = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                has_actor: true,
+                uec: Some(0),
+                shard_name: "live-eu-01".into(),
+                ..Default::default()
+            },
+            1300,
+        );
+        assert_eq!(s_zero.session_profit, None);
+
+        // Profit resumes accurately on the same shard.
+        let s2 = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                has_actor: true,
+                uec: Some(2_150_000),
+                shard_name: "live-eu-01".into(),
+                ..Default::default()
+            },
+            1400,
+        );
+        assert_eq!(s2.session_profit, Some(150_000));
+
+        // Switching to a different shard resets session_start_uec (no fake LIVE/PTU delta).
+        let s_shard = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                has_actor: true,
+                uec: Some(15_000_000),
+                shard_name: "ptu-us-02".into(),
+                ..Default::default()
+            },
+            1500,
+        );
+        assert_eq!(s_shard.session_profit, Some(0));
+
+        // Returning to main menu (game_state != 3) clears baseline.
+        let s_out = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 1,
+                has_actor: false,
+                uec: None,
+                ..Default::default()
+            },
+            1600,
+        );
+        assert_eq!(s_out.session_profit, None);
+        let s_reenter = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                has_actor: true,
+                uec: Some(5_000_000),
+                shard_name: "live-eu-01".into(),
+                ..Default::default()
+            },
+            1700,
+        );
+        assert_eq!(s_reenter.session_profit, Some(0));
+
+        // reset_session() on stream disconnect also clears baseline.
+        dec.reset_session();
+        let s_after_dc = dec.absorb_frame(
+            RawTelFrame {
+                game_state: 3,
+                has_actor: true,
+                uec: Some(9_000_000),
+                shard_name: "live-eu-01".into(),
+                ..Default::default()
+            },
+            1800,
+        );
+        assert_eq!(s_after_dc.session_profit, Some(0));
+    }
+
+    #[test]
+    fn infer_system_handles_rr_jp_reversed_gateways_underscores_and_stanton_moons() {
+        assert_eq!(infer_system(&["RR_JP_Stanton_Pyro".into()], ""), "Stanton");
+        assert_eq!(infer_system(&["RR_JP_Pyro_Stanton".into()], ""), "Pyro");
+        assert_eq!(infer_system(&["RR_JP_Nyx_Pyro".into()], ""), "Nyx");
+        assert_eq!(infer_system(&["RR_JP_StantonPyro".into()], ""), "Stanton");
+        assert_eq!(infer_system(&["RR_JP_Stanton_Terra".into()], ""), "Stanton");
+        assert_eq!(infer_system(&["RR_JP_Terra_Stanton".into()], ""), "");
+        assert_eq!(
+            infer_system(&["Stanton System".into(), "RR_JP_Terra_Stanton".into()], ""),
+            "Stanton"
+        );
+
+        assert_eq!(infer_system(&["Pyro-Gateway".into()], ""), "");
+        assert_eq!(infer_system(&["Stanton-Pyro Jump-Point".into()], ""), "");
+        assert_eq!(infer_system(&["Gateway - Pyro".into()], ""), "");
+        assert_eq!(infer_system(&["Jump Point: Stanton".into()], ""), "");
+        assert_eq!(infer_system(&["Gateway - Pyro (Stanton)".into()], ""), "Stanton");
+        assert_eq!(infer_system(&["Jump Point: Stanton (Pyro)".into()], ""), "Pyro");
+        assert_eq!(infer_system(&["Jump-Point/Stanton-Pyro (Nyx)".into()], ""), "Nyx");
+
+        // Underscore normalization allows \bnyx\b and Stanton moon/planet matching.
+        assert_eq!(infer_system(&["Nyx_Outpost".into()], ""), "Nyx");
+        assert_eq!(infer_system(&["Arc_Corp_Area18".into()], ""), "Stanton");
+        for moon in [
+            "Arial", "Aberdeen", "Magda", "Ita", "Cellin", "Daymar", "Yela", "Lyria", "Wala",
+            "Calliope", "Clio", "Euterpe",
+        ] {
+            assert_eq!(
+                infer_system(&[format!("{moon}_Outpost")], ""),
+                "Stanton",
+                "expected Stanton for {moon}"
+            );
+        }
+        assert_eq!(infer_system(&["Orbital Station".into()], ""), "");
+        assert_eq!(infer_system(&["Capital Ship".into()], ""), "");
+    }
+
+    #[test]
+    fn absorb_frame_out_of_game_resets_health_contract_and_location() {
+        let mut dec = TelemetryDecoder::new();
+        let active = dec.absorb_frame(
+            RawTelFrame {
+                seq: 1,
+                game_state: 3,
+                has_debug: true,
+                server_fps: Some(28.0),
+                shard_name: "live-eu-01".into(),
+                has_actor: true,
+                has_contract: true,
+                contract_rev: 3,
+                contract_details: Some(TelemetryContract {
+                    id: "c9".into(),
+                    title: "Haul Gold".into(),
+                    ..Default::default()
+                }),
+                loc_path: vec!["Stanton System".into(), "Everus Harbor".into()],
+                ..Default::default()
+            },
+            1000,
+        );
+        assert_eq!(active.server_health, "green");
+        assert_eq!(active.loc, "Everus Harbor");
+        assert_eq!(active.system, "Stanton");
+        assert!(active.contract.is_some());
+
+        // Out-of-game frame carrying stale fields must reset latches and emit empty loc/system/health.
+        let menu = dec.absorb_frame(
+            RawTelFrame {
+                seq: 2,
+                game_state: 1,
+                has_debug: true,
+                server_fps: Some(5.0),
+                shard_name: "live-eu-01".into(),
+                has_actor: true,
+                has_contract: true,
+                contract_rev: 3,
+                loc_path: vec!["Stanton System".into(), "Everus Harbor".into()],
+                ..Default::default()
+            },
+            2000,
+        );
+        assert!(!menu.in_game);
+        assert_eq!(menu.server_health, "");
+        assert_eq!(menu.loc, "");
+        assert!(menu.loc_path.is_empty());
+        assert_eq!(menu.system, "");
+        assert!(menu.contract.is_none());
+
+        // Re-entering in-game latches fresh server health immediately (no carryover from old session).
+        let back = dec.absorb_frame(
+            RawTelFrame {
+                seq: 3,
+                game_state: 3,
+                has_debug: true,
+                server_fps: Some(6.0),
+                shard_name: "live-eu-01".into(),
+                has_actor: true,
+                has_contract: true,
+                contract_rev: 3,
+                loc_path: vec!["Pyro".into(), "Ruin Station".into()],
+                ..Default::default()
+            },
+            2500,
+        );
+        assert_eq!(back.server_health, "red");
+        assert!(back.contract.is_none());
+        assert_eq!(back.system, "Pyro");
+        assert_eq!(back.loc, "Ruin Station");
     }
 }
